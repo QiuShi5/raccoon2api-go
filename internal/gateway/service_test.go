@@ -1,4 +1,4 @@
-package main
+package gateway
 
 import (
 	"fmt"
@@ -242,7 +242,7 @@ func TestStreamFirstError(t *testing.T) {
 }
 func TestExample(t *testing.T) {
 	s := defaults()
-	b, err := os.ReadFile("settings.example.json")
+	b, err := os.ReadFile("../../configs/settings.example.json")
 	if err != nil || decode(b, &s) != nil || s.validate() != nil {
 		t.Fatal("invalid example")
 	}

@@ -155,7 +155,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/max-concurrent \
 
 ## 账号、代理与运行参数
 
-账号和配置在 `RACCOON_DATA_DIR`（默认 `./data`）。首次启动生成 `settings.json`，也可提前复制 `settings.example.json`。每个账号独立写入 `raccoon/<uid>.json`，临时文件同步后更名，Linux 权限 0600。令牌和代理凭据为明文，数据目录只给服务用户访问。使用独立目录，避免同一份可轮换凭据被两个服务同时刷新。不直接覆盖旧 Hub 的数据目录。
+账号和配置在 `RACCOON_DATA_DIR`（默认 `./data`）。首次启动生成 `settings.json`，也可提前复制配置模板 `configs/settings.example.json`（解压发布包后为根目录的 `settings.example.json`）。每个账号独立写入 `raccoon/<uid>.json`，临时文件同步后更名，Linux 权限 0600。令牌和代理凭据为明文，数据目录只给服务用户访问。使用独立目录，避免同一份可轮换凭据被两个服务同时刷新。不直接覆盖旧 Hub 的数据目录。
 
 每个账号有固定的 `user_agent`。自动值带独立随机实例标识，不嵌入 uid 或令牌。管理页可修改，拒绝重复值。模型、聊天、图片、余额和续期都使用对应 UA 和代理。配置示例片段如下。
 
@@ -206,8 +206,25 @@ sudo systemctl status raccoon2api-go
 
 Docker Compose 从源码目录运行 `sh deploy/create-env.sh`，然后 `docker compose up -d --build`。数据写入持久卷 `raccoon_data`，宿主机仅发布回环地址。已有 `.env` 时跳过生成。反向代理务必关闭请求日志中的 OAuth 查询参数。
 
-## 开发与边界
+## 开发与目录结构
 
-Go 1.23+。`make test` 运行静态检查和本地模拟上游测试，`make linux` 构建静态 Linux amd64、arm64 文件，`make windows` 构建 Windows amd64 程序。可通过 `WB_RACCOON_ORIGIN`、`WB_RACCOON_LLM_BASE`、`WB_RACCOON_AUTH_BASE`、`WB_RACCOON_POINTS_BASE`、`WB_RACCOON_POINTS_V2_BASE` 指向可信测试服务，勿将真实令牌发送给不可信地址。
+Go 1.23+。项目目录按职责组织：
 
-协议依据本地 raccoon2api 的 c163a97，服务端行为参考 raccoon2api-hub 的 cca8651。登录流程和备份结构参考 codearts2api 锁定的 dsh-providers-hub 75c33e8，二维码组件来自该项目。许可证见 LICENSE.reference、LICENSE.hub 和 LICENSE.jet。没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件。没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 max_tokens 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。真实服务的原生 /messages、浏览器授权和代理连通性需在获授权的部署环境验收。
+```text
+.
+├── cmd/raccoon2api-go/    # 程序入口（main）
+├── internal/gateway/      # 网关核心逻辑、HTTP 路由、配置与测试（package gateway）
+├── web/                   # 管理面板静态资源（panel.html、accounts.js、qr.js、captcha.html）与 go:embed
+├── configs/               # 配置模板 settings.example.json
+├── licenses/              # 第三方参考代码许可证
+├── deploy/                # systemd 单元与 .env 生成脚本
+└── scripts/pack/          # 跨平台发布打包工具（Go 编写）
+```
+
+- `make test`：运行 `go vet ./...` 和全部本地模拟上游测试。
+- `make linux` / `make windows`：构建静态二进制到 `dist/`。
+- `make package`（或 `go run ./scripts/pack`）：交叉编译 linux/amd64、linux/arm64、windows/amd64 三个目标，并生成对应的 `.tar.gz` / `.zip`、源码包 `raccoon2api-go-source.tar.gz` 和 `SHA256SUMS`。
+
+可通过 `WB_RACCOON_ORIGIN`、`WB_RACCOON_LLM_BASE`、`WB_RACCOON_AUTH_BASE`、`WB_RACCOON_POINTS_BASE`、`WB_RACCOON_POINTS_V2_BASE` 指向可信测试服务，勿将真实令牌发送给不可信地址。
+
+协议依据本地 raccoon2api 的 c163a97，服务端行为参考 raccoon2api-hub 的 cca8651。登录流程和备份结构参考 codearts2api 锁定的 dsh-providers-hub 75c33e8，二维码组件来自该项目。许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录）。没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件。没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 max_tokens 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。真实服务的原生 /messages、浏览器授权和代理连通性需在获授权的部署环境验收。

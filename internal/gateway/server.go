@@ -1,35 +1,18 @@
-package main
+package gateway
 
 import (
 	"context"
 	"crypto/subtle"
-	_ "embed"
-	"flag"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"raccoon2api-go/web"
 )
-
-//go:embed panel.html
-var panel []byte
-
-//go:embed accounts.js
-var accountUI []byte
-
-//go:embed qr.js
-var qrLib []byte
-
-//go:embed captcha.html
-var captchaPage []byte
 
 func base(k, d string) string {
 	if s := strings.TrimSpace(os.Getenv(k)); s != "" {
@@ -129,14 +112,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/" && r.Method == "GET":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-		_, _ = w.Write(panel)
+		_, _ = w.Write(web.Panel)
 		return
 	case (path == "/qr.js" || path == "/accounts.js") && r.Method == "GET":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		if path == "/qr.js" {
-			_, _ = w.Write(qrLib)
+			_, _ = w.Write(web.QRLib)
 		} else {
-			_, _ = w.Write(accountUI)
+			_, _ = w.Write(web.AccountsJS)
 		}
 		return
 	case path == "/captcha.html" && r.Method == "GET":
@@ -148,7 +131,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com; img-src data: blob: https://*.alicdn.com https://*.aliyuncs.com; connect-src https://*.alicdn.com https://*.aliyuncs.com; frame-ancestors 'self'; base-uri 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(captchaPage)
+		_, _ = w.Write(web.CaptchaPage)
 		return
 	case path == "/health" && r.Method == "GET":
 		writeJSON(w, 200, obj{"ok": true, "enabled": g.config().Enabled, "outbound_stopped": g.config().Stop})
@@ -204,78 +187,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type localKeys struct {
-	Admin string `json:"RACCOON_ADMIN_PASSWORD"`
-	API   string `json:"RACCOON_API_KEY"`
-}
-
-// Local launches use a separate per-user data directory. Never replace an
-// existing secret file, including one left incomplete by another process.
-func openLocal(dir string) (localKeys, error) {
-	var keys localKeys
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return keys, err
+// Run starts the gateway HTTP server on addr and drains connections when ctx is cancelled.
+func Run(ctx context.Context, addr string, g *gateway) error {
+	if _, port, err := net.SplitHostPort(addr); err == nil {
+		g.callbackPort, _ = strconv.Atoi(port)
 	}
-	path := filepath.Join(dir, "local-keys.json")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err == nil {
-		keys = localKeys{nonce(16), "sk-" + nonce(32)}
-		_, err = fmt.Fprintf(f, "{\n  \"RACCOON_ADMIN_PASSWORD\": %q,\n  \"RACCOON_API_KEY\": %q\n}\n", keys.Admin, keys.API)
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		return keys, err
-	}
-	if !os.IsExist(err) {
-		return keys, err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return keys, err
-	}
-	if decode(b, &keys) != nil || keys.API == "" || keys.Admin == "" || keys.API == keys.Admin {
-		return keys, fmt.Errorf("invalid local-keys.json")
-	}
-	return keys, nil
-}
-
-func main() {
-	local := flag.Bool("local", runtime.GOOS == "windows" && len(os.Args) == 1 && os.Getenv("RACCOON_API_KEY") == "" && os.Getenv("RACCOON_ADMIN_PASSWORD") == "", "loopback with private per-user configuration")
-	host := flag.String("host", base("RACCOON_HOST", "127.0.0.1"), "listen address")
-	port := flag.Int("port", envInt("RACCOON_PORT", 8788), "listen port")
-	dir := flag.String("data-dir", base("RACCOON_DATA_DIR", "./data"), "writable data directory")
-	key := flag.String("api-key", os.Getenv("RACCOON_API_KEY"), "gateway key (prefer environment)")
-	pw := flag.String("admin-password", os.Getenv("RACCOON_ADMIN_PASSWORD"), "admin password (prefer environment)")
-	flag.Parse()
-	if *local {
-		root, e := os.UserConfigDir()
-		if runtime.GOOS == "windows" {
-			root, e = os.UserCacheDir()
-		} // LocalAppData, not Roaming
-		if e != nil {
-			log.Fatal(e)
-		}
-		*host = "127.0.0.1"
-		*dir = filepath.Join(root, "raccoon2api-go")
-		keys, e := openLocal(*dir)
-		if e != nil {
-			log.Fatal(e)
-		}
-		*key, *pw = keys.API, keys.Admin
-		log.Printf("Local login and API key file: %s", filepath.Join(*dir, "local-keys.json"))
-	}
-	if *key == "" || *pw == "" || *key == *pw {
-		log.Fatal("provide distinct RACCOON_API_KEY and RACCOON_ADMIN_PASSWORD")
-	}
-	g, e := newGateway(*dir)
-	if e != nil {
-		log.Fatal(e)
-	}
-	g.key, g.password = *key, *pw
-	g.callbackPort = *port
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	srv := http.Server{Addr: net.JoinHostPort(*host, fmt.Sprint(*port)), Handler: g, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
+	srv := http.Server{Addr: addr, Handler: g, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	go g.scheduler(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -287,7 +204,8 @@ func main() {
 	}()
 	log.Printf("raccoon2api-go listening on http://%s/", srv.Addr)
 	if e := srv.ListenAndServe(); e != http.ErrServerClosed {
-		log.Fatal(e)
+		return e
 	}
 	<-done
+	return nil
 }

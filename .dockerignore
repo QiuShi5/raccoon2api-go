@@ -1,8 +1,6 @@
 *
 !go.mod
-!*.go
-!panel.html
-!captcha.html
-!accounts.js
-!qr.js
-!LICENSE.*
+!cmd/
+!internal/
+!web/
+!licenses/
