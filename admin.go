@@ -1,0 +1,481 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"maps"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+func masked(s Settings) Settings {
+	s.Slots = slices.Clone(s.Slots)
+	if s.Config.Webhook != "" {
+		s.Config.Webhook = "***"
+	}
+	for i, v := range s.Slots {
+		u, _ := url.Parse(v.URL)
+		if u.User != nil {
+			u.User = url.UserPassword("***", "***")
+			s.Slots[i].URL = u.String()
+		}
+	}
+	return s
+}
+func public(a *account, cfg Config) obj {
+	d := a.Account
+	d.Access = ""
+	d.Refresh = ""
+	d.Office, d.Phone, d.JetRef = "", "", ""
+	var m obj
+	_ = decode(encode(d), &m)
+	delete(m, "access_token")
+	m["inflight"] = a.busy
+	m["effective_max_concurrent"] = a.concurrencyLimit(cfg)
+	m["enabled"] = !a.Disabled
+	m["tasks_enabled"] = !a.TasksOff
+	m["can_refresh"] = a.Refresh != ""
+	m["models"] = len(a.models)
+	m["calls_hour"] = 0
+	n := 0
+	for _, t := range a.calls {
+		if time.Since(t) < time.Hour {
+			n++
+		}
+	}
+	m["calls_hour"] = n
+	return m
+}
+func (g *gateway) state() obj {
+	all := g.all()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	accounts := []obj{}
+	for _, a := range all {
+		m := public(a, g.cfg.Config)
+		m["usage"] = g.countLocked(a.UID, time.Now()).view()
+		m["effective_rpm"], m["effective_daily_limit"] = a.rates(g.cfg.Config)
+		m["storage_error"] = a.storageError
+		m["active_requests"] = a.active
+		if p := g.quotaLocked(a, time.Now()); p != nil {
+			m["quota_block"] = p.Code
+		}
+		accounts = append(accounts, m)
+	}
+	stats := map[string]metric{}
+	for id, v := range g.stats {
+		stats[id] = *v
+	}
+	cfg := masked(g.cfg)
+	g.auditMu.Lock()
+	auditError := g.auditError
+	g.auditMu.Unlock()
+	return obj{
+		"ok": true, "accounts": accounts, "settings": cfg, "raccoon": cfg.Config,
+		"proxy_slots": cfg.Slots, "upstream_http": stats, "enabled": cfg.Config.Enabled,
+		"request_usage": g.countLocked("", time.Now()).view(), "active_requests": g.active, "budget_error": g.budgetError, "audit_error": auditError,
+		"default_model": defaultModel, "global_inflight": g.inflight, "max_handlers": cap(g.handlers),
+	}
+}
+func (g *gateway) settings(m obj) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.cfg
+	s.Config.Extra = slices.Clone(s.Config.Extra)
+	s.Config.Aliases = maps.Clone(s.Config.Aliases)
+	s.Slots = nil
+	if m["raccoon"] == nil && m["proxy_slots"] == nil {
+		m = obj{"raccoon": m}
+	}
+	for _, k := range []string{"global_max_concurrent", "max_concurrent", "global_rpm", "global_daily_limit", "rpm", "daily_limit"} {
+		if n, ok := object(m["raccoon"])[k]; ok && n == nil {
+			return errors.New(k + " must be an integer")
+		}
+	}
+	if object(m["raccoon"])["model_aliases"] != nil {
+		s.Config.Aliases = nil
+	}
+	if e := decode(encode(m), &s); e != nil {
+		return errors.New("invalid settings")
+	}
+	if _, ok := m["proxy_slots"]; !ok {
+		s.Slots = slices.Clone(g.cfg.Slots)
+	}
+	if s.Config.Webhook == "***" {
+		s.Config.Webhook = g.cfg.Config.Webhook
+	}
+	old := masked(g.cfg)
+	for i, p := range s.Slots {
+		for j, v := range old.Slots {
+			if p.ID == v.ID && p.URL == v.URL {
+				s.Slots[i].URL = g.cfg.Slots[j].URL
+			}
+		}
+	}
+	if e := s.validate(); e != nil {
+		return e
+	}
+	counts := map[string]int{}
+	ids := []string{}
+	for _, a := range g.accounts {
+		if a.Slot == "" && len(s.Slots) > 0 {
+			ids = append(ids, a.UID)
+			continue
+		}
+		if a.Slot != "" {
+			if !slices.ContainsFunc(s.Slots, func(p Slot) bool { return p.ID == a.Slot }) {
+				return errors.New("reassign accounts before removing a bound proxy")
+			}
+			if !a.Disabled {
+				counts[a.Slot]++
+			}
+		}
+	}
+	for _, p := range s.Slots {
+		if p.Max > 0 && counts[p.ID] > p.Max {
+			return errors.New("proxy capacity exceeded")
+		}
+	}
+	slices.Sort(ids)
+	changes := map[string]string{}
+	for _, id := range ids {
+		best := ""
+		for _, p := range s.Slots {
+			if p.Enabled && (p.Max == 0 || counts[p.ID] < p.Max) && (best == "" || counts[p.ID] < counts[best]) {
+				best = p.ID
+			}
+		}
+		if best == "" {
+			return errors.New("not enough enabled proxy capacity")
+		}
+		changes[id] = best
+		if !g.accounts[id].Disabled {
+			counts[best]++
+		}
+	}
+	if e := atomicSave(filepath.Join(g.dir, "settings.json"), s); e != nil {
+		return errors.New("cannot save settings")
+	}
+	// Limit changes do not invalidate catalogs or outstanding upstream calls.
+	if !slices.Equal(s.Slots, g.cfg.Slots) || s.Config.Timeout != g.cfg.Config.Timeout {
+		for _, client := range g.clients {
+			client.CloseIdleConnections()
+		}
+		clear(g.clients)
+		for _, a := range g.accounts {
+			a.version++
+			a.models = nil
+		}
+	}
+	if s.Config.Stop && !g.cfg.Config.Stop {
+		for t := range g.outbound {
+			t.cancel()
+		}
+		for _, c := range g.clients {
+			c.CloseIdleConnections()
+		}
+	}
+	if s.Config.Stop != g.cfg.Config.Stop {
+		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
+	}
+	g.cfg = s
+	for id, slot := range changes {
+		a := g.accounts[id]
+		d := a.Account
+		d.Slot = slot
+		if e := g.saveLocked(a, d); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func accountLimit(value any) (int, error) {
+	var n int
+	if value == nil || decode(encode(value), &n) != nil || n < 0 || n > 1000 {
+		return 0, errors.New("max_concurrent must be an integer from 0 to 1000 (0 inherits default)")
+	}
+	return n, nil
+}
+
+func (g *gateway) change(action string, a *account, m obj) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accounts[a.UID] != a {
+		return errors.New("unknown account")
+	}
+	d := a.Account
+	switch action {
+	case "enable":
+		d.Disabled = false
+	case "disable":
+		d.Disabled = true
+	case "set-all":
+		v, ok := m["enabled"].(bool)
+		if !ok {
+			return errors.New("enabled required")
+		}
+		d.Disabled = !v
+	case "tasks":
+		d.TasksOff = m["enabled"] != true
+	case "note":
+		d.Note = str(m["note"])
+	case "group":
+		d.Group = str(m["group"])
+	case "recover":
+		return g.recoverLocked(a, m)
+	case "limits":
+		for k, field := range map[string]*int{"rpm": &d.RPM, "daily_limit": &d.Daily, "max_concurrent": &d.Concurrent} {
+			if v, ok := m[k]; ok {
+				if v == nil || decode(encode(v), field) != nil || *field < 0 {
+					return errors.New("limits must be non-negative integers")
+				}
+			}
+		}
+		if d.Concurrent > 1000 {
+			return errors.New("invalid concurrency")
+		}
+		return g.saveLocked(a, d)
+	case "max-concurrent":
+		n, err := accountLimit(m["max_concurrent"])
+		if err != nil {
+			return err
+		}
+		d.Concurrent = n
+		// Safe during an active stream. Only subsequent allocations use the new limit.
+		return g.saveLocked(a, d)
+	case "weight":
+		d.Weight = int(number(m["weight"]))
+		if d.Weight < 1 {
+			return errors.New("positive weight required")
+		}
+	case "proxy":
+		d.Slot = str(m["slot_id"])
+	case "user-agent":
+		d.UA = str(m["user_agent"])
+	case "reserve-credits":
+		d.Reserve = number(m["reserve_credits"])
+	case "disabled-models":
+		d.Block = nil
+		if decode(encode(m["disabled_models"]), &d.Block) != nil {
+			return errors.New("expected model array")
+		}
+	case "clear-cooldown":
+		if d.Hold != "" || d.RateUntil > time.Now().Unix() {
+			return errors.New("当前状态不能通过解除冷却恢复，请查看风险事件")
+		}
+		d.Until = 0
+		d.Failures = 0
+		d.Reason = ""
+	case "delete":
+		if a.busy > 0 || a.active > 0 {
+			return errors.New("account busy")
+		}
+		if e := os.Remove(g.path(a.UID)); e != nil {
+			return errors.New("cannot delete account")
+		}
+		delete(g.accounts, a.UID)
+		return nil
+	default:
+		return errors.New("unknown account operation")
+	}
+	return g.putLocked(d)
+}
+func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
+	all := g.all()
+	id := str(m["uid"])
+	ids := list(m["uids"])
+	if _, ok := m["uids"]; ok && len(ids) == 0 {
+		return nil, errors.New("uids must be a nonempty array")
+	}
+	if id != "" {
+		ids = []any{id}
+	}
+	if len(ids) == 0 {
+		if allowAll {
+			return all, nil
+		}
+		return nil, errors.New("uid required")
+	}
+	out := []*account{}
+	for _, id := range ids {
+		i := slices.IndexFunc(all, func(a *account) bool { return a.UID == str(id) })
+		if i < 0 {
+			return nil, errors.New("unknown uid")
+		}
+		if !slices.Contains(out, all[i]) {
+			out = append(out, all[i])
+		}
+	}
+	return out, nil
+}
+func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error) {
+	switch path {
+	case "settings":
+		if e := g.settings(m); e != nil {
+			return nil, e
+		}
+		return g.state(), nil
+	case "accounts/qr/start", "accounts/qr/poll", "accounts/sms/send", "accounts/sms/login":
+		return g.interactive(ctx, path, m)
+	case "accounts/oauth/start", "accounts/oauth/poll", "accounts/oauth/callback", "accounts/oauth/cancel":
+		return g.authorization(ctx, path, m)
+	case "models/refresh":
+		v, p := g.models(ctx, true)
+		if p != nil {
+			return nil, p
+		}
+		return obj{"ok": true, "data": v}, nil
+	case "proxies/test":
+		g.mu.Lock()
+		slot := str(m["slot_id"])
+		c, e := g.clientLocked(slot)
+		g.mu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		start := time.Now()
+		resp, p := g.send(ctx, route{client: c, slot: slot, ua: agentName("health")}, g.origin+"/", "", nil, nil)
+		if p != nil {
+			return nil, p
+		}
+		resp.Body.Close()
+		return obj{"ok": true, "status": resp.StatusCode, "elapsed_ms": time.Since(start).Milliseconds()}, nil
+	}
+	action := strings.TrimPrefix(path, "accounts/")
+	if action == "recover" && (str(m["uid"]) == "" || m["uids"] != nil) {
+		return nil, errors.New("请逐个确认账号恢复")
+	}
+	all := slices.Contains([]string{"keepalive", "test", "credits/refresh", "checkin", "set-all"}, action)
+	if !strings.HasPrefix(path, "accounts/") && !slices.Contains([]string{"keepalive", "test", "credits/refresh"}, path) {
+		return nil, errors.New("unknown action")
+	}
+	selected, e := g.selected(m, all)
+	if e != nil {
+		return nil, e
+	}
+	rows := []obj{}
+	success := true
+	for _, a := range selected {
+		row := obj{"uid": a.UID, "ok": true}
+		var p *problem
+		switch action {
+		case "test":
+			var models map[string]obj
+			models, p = g.catalog(ctx, a, true)
+			row["models"] = len(models)
+		case "keepalive":
+			p = g.token(ctx, a, "")
+		case "credits", "credits/refresh":
+			row["data"], p = g.balance(ctx, a)
+			if p == nil && action == "credits" {
+				b, issue := g.control(ctx, a, g.points+"/bills?paging.limit=30&type=all&paging.offset=0", nil)
+				row["bills"] = b
+				if issue != nil && issue.Status != 404 {
+					p = issue
+				}
+			}
+		case "checkin":
+			row["data"], p = g.checkin(ctx, a)
+		default:
+			if err := g.change(action, a, m); err != nil {
+				return nil, err
+			}
+		}
+		if p != nil {
+			g.penalize(a, p)
+			row["ok"] = false
+			if p.Status == 429 || restricted(p.Code) || p.Code == "outbound_stopped" || p.Code == "review_required" && len(selected) == 1 {
+				return nil, p
+			}
+			row["error"] = p.Code
+			success = false
+		}
+		rows = append(rows, row)
+	}
+	out := obj{"ok": success, "results": rows}
+	if len(rows) == 1 {
+		maps.Copy(out, rows[0])
+	}
+	return out, nil
+}
+func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/admin/")
+	if r.Method == "GET" {
+		switch path {
+		case "state", "accounts", "proxies", "settings":
+			writeJSON(w, 200, g.state())
+		case "audit", "risks":
+			writeJSON(w, 200, g.auditRows(path == "risks", r.URL.Query().Get("limit")))
+		case "usage":
+			writeJSON(w, 200, g.usage(r.URL.Query().Get("limit")))
+		case "models":
+			models, p := g.models(r.Context(), false)
+			if p != nil {
+				writeProblem(w, p, false)
+				return
+			}
+			writeJSON(w, 200, obj{"ok": true, "data": models})
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
+	if r.Method != "POST" {
+		http.NotFound(w, r)
+		return
+	}
+	if path == "accounts/export" {
+		g.exportAccounts(w, r)
+		return
+	}
+	if path == "accounts/import" {
+		b, p := readBody(w, r, 32<<20)
+		if p != nil {
+			writeProblem(w, p, false)
+			return
+		}
+		var data any
+		if decode(bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf}), &data) != nil {
+			writeProblem(w, fail(400, "invalid_json", "invalid JSON"), false)
+			return
+		}
+		m := object(data)
+		if m == nil {
+			m = obj{"credentials": data}
+		}
+		v, err := g.imports(r.Context(), m, r.URL.Query().Get("mode"), r.URL.Query().Get("preview") == "1")
+		if err != nil {
+			if prob, ok := err.(*problem); ok {
+				writeProblem(w, prob, false)
+				return
+			}
+			writeProblem(w, fail(400, "import", err.Error()), false)
+			return
+		}
+		writeJSON(w, 200, v)
+		return
+	}
+	m, p := readObj(w, r, 4<<20)
+	if p != nil {
+		writeProblem(w, p, false)
+		return
+	}
+	v, e := g.runAdmin(r.Context(), path, m)
+	if e != nil {
+		if prob, ok := e.(*problem); ok {
+			writeProblem(w, prob, false)
+		} else {
+			writeProblem(w, fail(400, "admin", e.Error()), false)
+		}
+		return
+	}
+	writeJSON(w, 200, v)
+}

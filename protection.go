@@ -1,0 +1,350 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+func agentName(label string) string {
+	osName := runtime.GOOS
+	if osName == "windows" {
+		osName = "Windows"
+	} else if osName == "linux" {
+		osName = "Linux"
+	}
+	return "raccoon2api-go/1.0 (" + osName + "; " + label + ")"
+}
+
+type counter struct {
+	Day     string  `json:"day"`
+	Today   int     `json:"today"`
+	Refresh int     `json:"refreshes"`
+	Recent  []int64 `json:"recent_ms"`
+	Review  string  `json:"review,omitempty"`
+	Since   int64   `json:"since,omitempty"`
+}
+
+func (g *gateway) loadLimits() error {
+	b, err := os.ReadFile(filepath.Join(g.dir, "limits.json"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if decode(b, &g.limits) != nil || g.limits == nil {
+		return errors.New("invalid limits.json")
+	}
+	for _, c := range g.limits {
+		if c == nil || c.Today < 0 || !slices.IsSorted(c.Recent) {
+			return errors.New("invalid limit counter")
+		}
+	}
+	return nil
+}
+func (g *gateway) persistLimitsLocked() bool {
+	g.budgetError = atomicSave(filepath.Join(g.dir, "limits.json"), g.limits) != nil
+	return !g.budgetError
+}
+
+// The empty UID owns the gateway-wide counter, including pre-login calls.
+func (g *gateway) countLocked(id string, now time.Time) *counter {
+	c := g.limits[id]
+	if c == nil {
+		c = &counter{}
+		g.limits[id] = c
+	}
+	day := now.In(beijing).Format(time.DateOnly)
+	if c.Day != day {
+		c.Day = day
+		c.Today = 0
+		c.Refresh = 0
+	}
+	for len(c.Recent) > 0 && c.Recent[0] <= now.UnixMilli()-60000 {
+		c.Recent = c.Recent[1:]
+	}
+	return c
+}
+func (c *counter) charge(now time.Time, kind string) {
+	c.Today++
+	if kind == "refresh" {
+		c.Refresh++
+	}
+	ms := now.UnixMilli()
+	if n := len(c.Recent); n > 0 {
+		ms = max(ms, c.Recent[n-1])
+	}
+	c.Recent = append(c.Recent, ms)
+}
+func (c *counter) view() obj {
+	return obj{"day": c.Day, "today": c.Today, "minute": len(c.Recent), "refreshes": c.Refresh}
+}
+func rateError(code string, wait int64) *problem {
+	p := fail(429, code, "request limit reached")
+	p.Wait = max(1, wait)
+	p.Local = true
+	return p
+}
+func (c *counter) check(now time.Time, rpm, day int, scope string) *problem {
+	var p *problem
+	if rpm > 0 && len(c.Recent) >= rpm {
+		ms := c.Recent[len(c.Recent)-rpm] + 60000 - now.UnixMilli()
+		p = rateError(scope+"_rpm", (ms+999)/1000)
+	}
+	if day > 0 && c.Today >= day {
+		t := now.In(beijing)
+		wait := time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, beijing).Unix() - t.Unix()
+		if p == nil || p.Wait < wait {
+			p = rateError(scope+"_daily", wait)
+		}
+	}
+	return p
+}
+func (a *account) rates(cfg Config) (int, int) {
+	rpm, day := a.RPM, a.Daily
+	if rpm == 0 {
+		rpm = cfg.RPM
+	}
+	if day == 0 {
+		day = cfg.Daily
+	}
+	return rpm, day
+}
+func (g *gateway) quotaLocked(a *account, now time.Time) *problem {
+	cfg := g.cfg.Config
+	p := g.countLocked("", now).check(now, cfg.GlobalRPM, cfg.GlobalDaily, "global")
+	if a != nil {
+		rpm, day := a.rates(cfg)
+		q := g.countLocked(a.UID, now).check(now, rpm, day, "account")
+		if p == nil || q != nil && q.Wait > p.Wait {
+			return q
+		}
+	}
+	return p
+}
+func (a *account) blocked(now int64, creditCheck bool) *problem {
+	switch {
+	case a.Hold == "review":
+		return localFailure(403, "review_required", "账号已暂停，需管理员确认恢复")
+	case a.storageError:
+		return localFailure(503, "account_storage", "账号保存失败，已暂停")
+	case a.Disabled:
+		return localFailure(503, "disabled", "账号已停用")
+	case a.Hold == "login":
+		return localFailure(403, "login_required", "账号需要重新授权")
+	case a.Hold == "credits" && !creditCheck:
+		return localFailure(402, "credits", "请先确认余额已恢复")
+	case a.RateUntil > now:
+		return rateError("upstream_limit", a.RateUntil-now)
+	case a.Until > now:
+		return localFailure(503, "cooldown", "账号冷却中")
+	}
+	return nil
+}
+func localFailure(status int, code, msg string) *problem {
+	p := fail(status, code, msg)
+	p.Local = true
+	return p
+}
+
+type backgroundKey struct{}
+type creditCheckKey struct{}
+type permit struct {
+	g          *gateway
+	a          *account
+	kind       string
+	cancel     context.CancelFunc
+	start      time.Time
+	background bool
+	once       sync.Once
+}
+
+func category(path string) string {
+	switch {
+	case strings.HasSuffix(path, "/refresh"):
+		return "refresh"
+	case strings.HasSuffix(path, "/model_catalog"):
+		return "catalog"
+	case strings.Contains(path, "/images/"):
+		return "image"
+	case strings.HasSuffix(path, "/messages"), strings.HasSuffix(path, "/chat/completions"):
+		return "inference"
+	case strings.Contains(path, "/points/"), strings.HasSuffix(path, "/setting_info"):
+		return "points"
+	case strings.HasSuffix(path, "/"):
+		return "proxy"
+	}
+	return "auth"
+}
+
+// Reserve both budgets under one lock. The durable reservation precedes network I/O.
+// Never refund a transport error: the remote endpoint may already have acted.
+func (g *gateway) begin(ctx context.Context, rt route, kind string) (context.Context, *permit, *problem) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cfg := g.cfg.Config
+	if cfg.Stop {
+		return ctx, nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
+	}
+	if ctx.Err() != nil {
+		return ctx, nil, netProblem(ctx.Err())
+	}
+	now := time.Now()
+	a := rt.owner
+	bg := ctx.Value(backgroundKey{}) == true
+	if bg && !cfg.Enabled {
+		return ctx, nil, localFailure(503, "paused", "后台任务暂停")
+	}
+	if a != nil {
+		if g.accounts[a.UID] != a || a.version != rt.version || (!rt.reauth && a.Access != rt.access) || bg && a.TasksOff {
+			return ctx, nil, localFailure(409, "changed", "账号已变更")
+		}
+		if p := a.blocked(now.Unix(), ctx.Value(creditCheckKey{}) == true); p != nil && !(rt.reauth && p.Code == "login_required") {
+			return ctx, nil, p
+		}
+		if a.active >= a.concurrencyLimit(cfg) {
+			return ctx, nil, rateError("account_busy", 1)
+		}
+	}
+	if g.active >= cfg.GlobalConcurrent {
+		return ctx, nil, rateError("global_busy", 1)
+	}
+	if p := g.quotaLocked(a, now); p != nil {
+		return ctx, nil, p
+	}
+	global := g.countLocked("", now)
+	prevGlobal := *global
+	global.charge(now, kind)
+	var prevAccount counter
+	if a != nil {
+		counter := g.countLocked(a.UID, now)
+		prevAccount = *counter
+		counter.charge(now, kind)
+	}
+	if !g.persistLimitsLocked() {
+		// No network operation has started when local persistence fails.
+		*global = prevGlobal
+		if a != nil {
+			*g.limits[a.UID] = prevAccount
+		}
+		return ctx, nil, localFailure(503, "budget_storage", "请求预算无法保存，已拒绝出站")
+	}
+	child, cancel := context.WithCancel(ctx)
+	ticket := &permit{g: g, a: a, kind: kind, cancel: cancel, start: now, background: bg}
+	g.outbound[ticket] = struct{}{}
+	g.active++
+	if a != nil {
+		a.active++
+	}
+	return child, ticket, nil
+}
+func (t *permit) finish(status int) {
+	t.once.Do(func() {
+		t.cancel()
+		g := t.g
+		g.mu.Lock()
+		delete(g.outbound, t)
+		g.active--
+		uid := ""
+		if t.a != nil {
+			t.a.active--
+			uid = t.a.UID
+		}
+		g.mu.Unlock()
+		g.audit(obj{"event": "request", "account": uid, "kind": t.kind, "background": t.background, "status": status, "elapsed_ms": time.Since(t.start).Milliseconds()})
+	})
+}
+
+type accountedBody struct {
+	io.ReadCloser
+	ticket *permit
+	status int
+}
+
+func (t *permit) observe(p *problem) {
+	if p == nil || p.Handled {
+		return
+	}
+	if t.a != nil && (restricted(p.Code) || p.Status == 429 || p.Status == 402) {
+		t.g.penalize(t.a, p)
+	} else if t.a == nil || p.Status == 401 {
+		id := ""
+		if t.a != nil {
+			id = t.a.UID
+		}
+		t.g.audit(obj{"event": "error", "kind": t.kind, "account": id, "status": p.Status, "code": p.Code, "background": t.background})
+	}
+}
+
+func (b *accountedBody) Close() error {
+	defer b.ticket.finish(b.status)
+	return b.ReadCloser.Close()
+}
+
+func (g *gateway) audit(m obj) {
+	m["ts"] = time.Now().Unix()
+	g.auditMu.Lock()
+	defer g.auditMu.Unlock()
+	path := filepath.Join(g.dir, "audit.jsonl")
+	if info, e := os.Stat(path); e == nil && info.Size() >= 32<<20 {
+		if os.Rename(path, path+".1") != nil {
+			g.auditError = true
+			return
+		}
+	}
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if e == nil {
+		_, e = f.Write(append(encode(m), '\n'))
+		if err := f.Close(); e == nil {
+			e = err
+		}
+	}
+	g.auditError = e != nil
+}
+func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
+	n, _ := strconv.Atoi(limit)
+	if n < 1 {
+		n = 200
+	}
+	n = min(n, 2000)
+	g.auditMu.Lock()
+	defer g.auditMu.Unlock()
+	rows := []obj{}
+	path := filepath.Join(g.dir, "audit.jsonl")
+	for _, name := range []string{path + ".1", path} {
+		f, e := os.Open(name)
+		if e != nil {
+			continue
+		}
+		s := bufio.NewScanner(f)
+		if info, err := f.Stat(); !onlyEvents && err == nil && info.Size() > int64(n+1)*1024 {
+			_, _ = f.Seek(-int64(n+1)*1024, io.SeekEnd)
+			s.Scan()
+		}
+		for s.Scan() {
+			if onlyEvents && strings.Contains(s.Text(), `"event":"request"`) {
+				continue
+			}
+			var m obj
+			if decode(s.Bytes(), &m) == nil {
+				rows = append(rows, m)
+				if len(rows) > n {
+					rows = rows[1:]
+				}
+			}
+		}
+		f.Close()
+	}
+	slices.Reverse(rows)
+	return obj{"ok": true, "rows": rows, "audit_error": g.auditError}
+}

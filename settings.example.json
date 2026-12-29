@@ -1,0 +1,25 @@
+{
+  "raccoon": {
+    "enabled": false,
+    "outbound_stopped": false,
+    "global_rpm": 0,
+    "global_daily_limit": 0,
+    "rpm": 0,
+    "daily_limit": 0,
+    "global_max_concurrent": 32,
+    "max_concurrent": 2,
+    "hourly_limit": 0,
+    "models_ttl_seconds": 600,
+    "model_aliases": {},
+    "include_upstream_hidden": true,
+    "images_enabled": true,
+    "refresh_skew_seconds": 300,
+    "timeout_seconds": 30,
+    "chat_deadline_seconds": 360,
+    "stream_timeout_seconds": 600,
+    "body_timeout_seconds": 300,
+    "stream_heartbeat_seconds": 15,
+    "credits_auto_claim": false
+  },
+  "proxy_slots": []
+}

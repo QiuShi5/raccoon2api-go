@@ -1,0 +1,409 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+type problem struct {
+	Status        int
+	Code, Message string
+	Wait          int64
+	Local         bool
+	Handled       bool
+}
+
+func (p *problem) Error() string { return p.Message }
+func fail(status int, code, msg string) *problem {
+	return &problem{Status: status, Code: code, Message: msg}
+}
+func netProblem(err error) *problem {
+	var n net.Error
+	if errors.Is(err, context.Canceled) {
+		return fail(499, "cancelled", "client disconnected")
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &n) && n.Timeout() {
+		return fail(504, "timeout", "upstream timeout")
+	}
+	return fail(502, "transport", "upstream connection failed")
+}
+
+type metric struct {
+	Requests   int64 `json:"requests"`
+	Errors     int64 `json:"errors"`
+	Reused     int64 `json:"reused"`
+	LastMS     int64 `json:"last_ms"`
+	LastStatus int   `json:"last_status"`
+	DNS        int64 `json:"dns_ms"`
+	Connect    int64 `json:"connect_ms"`
+	TLS        int64 `json:"tls_ms"`
+	TTFB       int64 `json:"ttfb_ms"`
+}
+type route struct {
+	reauth                   bool
+	owner                    *account
+	client                   *http.Client
+	slot, ua, access, office string
+	version                  uint64
+}
+
+func (g *gateway) clientLocked(slot string) (*http.Client, error) {
+	var proxy *url.URL
+	if slot != "" || len(g.cfg.Slots) > 0 {
+		for _, p := range g.cfg.Slots {
+			if p.ID == slot && p.Enabled {
+				proxy, _ = url.Parse(p.URL)
+				break
+			}
+		}
+		if proxy == nil {
+			return nil, errors.New("proxy unavailable")
+		}
+	}
+	if c := g.clients[slot]; c != nil {
+		return c, nil
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	if proxy != nil {
+		t.Proxy = http.ProxyURL(proxy)
+	}
+	t.MaxIdleConnsPerHost = envInt("RACCOON_UPSTREAM_POOL_MAX_IDLE", 4)
+	t.IdleConnTimeout = seconds(envInt("RACCOON_UPSTREAM_POOL_IDLE_SECONDS", 60))
+	t.DisableKeepAlives = os.Getenv("RACCOON_UPSTREAM_POOL") == "0"
+	t.DialContext = (&net.Dialer{Timeout: seconds(g.cfg.Config.Timeout), KeepAlive: 30 * time.Second}).DialContext
+	c := &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	g.clients[slot] = c
+	return c, nil
+}
+func (g *gateway) route(a *account) (route, *problem) { return g.routeFor(context.Background(), a) }
+func (g *gateway) routeFor(ctx context.Context, a *account) (route, *problem) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p := a.blocked(time.Now().Unix(), ctx.Value(creditCheckKey{}) == true); p != nil {
+		return route{}, p
+	}
+	if g.accounts[a.UID] != a {
+		return route{}, fail(503, "unavailable", "account paused")
+	}
+	c, e := g.clientLocked(a.Slot)
+	if e != nil {
+		return route{}, fail(503, "proxy", "assigned proxy unavailable")
+	}
+	return route{owner: a, client: c, slot: a.Slot, ua: a.UA, access: a.Access, office: a.Office, version: a.version}, nil
+}
+func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []byte, h http.Header) (*http.Response, *problem) {
+	method := "GET"
+	if body != nil {
+		method = "POST"
+	}
+	req, e := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
+	if e != nil {
+		return nil, fail(500, "config", "invalid upstream")
+	}
+	if h != nil {
+		req.Header = h.Clone()
+	}
+	req.Header.Set("User-Agent", rt.ua)
+	if rt.office != "" {
+		req.Header.Set("X-Org-Code", rt.office)
+	}
+	if rt.access != "" {
+		req.Header.Set("Authorization", "Bearer "+rt.access)
+	}
+	if ct != "" {
+		req.Header.Set("Content-Type", ct)
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "application/json")
+	}
+	var reused atomic.Bool
+	started := time.Now()
+	var dns, connect, handshake, ttfb atomic.Int64
+	start := func(n *atomic.Int64) { n.Store(-time.Since(started).Nanoseconds()) }
+	end := func(n *atomic.Int64) { n.Add(time.Since(started).Nanoseconds()) }
+	trace := &httptrace.ClientTrace{
+		GotConn:  func(i httptrace.GotConnInfo) { reused.Store(i.Reused) },
+		DNSStart: func(httptrace.DNSStartInfo) { start(&dns) }, DNSDone: func(httptrace.DNSDoneInfo) { end(&dns) },
+		ConnectStart: func(string, string) { start(&connect) }, ConnectDone: func(string, string, error) { end(&connect) },
+		TLSHandshakeStart: func() { start(&handshake) }, TLSHandshakeDone: func(tls.ConnectionState, error) { end(&handshake) },
+		GotFirstResponseByte: func() { end(&ttfb) },
+	}
+	child, ticket, p := g.begin(ctx, rt, category(path))
+	if p != nil {
+		return nil, p
+	}
+	resp, e := rt.client.Do(req.WithContext(httptrace.WithClientTrace(child, trace)))
+	if e == nil {
+		resp.Body = &accountedBody{resp.Body, ticket, resp.StatusCode}
+	} else {
+		ticket.finish(0)
+	}
+	g.mu.Lock()
+	m := g.stats[rt.slot]
+	if m == nil {
+		m = &metric{}
+		g.stats[rt.slot] = m
+	}
+	m.Requests++
+	m.LastMS = time.Since(started).Milliseconds()
+	ms := func(n *atomic.Int64) int64 { return max(0, time.Duration(n.Load()).Milliseconds()) }
+	m.DNS, m.Connect, m.TLS, m.TTFB = ms(&dns), ms(&connect), ms(&handshake), ms(&ttfb)
+	if reused.Load() {
+		m.Reused++
+	}
+	m.LastStatus = 0
+	if resp != nil {
+		m.LastStatus = resp.StatusCode
+	}
+	if e != nil || m.LastStatus >= 400 {
+		m.Errors++
+	}
+	g.mu.Unlock()
+	if e != nil {
+		return nil, netProblem(e)
+	}
+	return resp, nil
+}
+func readJSON(resp *http.Response, limit int64) (raw []byte, decoded obj, problemOut *problem) {
+	defer resp.Body.Close()
+	// Close releases the network permit. Apply a refusal before another
+	// request can take its place, even for optional metadata calls.
+	defer func() {
+		applyRetryAfter(resp, problemOut)
+		if b, ok := resp.Body.(*accountedBody); ok {
+			b.ticket.observe(problemOut)
+		}
+	}()
+	b, e := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if e != nil {
+		return nil, nil, netProblem(e)
+	}
+	if int64(len(b)) > limit {
+		return nil, nil, fail(502, "response_limit", "upstream response too large")
+	}
+	var m obj
+	if decode(b, &m) != nil || m == nil {
+		if resp.StatusCode >= 400 || restrictedMessage(string(b)) {
+			return nil, nil, classifyText(resp.StatusCode, string(b))
+		}
+		return nil, nil, fail(502, "invalid_response", "expected an upstream JSON object")
+	}
+	return b, m, classify(resp.StatusCode, m)
+}
+func (g *gateway) jsonCall(ctx context.Context, rt route, path string, in obj) (out obj, issue *problem) {
+	defer func() {
+		if rt.owner != nil && issue != nil && (issue.Status != 401 || strings.HasSuffix(path, "/refresh")) {
+			g.penalize(rt.owner, issue)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, seconds(g.config().Timeout))
+	defer cancel()
+	var b []byte
+	if in != nil {
+		b = encode(in)
+	}
+	resp, p := g.send(ctx, rt, path, "application/json", b, nil)
+	if p != nil {
+		return nil, p
+	}
+	_, m, p := readJSON(resp, 8<<20)
+	if p != nil {
+		return nil, p
+	}
+	if data := object(m["data"]); data != nil {
+		return data, nil
+	}
+	return m, nil
+}
+
+// Serialize rotating refresh credentials and ignore late results after an account edit.
+func (g *gateway) token(ctx context.Context, a *account, failed string) (issue *problem) {
+	at := time.Now()
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	defer func() {
+		if issue != nil {
+			g.penalize(a, issue)
+		}
+	}()
+	if p := g.refreshLocked(ctx, a, failed, at); p != nil {
+		return p
+	}
+	// Imported credentials and newly rotated IAM tokens need the same handshake as login.
+	g.mu.Lock()
+	access, confirmed := a.Access, a.confirmed
+	g.mu.Unlock()
+	if !isIAM(access) || confirmed == digest(access) {
+		return nil
+	}
+	rt, p := g.routeFor(ctx, a)
+	if p != nil {
+		return p
+	}
+	if p := g.confirmIAM(ctx, rt); p != nil {
+		return p
+	}
+	g.mu.Lock()
+	a.confirmed = digest(rt.access)
+	g.mu.Unlock()
+	return nil
+}
+
+// Caller holds the account's refreshMu.
+func (g *gateway) refreshLocked(ctx context.Context, a *account, failed string, at time.Time) *problem {
+	rt, p := g.routeFor(ctx, a)
+	if p != nil {
+		return p
+	}
+	g.mu.Lock()
+	exp, refresh, skew, updated := a.Exp, a.Refresh, g.cfg.Config.Skew, a.refreshed
+	g.mu.Unlock()
+	if failed != "" && failed != rt.access {
+		return nil
+	}
+	// A legacy six-hour window would rotate an ordinary two-hour token on every busy minute.
+	skew = min(skew, 300)
+	if failed == "" && (exp == 0 || exp > time.Now().Unix()+int64(skew) || updated.After(at) || time.Since(updated) < time.Minute && exp > time.Now().Unix()) {
+		return nil
+	}
+	if failed != "" && !updated.IsZero() && time.Since(updated) < time.Minute {
+		return fail(401, "auth", "refreshed token was rejected")
+	}
+	if refresh == "" {
+		if failed == "" && (exp == 0 || exp > time.Now().Unix()) {
+			return nil
+		}
+		return fail(401, "auth", "login required")
+	}
+	m, p := g.jsonCall(ctx, rt, g.auth+"/refresh", obj{"refresh_token": refresh})
+	if p != nil {
+		return p
+	}
+	access := first(m, "access_token", "accessToken", "token")
+	if access == "" {
+		return fail(401, "refresh", "empty access token")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if a.Access != rt.access || a.Refresh != refresh || g.accounts[a.UID] != a {
+		return fail(409, "changed", "account changed")
+	}
+	d := a.Account
+	if id := first(m, "uid", "user_id"); id != "" && id != d.UID && !strings.HasPrefix(d.UID, "pu-") {
+		return fail(401, "refresh", "account mismatch")
+	}
+	d.Access = access
+	if t := first(m, "refresh_token", "refreshToken"); t != "" {
+		d.Refresh = t
+	}
+	d.Exp = expiry(int64(number(m["expires_at"])), access)
+	expired := d.Exp != 0 && d.Exp <= time.Now().Unix()
+	if err := g.saveLocked(a, d); err != nil {
+		a.Account = d
+		log.Print(err)
+		return fail(500, "storage", "credential persistence failed")
+	}
+	a.refreshed = time.Now()
+	if expired {
+		return fail(401, "auth", "login required")
+	}
+	return nil
+}
+func (g *gateway) control(ctx context.Context, a *account, path string, in obj) (out obj, issue *problem) {
+	defer func() {
+		if issue != nil {
+			g.penalize(a, issue)
+		}
+	}()
+	if p := g.token(ctx, a, ""); p != nil {
+		return nil, p
+	}
+	rt, p := g.routeFor(ctx, a)
+	if p != nil {
+		return nil, p
+	}
+	m, p := g.jsonCall(ctx, rt, path, in)
+	if p == nil || p.Status != 401 || p.Handled {
+		return m, p
+	}
+	if p = g.token(ctx, a, rt.access); p != nil {
+		return nil, p
+	}
+	rt, p = g.routeFor(ctx, a)
+	if p != nil {
+		return nil, p
+	}
+	return g.jsonCall(ctx, rt, path, in)
+}
+func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
+	ctx = context.WithValue(ctx, creditCheckKey{}, true)
+	m, p := g.control(ctx, a, g.points+"/balance", nil)
+	if p != nil {
+		return nil, p
+	}
+	if m["available_points"] == nil {
+		return nil, fail(502, "balance", "available_points missing")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accounts[a.UID] != a {
+		return nil, fail(409, "deleted", "account removed")
+	}
+	d := a.Account
+	restored := d.Hold == "credits" && number(m["available_points"]) > d.Reserve
+	if restored {
+		d.Hold, d.HeldAt, d.Reason, d.Until, d.Failures = "", 0, "", 0, 0
+	}
+	d.Balance = m
+	d.CreditAt = time.Now().Unix()
+	if err := g.saveLocked(a, d); err != nil {
+		return nil, fail(500, "storage", err.Error())
+	}
+	if restored {
+		g.audit(obj{"account": a.UID, "event": "recovered", "code": "balance"})
+	}
+	return m, nil
+}
+func (g *gateway) alert(c Config, id, code string) {
+	m := obj{"uid": id, "code": code}
+	msg := fmt.Sprintf("raccoon2api-go %s · %s", id, code)
+	if c.HookKind == "feishu" {
+		m = obj{"msg_type": "text", "content": obj{"text": msg}}
+	} else if c.HookKind == "wecom" {
+		m = obj{"msgtype": "text", "text": obj{"content": msg}}
+	}
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ctx, t, p := g.begin(context.Background(), route{}, "alert")
+	if p != nil {
+		return
+	}
+	status := 0
+	defer func() { t.finish(status) }()
+	req, err := http.NewRequestWithContext(ctx, "POST", c.Webhook, bytes.NewReader(encode(m)))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	r, err := client.Do(req)
+	if err == nil {
+		status = r.StatusCode
+		r.Body.Close()
+	} else {
+		log.Print("alert delivery failed")
+	}
+}

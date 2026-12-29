@@ -1,0 +1,501 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type obj = map[string]any
+
+const defaultModel = "raccoon-8c4485"
+const defaultAlias = "raccoon-chat-ml-5-5"
+const imageModel = "raccoon-image-gen"
+
+var images = []string{imageModel, "gpt-image-1", "gpt-image-1-mini", "gpt-image-2", "gpt-image-2.5", "dall-e-2", "dall-e-3"}
+var validID = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}$`)
+
+func nonce(n int) string {
+	b := make([]byte, n)
+	if _, e := rand.Read(b); e != nil {
+		panic(e)
+	}
+	return hex.EncodeToString(b)
+}
+func digest(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func str(v any) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+func number(v any) float64        { n, _ := strconv.ParseFloat(str(v), 64); return n }
+func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
+func object(v any) obj            { x, _ := v.(obj); return x }
+func list(v any) []any            { x, _ := v.([]any); return x }
+func first(m obj, keys ...string) string {
+	for _, k := range keys {
+		if v := str(m[k]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+func encode(x any) []byte { b, _ := json.Marshal(x); return b }
+func decode(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("invalid trailing JSON")
+	}
+	return nil
+}
+func atomicSave(path string, x any) error {
+	b, e := json.MarshalIndent(x, "", "  ")
+	if e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(path), ".state-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if _, e = f.Write(b); e == nil {
+		e = f.Sync()
+	}
+	if err := f.Close(); err != nil && e == nil {
+		e = err
+	}
+	if e != nil {
+		return e
+	}
+	return os.Rename(f.Name(), path)
+}
+
+type Config struct {
+	GlobalRPM        int               `json:"global_rpm"`
+	GlobalDaily      int               `json:"global_daily_limit"`
+	RPM              int               `json:"rpm"`
+	Daily            int               `json:"daily_limit"`
+	Stop             bool              `json:"outbound_stopped"`
+	Enabled          bool              `json:"enabled"`
+	Images           bool              `json:"images_enabled"`
+	Hidden           bool              `json:"include_upstream_hidden"`
+	Aliases          map[string]string `json:"model_aliases"`
+	Concurrent       int               `json:"max_concurrent"`
+	GlobalConcurrent int               `json:"global_max_concurrent"`
+	Hourly           int               `json:"hourly_limit"`
+	Busy             int               `json:"busy_wait_seconds"`
+	TTL              int               `json:"models_ttl_seconds"`
+	Skew             int               `json:"refresh_skew_seconds"`
+	Timeout          int               `json:"timeout_seconds"`
+	StreamTimeout    int               `json:"stream_timeout_seconds"`
+	BodyTimeout      int               `json:"body_timeout_seconds"`
+	Heartbeat        int               `json:"stream_heartbeat_seconds"`
+	Deadline         int               `json:"chat_deadline_seconds"`
+	ImageTimeout     int               `json:"image_timeout_seconds"`
+	ImageCost        float64           `json:"image_cost_points"`
+	ImageRetries     int               `json:"image_timeout_retries"`
+	ImageLimiter     int               `json:"image_limiter_retries"`
+	ImageWait        int               `json:"image_limiter_wait_seconds"`
+	Soft             int               `json:"soft_cooldown_seconds"`
+	SoftMax          int               `json:"soft_cooldown_max_seconds"`
+	Auth             int               `json:"auth_cooldown_seconds"`
+	AuthMax          int               `json:"auth_cooldown_max_seconds"`
+	Err              int               `json:"err_cooldown_seconds"`
+	Threshold        int               `json:"err_threshold"`
+	Credit           int               `json:"credit_cooldown_seconds"`
+	Restrict         int               `json:"restrict_ttl_seconds"`
+	Guard            bool              `json:"loop_guard"`
+	Extra            []string          `json:"chat_extra_fields"`
+	AutoClaim        bool              `json:"credits_auto_claim"`
+	Callback         string            `json:"callback_base"`
+	Webhook          string            `json:"alert_webhook_url,omitempty"`
+	HookKind         string            `json:"alert_webhook_kind"`
+	Dedup            int               `json:"alert_dedup_seconds"`
+}
+type Slot struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+	Max     int    `json:"max_accounts"`
+}
+type Settings struct {
+	Config Config `json:"raccoon"`
+	Slots  []Slot `json:"proxy_slots"`
+}
+
+func defaults() Settings {
+	return Settings{Slots: []Slot{}, Config: Config{
+		GlobalConcurrent: 32,
+		Images:           true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
+	}}
+}
+func (s Settings) validate() error {
+	c := s.Config
+	if min(c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
+		return errors.New("request limits must be non-negative integers")
+	}
+	if c.GlobalConcurrent < 1 || c.GlobalConcurrent > 1000 || c.Concurrent < 1 || c.Concurrent > 1000 {
+		return errors.New("global_max_concurrent and max_concurrent must be integers from 1 to 1000")
+	}
+	if c.Hourly < 0 || c.Timeout < 1 || c.StreamTimeout < 1 || c.ImageTimeout < 1 || c.Threshold < 1 || c.TTL < 1 || c.ImageRetries > 10 || c.ImageLimiter > 10 || c.ImageCost < 0 || c.Skew < 0 {
+		return errors.New("invalid limits or timeouts")
+	}
+	var v obj
+	_ = decode(encode(c), &v)
+	for k, n := range v {
+		if strings.HasSuffix(k, "_seconds") || strings.HasSuffix(k, "_retries") {
+			if number(n) < 0 || number(n) > 31536000 {
+				return errors.New("invalid " + k)
+			}
+		}
+	}
+	for _, raw := range []string{c.Webhook, c.Callback} {
+		if raw != "" {
+			u, e := url.Parse(raw)
+			if e != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				return errors.New("invalid service URL")
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range s.Slots {
+		u, e := url.Parse(p.URL)
+		if !validID.MatchString(p.ID) || seen[p.ID] || p.Max < 0 || e != nil || u.Hostname() == "" || u.Port() == "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return errors.New("invalid proxy slot or duplicate id")
+		}
+		switch u.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return errors.New("invalid proxy scheme")
+		}
+		seen[p.ID] = true
+	}
+	return nil
+}
+
+type Account struct {
+	RPM        int      `json:"rpm"`
+	Daily      int      `json:"daily_limit"`
+	Hold       string   `json:"hold,omitempty"`
+	HeldAt     int64    `json:"held_at,omitempty"`
+	RateUntil  int64    `json:"rate_until,omitempty"`
+	UID        string   `json:"uid"`
+	Name       string   `json:"nickname"`
+	Access     string   `json:"access_token"`
+	Refresh    string   `json:"refresh_token,omitempty"`
+	Office     string   `json:"office_identity,omitempty"`
+	Phone      string   `json:"phone,omitempty"`
+	JetID      string   `json:"jet_id,omitempty"`
+	JetRef     string   `json:"jet_ref,omitempty"`
+	Created    int64    `json:"created_at,omitempty"`
+	Exp        int64    `json:"expires_at"`
+	UA         string   `json:"user_agent"`
+	Slot       string   `json:"proxy_slot"`
+	Disabled   bool     `json:"disabled"`
+	TasksOff   bool     `json:"tasks_disabled"`
+	Note       string   `json:"note"`
+	Group      string   `json:"group"`
+	Weight     int      `json:"weight"`
+	Concurrent int      `json:"max_concurrent"` // Zero inherits the current per-account default.
+	Reserve    float64  `json:"reserve_credits"`
+	Block      []string `json:"disabled_models"`
+	Balance    obj      `json:"balance,omitempty"`
+	CreditAt   int64    `json:"credit_at,omitempty"`
+	Until      int64    `json:"cooldown_until"`
+	Reason     string   `json:"reason"`
+	Failures   int      `json:"failures"`
+	Claim      string   `json:"checkin_status,omitempty"`
+}
+
+// All mutable account fields are protected by gateway.mu. Slow operations never hold it.
+type account struct {
+	// Immutable identity also available when there is no lock on the mutable snapshot.
+	UID string
+	Account
+	refreshMu, catalogMu, claimMu sync.Mutex
+	models                        map[string]obj
+	fetched, refreshed            time.Time
+	busy                          int
+	calls                         []time.Time
+	picks                         int64
+	version                       uint64
+	confirmed                     string // digest of the IAM token confirmed for this session
+	alertAt                       time.Time
+	storageError                  bool
+	active                        int
+	catalogFinished               time.Time
+	catalogErr                    *problem
+}
+type affinity struct {
+	uid   string
+	until time.Time
+}
+type gateway struct {
+	limits                                                 map[string]*counter
+	auditMu                                                sync.Mutex
+	budgetError, auditError                                bool
+	active                                                 int
+	outbound                                               map[*permit]struct{}
+	mu                                                     sync.Mutex
+	dir, origin, llm, auth, points, points2, key, password string
+	cfg                                                    Settings
+	accounts                                               map[string]*account
+	clients                                                map[string]*http.Client
+	stats                                                  map[string]*metric
+	sessions                                               map[string]time.Time
+	sticky                                                 map[string]affinity
+	oauth                                                  map[string]*login
+	smsSent                                                map[string]time.Time
+	handlers                                               chan struct{}
+	inflight                                               int
+	callbackPort                                           int
+	journal                                                sync.Mutex
+	attempts                                               map[string][]time.Time
+}
+
+func newGateway(dir string) (*gateway, error) {
+	dir = filepath.Clean(dir)
+	g := &gateway{
+		limits: map[string]*counter{}, outbound: map[*permit]struct{}{},
+		dir: dir, origin: base("WB_RACCOON_ORIGIN", "https://xiaohuanxiong.com"),
+		callbackPort: envInt("RACCOON_PORT", 8788),
+		key:          os.Getenv("RACCOON_API_KEY"), password: os.Getenv("RACCOON_ADMIN_PASSWORD"),
+		cfg: defaults(), accounts: map[string]*account{}, clients: map[string]*http.Client{},
+		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sticky: map[string]affinity{},
+		oauth: map[string]*login{}, attempts: map[string][]time.Time{}, smsSent: map[string]time.Time{},
+		handlers: make(chan struct{}, envInt("RACCOON_MAX_HANDLERS", 96)),
+	}
+	// Existing installations may have configured only the environment variable.
+	g.cfg.Config.GlobalConcurrent = envInt("RACCOON_MAX_CONCURRENT_CHAT", g.cfg.Config.GlobalConcurrent)
+	g.llm = base("WB_RACCOON_LLM_BASE", g.origin+"/api/web/llm/v2")
+	g.auth = base("WB_RACCOON_AUTH_BASE", g.origin+"/api/web/auth/v1")
+	g.points = base("WB_RACCOON_POINTS_BASE", g.origin+"/api/web/points/v1")
+	g.points2 = base("WB_RACCOON_POINTS_V2_BASE", g.origin+"/api/web/points/v2")
+	for _, v := range []string{g.origin, g.llm, g.auth, g.points, g.points2} {
+		u, e := url.Parse(v)
+		if e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+			return nil, errors.New("invalid upstream URL")
+		}
+	}
+	path := filepath.Join(dir, "raccoon")
+	if e := os.MkdirAll(path, 0700); e != nil {
+		return nil, e
+	}
+	settings := filepath.Join(dir, "settings.json")
+	if b, e := os.ReadFile(settings); e == nil {
+		if e = decode(b, &g.cfg); e != nil {
+			return nil, e
+		}
+	} else if !os.IsNotExist(e) {
+		return nil, e
+	} else if e = atomicSave(settings, g.cfg); e != nil {
+		return nil, e
+	}
+	if n, e := strconv.Atoi(os.Getenv("RACCOON_CHAT_DEADLINE_SECONDS")); e == nil {
+		g.cfg.Config.Deadline = n
+	}
+	if e := g.cfg.validate(); e != nil {
+		return nil, e
+	}
+	if err := g.loadLimits(); err != nil {
+		return nil, err
+	}
+	entries, e := os.ReadDir(path)
+	if e != nil {
+		return nil, e
+	}
+	for _, f := range entries {
+		if !strings.HasSuffix(f.Name(), ".json") || f.Name() == "state.json" || f.Name() == "provider-catalog.json" {
+			continue
+		}
+		if !f.Type().IsRegular() {
+			return nil, errors.New("invalid account file")
+		}
+		b, e := os.ReadFile(filepath.Join(path, f.Name()))
+		if e != nil {
+			return nil, e
+		}
+		var a Account
+		if decode(b, &a) != nil || a.UID+".json" != f.Name() {
+			return nil, fmt.Errorf("invalid account %s", f.Name())
+		}
+		if a.Hold == "" && restricted(a.Reason) && a.Until > time.Now().Unix() {
+			a.Hold = "review"
+			a.HeldAt = time.Now().Unix()
+		}
+		if err := g.putLocked(a); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+func (g *gateway) path(id string) string { return filepath.Join(g.dir, "raccoon", id+".json") }
+func (g *gateway) config() Config        { g.mu.Lock(); defer g.mu.Unlock(); return g.cfg.Config }
+func (g *gateway) all() []*account {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]*account, 0, len(g.accounts))
+	for _, a := range g.accounts {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out
+}
+func jwt(token string) obj {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	b, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	var m obj
+	_ = decode(b, &m)
+	return m
+}
+func expiry(exp int64, at string) int64 {
+	if exp == 0 {
+		exp = int64(number(jwt(at)["exp"]))
+	}
+	if exp > 1e11 {
+		exp /= 1000
+	}
+	return exp
+}
+func (g *gateway) saveLocked(a *account, d Account) error {
+	if e := atomicSave(g.path(d.UID), d); e != nil {
+		a.storageError = true
+		return errors.New("cannot persist account")
+	}
+	a.storageError = false
+	a.Account = d
+	return nil
+}
+func (g *gateway) validateAccountLocked(d *Account) error {
+	if d.RPM < 0 || d.Daily < 0 {
+		return errors.New("invalid account request limits")
+	}
+	if d.Created <= 0 {
+		d.Created = time.Now().UnixMilli()
+	}
+	if strings.ContainsAny(d.Office, "\r\n") || len(d.Refresh) > 16384 || strings.ContainsAny(d.Refresh, "\r\n") {
+		return errors.New("invalid credential fields")
+	}
+	if d.Concurrent < 0 || d.Concurrent > 1000 {
+		return errors.New("account max_concurrent must be from 0 to 1000")
+	}
+	if !validID.MatchString(d.UID) || !filepath.IsLocal(d.UID+".json") || strings.EqualFold(d.UID, "state") || strings.EqualFold(d.UID, "provider-catalog") || d.Access == "" || len(d.Access) > 16384 || strings.ContainsAny(d.Access, "\r\n") {
+		return errors.New("invalid uid or access_token")
+	}
+	if d.UA == "" {
+		d.UA = agentName("instance/" + nonce(10))
+	}
+	if len(d.UA) > 256 || strings.IndexFunc(d.UA, func(r rune) bool { return r < 32 || r > 126 }) >= 0 || strings.TrimSpace(d.UA) == "" {
+		return errors.New("invalid user_agent")
+	}
+	for id, a := range g.accounts {
+		if runtime.GOOS == "windows" && id != d.UID && strings.EqualFold(id, d.UID) {
+			return errors.New("account filename already in use")
+		}
+		if id != d.UID && strings.EqualFold(strings.TrimSpace(d.UA), strings.TrimSpace(a.UA)) {
+			return errors.New("user_agent already assigned")
+		}
+	}
+	if d.Weight == 0 {
+		d.Weight = 1
+	}
+	if d.Weight < 1 || d.Weight > 100 || d.Reserve < 0 {
+		return errors.New("invalid weight or reserve")
+	}
+	d.Exp = expiry(d.Exp, d.Access)
+	if err := g.assignLocked(d); err != nil {
+		return err
+	}
+	if a := g.accounts[d.UID]; a != nil && (a.busy > 0 || a.active > 0) {
+		return errors.New("account in use")
+	}
+	return nil
+}
+func (g *gateway) putLocked(d Account) error {
+	if e := g.validateAccountLocked(&d); e != nil {
+		return e
+	}
+	return g.commitAccountLocked(d)
+}
+func (g *gateway) commitAccountLocked(d Account) error {
+	a := g.accounts[d.UID]
+	if a == nil {
+		a = &account{UID: d.UID}
+	}
+	if lock := g.limits[d.UID]; lock != nil && lock.Review != "" {
+		d.Hold = "review"
+		d.Reason = lock.Review
+		d.HeldAt = lock.Since
+	}
+	if a.Access != d.Access {
+		a.refreshed = time.Time{}
+	}
+	restored := a.Hold == "login" && d.Hold == ""
+	if e := g.saveLocked(a, d); e != nil {
+		return e
+	}
+	if restored {
+		g.audit(obj{"event": "recovered", "account": a.UID, "code": "reauthorized"})
+	}
+	a.version++
+	a.catalogErr = nil
+	a.catalogFinished = time.Time{}
+	a.models = nil
+	a.fetched = time.Time{}
+	g.accounts[d.UID] = a
+	return nil
+}
+func (g *gateway) assignLocked(a *Account) error {
+	counts := map[string]int{}
+	for id, x := range g.accounts {
+		if id != a.UID && !x.Disabled {
+			counts[x.Slot]++
+		}
+	}
+	if len(g.cfg.Slots) == 0 && a.Slot == "" {
+		return nil
+	}
+	best := ""
+	for _, p := range g.cfg.Slots {
+		if a.Slot != "" && p.ID != a.Slot {
+			continue
+		}
+		if !p.Enabled && a.Slot == "" || (!a.Disabled && p.Max > 0 && counts[p.ID] >= p.Max) {
+			continue
+		}
+		if best == "" || counts[p.ID] < counts[best] {
+			best = p.ID
+		}
+	}
+	if best == "" {
+		return errors.New("proxy not found or no capacity")
+	}
+	a.Slot = best
+	return nil
+}

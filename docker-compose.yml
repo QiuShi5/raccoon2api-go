@@ -1,0 +1,14 @@
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:8788:8788"]
+    env_file: .env
+    volumes:
+      - raccoon_data:/data
+    stop_grace_period: 35s
+volumes:
+  raccoon_data:

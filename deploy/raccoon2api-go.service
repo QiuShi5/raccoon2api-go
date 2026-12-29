@@ -1,0 +1,27 @@
+[Unit]
+Description=Raccoon API gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=raccoon2api-go
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/raccoon2api-go
+EnvironmentFile=/etc/raccoon2api-go.env
+ExecStart=/usr/local/bin/raccoon2api-go --data-dir /var/lib/raccoon2api-go
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
