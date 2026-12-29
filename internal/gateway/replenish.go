@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -475,11 +476,20 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempt
 	if err != nil {
 		return "", "", err
 	}
-	g.mu.Lock()
-	client, cerr := g.clientLocked(slotID)
-	g.mu.Unlock()
-	if cerr != nil {
-		return "", "", cerr
+	var client *http.Client
+	if slotID == "" {
+		// Explicit direct egress (independent of whether a proxy pool is configured).
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil
+		client = &http.Client{Transport: t, Timeout: seconds(g.config().Timeout), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		defer t.CloseIdleConnections()
+	} else {
+		g.mu.Lock()
+		client, err = g.clientLocked(slotID)
+		g.mu.Unlock()
+		if err != nil {
+			return "", "", err
+		}
 	}
 	// Pin route to the exact proxy slot (same IP as the browser proxy bridge).
 	rt := route{client: client, slot: slotID, ua: agentName("instance/" + nonce(10))}
