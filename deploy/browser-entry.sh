@@ -10,7 +10,7 @@ fi
 # Optional VNC server so an operator can solve slider puzzles from a remote viewer.
 if [ "${RACCOON_VNC:-}" = "1" ]; then
   if [ -n "${RACCOON_VNC_PASSWORD:-}" ]; then
-    mkdir -p "$HOME/.vnc"
+    mkdir -p "$HOME/.vnc" && chmod 700 "$HOME/.vnc"
     x11vnc -storepasswd "$RACCOON_VNC_PASSWORD" "$HOME/.vnc/passwd" >/dev/null 2>&1
     x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -rfbauth "$HOME/.vnc/passwd" >/tmp/x11vnc.log 2>&1 &
   else

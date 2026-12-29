@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,10 +241,46 @@ func TestStreamFirstError(t *testing.T) {
 	})
 	check(t, request(g, "/v1/messages", strings.Replace(sample, "{", `{"stream":true,`, 1)), 403)
 }
+func TestGatewayEnabledByDefault(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *gateway {
+		t.Helper()
+		g, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := open()
+	if !g.config().Enabled || !open().config().Enabled {
+		t.Fatal("new gateway should stay enabled across restart")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"raccoon":{"outbound_stopped":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g = open()
+	if !g.config().Enabled || !g.config().Stop {
+		t.Fatal("missing enabled should default to true without clearing outbound stop")
+	}
+	if err := g.settings(obj{"enabled": false, "outbound_stopped": true}); err != nil {
+		t.Fatal(err)
+	}
+	g = open()
+	if g.config().Enabled || !g.config().Stop {
+		t.Fatal("restart must respect explicit pause and outbound stop")
+	}
+	if err := g.settings(obj{"enabled": true}); err != nil {
+		t.Fatal(err)
+	}
+	if c := open().config(); !c.Enabled || !c.Stop {
+		t.Fatal("enabling the gateway must persist independently of outbound stop")
+	}
+}
+
 func TestExample(t *testing.T) {
 	s := defaults()
 	b, err := os.ReadFile("../../configs/settings.example.json")
-	if err != nil || decode(b, &s) != nil || s.validate() != nil {
+	if err != nil || decode(b, &s) != nil || s.validate() != nil || !s.Config.Enabled {
 		t.Fatal("invalid example")
 	}
 }

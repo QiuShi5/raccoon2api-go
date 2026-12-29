@@ -229,7 +229,7 @@ sudo systemctl enable --now raccoon2api-go
 sudo systemctl status raccoon2api-go
 ```
 
-Docker Compose 从源码目录运行 `sh deploy/create-env.sh`，然后 `docker compose up -d --build`。数据写入持久卷 `raccoon_data`，宿主机仅发布回环地址。已有 `.env` 时跳过生成。反向代理务必关闭请求日志中的 OAuth 查询参数。
+Docker Compose 从源码目录运行 `sh deploy/create-env.sh`，然后 `docker compose up -d --build`。默认使用 `Dockerfile`（内置 Chromium + Xvfb 浏览器环境，已配置 256MB `shm_size` 以支撑 Chromium 稳定运行）。如需远程通过 VNC 拖动滑块，在 `.env` 中加入 `RACCOON_VNC=1` 和 `RACCOON_VNC_PASSWORD=你的密码`，并放开 `docker-compose.yml` 中的 `5900` 端口映射。数据写入持久卷 `raccoon_data`，宿主机仅发布回环地址。已有 `.env` 时跳过生成。反向代理务必关闭请求日志中的 OAuth 查询参数。
 
 ## 开发与目录结构
 

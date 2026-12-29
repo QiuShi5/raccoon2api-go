@@ -1,6 +1,6 @@
 {
   "raccoon": {
-    "enabled": false,
+    "enabled": true,
     "outbound_stopped": false,
     "global_rpm": 0,
     "global_daily_limit": 0,
