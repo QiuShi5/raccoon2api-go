@@ -316,6 +316,40 @@ func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 }
 func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error) {
 	switch path {
+	case "feihu/settings":
+		if e := g.updateFeihuSettings(m); e != nil {
+			return nil, e
+		}
+		return g.feihuPublicState(), nil
+	case "feihu/test":
+		// Allow testing unsaved values from the form or using saved ones when blank.
+		user, pass := str(m["user"]), str(m["pass"])
+		if user == "" || pass == "" {
+			su, sp, _ := g.feihuCredentials()
+			if user == "" {
+				user = su
+			}
+			if pass == "" {
+				pass = sp
+			}
+		}
+		info, err := g.feihuState().fc.test(ctx, user, pass)
+		if err != nil {
+			return nil, err
+		}
+		out := obj{"ok": true}
+		for k, v := range info {
+			out[k] = v
+		}
+		return out, nil
+	case "feihu/start":
+		if err := g.startReplenish("手动触发", false); err != nil {
+			return nil, err
+		}
+		return g.feihuPublicState(), nil
+	case "feihu/stop":
+		g.stopReplenish()
+		return g.feihuPublicState(), nil
 	case "settings":
 		if e := g.settings(m); e != nil {
 			return nil, e
@@ -414,6 +448,8 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, g.state())
 		case "audit", "risks":
 			writeJSON(w, 200, g.auditRows(path == "risks", r.URL.Query().Get("limit")))
+		case "feihu":
+			writeJSON(w, 200, g.feihuPublicState())
 		case "usage":
 			writeJSON(w, 200, g.usage(r.URL.Query().Get("limit")))
 		case "models":

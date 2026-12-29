@@ -194,6 +194,7 @@ func Run(ctx context.Context, addr string, g *gateway) error {
 	}
 	srv := http.Server{Addr: addr, Handler: g, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	go g.scheduler(ctx)
+	go g.feihuSchedulerLoop(ctx)
 	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()

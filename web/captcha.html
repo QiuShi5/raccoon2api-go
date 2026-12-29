@@ -2,12 +2,17 @@
 <html lang="zh-CN">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{margin:0;font:14px system-ui;color:#52676e}button{padding:10px 14px;background:#00775f;border:0;border-radius:8px;color:white}button:disabled{opacity:.5}</style>
-<button id="verify" disabled>完成图形验证并获取短信</button>
-<p id="info">正在加载验证服务…</p><div id="widget"></div>
+<title>图形验证</title>
+<style>body{margin:0;padding:18px;font:14px/1.6 system-ui,-apple-system,"Microsoft YaHei",sans-serif;color:#15262e;background:#f8fafb;text-align:center}h3{margin:0 0 8px;font-size:17px}button{padding:10px 18px;background:#0b8a6e;border:0;border-radius:8px;color:#fff;font-size:14px;cursor:pointer}button:disabled{opacity:.5}p{margin:10px 0;color:#4f636e}#result{margin-top:14px;font-weight:600}</style>
+<h3>阿里云图形安全验证</h3>
+<button id="verify" disabled>点击完成图形验证</button>
+<p id="info">正在加载验证服务…</p>
+<div id="widget"></div>
+<p id="result"></p>
 <script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>
 <script>
-const info=document.getElementById('info'),verify=document.getElementById('verify')
+const info=document.getElementById('info'),verify=document.getElementById('verify'),result=document.getElementById('result')
+const standalone = window.parent === window
 try{
  window.initAliyunCaptcha({
   SceneId:'1pkmy0x3',prefix:'hk1r5l',mode:'popup',element:'#widget',button:'#verify',language:'cn',
@@ -15,6 +20,16 @@ try{
   captchaVerifyCallback(param){
    if(!param)return {captchaResult:false,bizResult:false}
    return new Promise(resolve=>{
+    if(standalone){
+     // Keep the captcha session open until the backend finishes send_sms, matching
+     // the interactive admin iframe flow. CDP reads window.__raccoonCaptchaParam,
+     // calls send_sms, then invokes window.__raccoonCaptchaResolve({captchaResult,bizResult}).
+     window.__raccoonCaptchaParam=param
+     window.__raccoonCaptchaResolve=resolve
+     result.style.color='#b96e0b'
+     result.textContent='滑块已通过，服务端正在发送短信…'
+     return
+    }
     const done=event=>{
      if(event.source!==parent||event.data?.kind!=='sms-result')return
      removeEventListener('message',done)
@@ -23,8 +38,8 @@ try{
     addEventListener('message',done)
     parent.postMessage({kind:'sms-captcha',param},location.origin)
    })
-  },onBizResultCallback(){},getInstance(){verify.disabled=false;info.textContent='请按提示完成验证。'}
+  },onBizResultCallback(){},getInstance(){verify.disabled=false;info.textContent='请点击上方按钮，按提示完成滑块或拼图验证。'}
  })
-}catch{info.textContent='验证组件加载失败，请使用浏览器登录。'}
+}catch{info.textContent='验证组件加载失败，请检查网络或稍后重试。'}
 </script>
 </html>

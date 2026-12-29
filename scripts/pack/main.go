@@ -176,7 +176,7 @@ func packSource() error {
 			return nil
 		}))
 	}
-	for _, f := range []string{"README.md", "go.mod", "Makefile", "Dockerfile", "docker-compose.yml", ".dockerignore", ".gitignore"} {
+	for _, f := range []string{"README.md", "go.mod", "Makefile", "Dockerfile", "Dockerfile.browser", "docker-compose.yml", ".dockerignore", ".gitignore"} {
 		b, err := os.ReadFile(f)
 		must(err)
 		files[root+f] = b

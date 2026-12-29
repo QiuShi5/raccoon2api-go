@@ -548,7 +548,7 @@ function slot(i){
 
 /* ---------- Settings schema & form ---------- */
 const DEFAULT_RACCOON={
- enabled:false,images_enabled:true,include_upstream_hidden:true,model_aliases:{},
+ enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},
  global_max_concurrent:32,max_concurrent:2,busy_wait_seconds:10,hourly_limit:0,
  models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
@@ -873,6 +873,134 @@ function metricCard(k,v,sub,ic,cls){
  return m
 }
 
+
+let feihuTimer=null,feihuDraft={user:'',pass:'',bases:'',dirty:false}
+async function renderFeihu(v){
+ const d=await api('feihu');if(tab!==7)return
+ const cfg=d.feihu,st=d.status||{},br=d.browser||{}
+ v.append(pageHeader('自动补号（飞狐接码）','对接飞狐接码平台，自动获取手机号、通过阿里云图形验证并完成短信登录；可用账号低于阈值时自动补号。',[btn('刷新状态',()=>{render().catch(handle)},'sm')]))
+
+ // Status banner & action bar
+ const scard=cardShell('补号任务状态','activity').card
+ const bar=node('div',null,'bar mb10')
+ if(st.running)bar.append(badge('正在补号','amber'))
+ else if(st.phase==='ok')bar.append(badge('上次补号成功','green'))
+ else if(st.phase==='failed')bar.append(badge('上次补号失败','red'))
+ else bar.append(badge('空闲','gray'))
+ const info=node('span',st.message||'尚未执行补号任务',st.phase==='failed'?'strong':'');if(st.phase==='failed')info.style.color='var(--red)'
+ bar.append(info)
+ const act=node('div',null,'bar mt16')
+ act.append(btn('立即补号 1 个账号',async()=>{
+  await api('feihu/start',{})
+  notice('已启动补号任务')
+  setTimeout(()=>{if(tab===7)render().catch(()=>{})},600)
+ },'primary'))
+ if(st.running)act.append(btn('停止当前任务',async()=>{await api('feihu/stop',{});notice('已发送停止指令');setTimeout(()=>{if(tab===7)render().catch(()=>{})},400)},'danger'))
+ act.append(node('span',`当前可用账号 ${d.usable_accounts||0} 个 · 自动补号目标最低 ${cfg.min_accounts} 个`,'muted fs12'))
+ scard.append(bar,act)
+ if(st.attempt||st.next_retry_at||st.last_run_at){
+  const meta=node('div','muted fs12 mt16')
+  const parts=[]
+  if(st.running)parts.push(`当前尝试：第 ${st.attempt||1}/${st.max_attempts} 次`)
+  if(st.last_run_at)parts.push(`上次结束：${new Date(st.last_run_at*1000).toLocaleString()}`)
+  if(st.next_retry_at&&st.next_retry_at*1000>Date.now())parts.push(`失败后自动重试时间：${new Date(st.next_retry_at*1000).toLocaleTimeString()}`)
+  meta.textContent=parts.join(' ｜ ');scard.append(meta)
+ }
+ v.append(scard)
+
+ // Feihu account + Auto replenish settings
+ const form=cardShell('飞狐平台与补号策略配置','settings','配置保存在数据目录 feihu.json（权限 0600）。账号/密码显示为掩码时，留空表示保持原值不修改。').card
+ const grid=node('div',null,'grid-2')
+ const fields={}
+ const addField=(label,key,val,type,ph)=>{
+  const f=field(grid,label,val)
+  f.type=type||'text';if(ph)f.placeholder=ph;f.autocomplete='off'
+  fields[key]=f
+  return f
+ }
+ const enWrap=node('label',null,'inline-check');const enCb=node('input');enCb.type='checkbox';enCb.checked=!!cfg.enabled;enWrap.append(enCb,document.createTextNode('启用飞狐接码功能'))
+ const autoWrap=node('label',null,'inline-check');const autoCb=node('input');autoCb.type='checkbox';autoCb.checked=!!cfg.auto_replenish;autoWrap.append(autoCb,document.createTextNode('开启自动补号（可用账号不足时自动补充）'))
+ const flags=node('div',null,'bar mb10');flags.style.gap='24px';flags.append(enWrap,autoWrap)
+ form.append(flags,grid)
+
+ addField('飞狐 API 账号','user','','text','输入飞狐 API 账号')
+ fields.user.placeholder=(d.feihu.user?`当前已配置（${d.feihu.user}），留空保持不变`:'输入飞狐 API 账号')
+ addField('飞狐 API 密码 / 密钥','pass','','password',cfg.configured?'当前已配置密码，留空保持不变':'输入飞狐 API 密码')
+ addField('项目 ID（办公小浣熊默认 11825，商汤科技 10499）','project_id',cfg.project_id||11825,'number')
+ addField('失败重试间隔（分钟）','retry_interval_minutes',cfg.retry_interval_minutes||10,'number')
+ addField('最低可用账号数（低于此值自动补号）','min_accounts',cfg.min_accounts??5,'number')
+ addField('单轮最大尝试次数（1–10）','max_attempts',cfg.max_attempts||3,'number')
+
+ const proxySel=field(grid,'补号使用的代理出口（浏览器与 send_sms 必须同一出口 IP）','','select')
+ proxySel.append(new Option('自动选择已启用的代理（推荐）',''))
+ proxySel.append(new Option('直连（不使用代理，仅在本机网络干净时使用）','-'))
+ for(const p of d.proxies||[])proxySel.append(new Option(`${p.name||p.id} (${p.id})${p.enabled?'':' [已停用]'}`,p.id))
+ proxySel.value=cfg.proxy_slot||''
+
+ const bases=field(form,'飞狐接口地址列表（每行一个，连接失败自动切换；请求超时不切换避免重复扣费）',(cfg.bases||[]).join('\n'),'textarea')
+ bases.style.minHeight='105px'
+
+ const btns=node('div',null,'bar')
+ btns.append(
+  btn('保存配置',async()=>{
+   const patch={
+    enabled:enCb.checked,
+    auto_replenish:autoCb.checked,
+    project_id:Number(fields.project_id.value),
+    retry_interval_minutes:Number(fields.retry_interval_minutes.value),
+    min_accounts:Number(fields.min_accounts.value),
+    max_attempts:Number(fields.max_attempts.value),
+    proxy_slot:proxySel.value,
+    bases:bases.value.split(/[\n,]/).map(s=>s.trim()).filter(Boolean)
+   }
+   if(fields.user.value.trim())patch.user=fields.user.value.trim()
+   if(fields.pass.value.trim())patch.pass=fields.pass.value.trim()
+   await api('feihu/settings',patch)
+   notice('飞狐配置已保存')
+   await render()
+  },'primary'),
+  btn('测试飞狐连接与余额',async()=>{
+   // Save first if user typed new credentials so test matches what will run
+   const user=fields.user.value.trim(),pass=fields.pass.value.trim()
+   const body={}
+   if(user)body.user=user
+   if(pass)body.pass=pass
+   const r=await api('feihu/test',body)
+   inspect('飞狐连接测试成功',{ok:true,balance:'余额：'+r.balance+' 元',max_num:'最大取号数：'+r.max_num,available_num:'可取号数：'+r.available_num})
+  })
+ )
+ form.append(btns);v.append(form)
+
+ // Browser environment & instructions
+ const bcard=cardShell('运行环境说明与补号历史','shield','自动补号通过无头服务器上的有界面浏览器窗口完成图形验证，请勿关闭弹出的验证窗口。').card
+ const bbar=node('div',null,'bar mb10')
+ bbar.append(br.available?badge('已找到浏览器：'+br.chromium_path,'green'):badge('未找到 Chrome / Chromium / Edge 浏览器','red'))
+ bcard.append(bbar)
+ const tipBox=node('div',[
+  '1. 同一代理 IP 要求：阿里云图形验证会校验验证码请求与发送短信请求的出口 IP。因此补号浏览器会通过本地代理桥走「补号代理出口」，与服务端发送验证码保持一致。',
+  '2. 滑块验证：启动补号后本机（或 Linux 桌面/Xvfb 显示环境）会弹出 Chrome 窗口加载阿里云验证组件，自动点击「验证」后如出现滑块/拼图，请拖动完成一次即可，后续收码、登录、入库全自动完成。',
+  '3. 未安装浏览器：Windows/macOS 通常已自带 Chrome 或 Edge；Linux 服务器请安装 chromium，并在无显示环境安装 xvfb（如需远程手动滑块，可额外运行 x11vnc），或设置环境变量 RACCOON_CHROMIUM_PATH 指定浏览器路径。',
+  '4. 号码流控处理：如果手机号触发上游天级流控（Permits / BUSINESS_LIMIT_CONTROL），系统会自动释放该号码并换号重试；任何失败都会自动释放飞狐号码避免占用配额。'
+ ].join('\n'),'caution')
+ tipBox.style.whiteSpace='pre-line';bcard.append(tipBox)
+
+ if(st.logs&&st.logs.length){
+  bcard.append(buildTable(['时间','结果','手机号','账号 / 原因'],st.logs.map(l=>[
+   l.ts?new Date(l.ts*1000).toLocaleString():'—',
+   l.ok?badge('成功','green'):badge('失败','red'),
+   l.phone||'—',
+   l.ok?('账号 UID：'+l.uid):l.reason
+  ])))
+ }
+ v.append(bcard)
+
+ // Live polling while task is running
+ if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
+ if(st.running){
+  feihuTimer=setTimeout(()=>{if(tab===7)render().catch(()=>{})},2000)
+ }
+}
+
 const fmtTime=ts=>ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}):'—'
 const used=(n,limit)=>(n||0)+' / '+(limit||'不限')
 function budgetForm(host,account,global=false){
@@ -949,7 +1077,8 @@ const TAB_DEFS=[
  {title:'用量日志',desc:'请求耗时与状态',icon:'activity'},
  {title:'服务设置',desc:'参数、超时与告警',icon:'settings'},
  {title:'请求限制',desc:'并发、分钟与每日额度',icon:'sliders'},
- {title:'风险事件',desc:'账号暂停、恢复与审计',icon:'shield'}
+ {title:'风险事件',desc:'账号暂停、恢复与审计',icon:'shield'},
+ {title:'自动补号',desc:'飞狐接码、自动注册与补号',icon:'zap'}
 ]
 
 async function render(){
@@ -968,6 +1097,7 @@ async function render(){
  }
  if(tab===5)return renderBudgets(v)
  if(tab===6)return renderRisks(v)
+ if(tab===7)return renderFeihu(v)
  if(tab===0){
   v.append(pageHeader('账号池管理','管理商汤小浣熊账号凭据、并发额度、代理绑定与调度权重',[
    btn('导入 JSON',()=>addAccount('json')),

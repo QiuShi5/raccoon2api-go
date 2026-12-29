@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,6 +149,7 @@ type Settings struct {
 
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
+		Enabled:          true,
 		GlobalConcurrent: 32,
 		Images:           true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
 	}}
@@ -274,6 +276,8 @@ type gateway struct {
 	callbackPort                                           int
 	journal                                                sync.Mutex
 	attempts                                               map[string][]time.Time
+	replenishOnce                                          sync.Once
+	replenish                                              *replenishState
 }
 
 func newGateway(dir string) (*gateway, error) {
@@ -322,6 +326,9 @@ func newGateway(dir string) (*gateway, error) {
 	}
 	if err := g.loadLimits(); err != nil {
 		return nil, err
+	}
+	if err := g.loadFeihuConfig(); err != nil {
+		log.Printf("load feihu config: %v", err)
 	}
 	entries, e := os.ReadDir(path)
 	if e != nil {

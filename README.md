@@ -26,10 +26,10 @@ set +a
 
 服务默认监听 `127.0.0.1:8788`。远程管理建议使用 SSH 转发，在本地执行 `ssh -N -L 8788:127.0.0.1:8788 user@server`，浏览器打开 http://127.0.0.1:8788/ 。若放到反向代理后，启用 HTTPS、关闭 SSE 响应缓冲、延长读取超时并保护管理路径。
 
-1. 使用管理口令登录。新数据目录默认暂停推理。
+1. 使用管理口令登录。新建数据目录或配置中缺少 `raccoon.enabled` 时，网关默认开启。已有配置中的手动暂停和「停止全部出站」会在重启后保留。
 2. 需要代理时先在「代理池」添加出口。可配置多个 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。
 3. 「账号池 → 添加账号」支持浏览器授权、微信扫码、短信登录或 JSON 导入。推荐浏览器授权。默认回调为本机 `http://127.0.0.1:8788/auth/callback`，远程使用可配 SSH 转发，回跳失败时在原会话粘贴完整回调链接。链接只用一次，10 分钟过期。扫码依赖官方页面，短信登录需本人手动通过图形验证。只添加获授权的账号。
-4. 点击「刷新目录」「刷新积分」，在账号管理里确认 UA、代理、额度，再点击「启用网关」。模型目录或代理不可用时先排查错误。
+4. 添加可用账号后即可调用。可点击「刷新目录」「刷新积分」确认模型、代理和额度。若旧配置保存了暂停状态，只需点击一次「启用网关」，设置会自动保存。
 5. 客户端填写 Base URL `http://127.0.0.1:8788/v1` 和网关 API Key。Anthropic SDK 的基础地址通常填 `http://127.0.0.1:8788`。
 
 账号示例，`refresh_token` 可省略，届时过期须重新导入。`uid` 建议填写真实稳定账号 ID。`expires_at` 支持 Unix 秒或毫秒，省略时读取 JWT 的 exp 作为续期时间提示。
@@ -104,6 +104,29 @@ curl -fsS "$admin/audit?limit=200" -H "$auth"
 ```
 
 `POST /admin/settings` 接受 `{"raccoon":{"outbound_stopped":true}}`，恢复设为 false。`POST /admin/accounts/recover` 只允许管理员逐个提交 `{"uid":"10001","confirm":true}`。`GET /admin/state` 包含 `request_usage`、账号 `usage`、`hold`、`held_at`、`rate_until`、`effective_rpm`、`effective_daily_limit`、`storage_error` 和全局 `budget_error`、`audit_error`。
+
+## 飞狐接码与自动补号
+
+面板「自动补号」页对接飞狐接码平台（协议对齐 codearts2api `feihu-sms.service.ts` 与 `raccoon-replenish.service.ts`）：
+
+1. **飞狐配置**：填写飞狐 API 账号与密码（显示脱敏，留空保持原值；本地明文保存在数据目录 `feihu.json`，权限 0600）。项目 ID 默认 `11825`（办公小浣熊），也可改 `10499`（商汤科技）或自定义项目。接口地址支持多行备用地址，连接失败自动切换；**请求已发出后超时绝不切换地址重发**，避免重复取号扣费。`login` 获取的 token 缓存 24 小时并在失效（401/403 或 msg 含 token）时自动重登；`getMessage` 轮询强制 ≥10 秒节流。也可以用环境变量 `FEIHU_API_USER`、`FEIHU_API_PASS`、`FEIHU_SMS_PROJECT_ID`、`FEIHU_SMS_BASE`（逗号分隔）覆盖。
+2. **测试连接**：点击「测试飞狐连接与余额」调用 `userInfo` 验证账号密码并显示余额与可取号额度。
+3. **手动补号**：点击「立即补号 1 个账号」异步启动一轮补号，可点击「停止当前任务」随时中止，进度与最近 50 条补号记录实时显示在页面上。
+4. **自动补号**：开启「自动补号」后每 30 秒检查一次可用账号数（排除停用、人工暂停与冷却中的账号）。当可用账号少于 `min_accounts` 时自动触发补号；单轮最多尝试 `max_attempts` 次（1–10），一轮内若号码触发上游天级流控（`BUSINESS_LIMIT_CONTROL` / `Permits`）会自动释放号码并换号（最多 5 个号码），任何失败都会调用 `cancelRecv` 释放飞狐号码。整轮失败后等待 `retry_interval_minutes` 分钟再自动重试。
+5. **同一代理 IP 与滑块**：阿里云验证码要求「浏览器验证码请求」与「服务端 `send_sms`」使用同一出口 IP。补号时浏览器经内置本地 HTTP CONNECT 桥接走所选代理（支持 HTTP/HTTPS/SOCKS5/SOCKS5H 认证代理），服务端 `send_sms` 与 `login_with_sms` 也固定走同一代理与同一 UA，账号入库后自动绑定该代理。
+6. **浏览器环境要求**：自动补号需要本机有 Chrome / Chromium / Edge 浏览器（默认打开 `/captcha.html` 加载阿里云验证组件并自动点击触发；CDP 不开启 `Runtime.enable` 以免被风控识别）。出现滑块/拼图时需在弹出的窗口中手动完成一次拖动，之后收码、登录、入库全自动完成。Windows 桌面直接可见弹窗；无显示 Linux 环境会自动拉起 Xvfb。浏览器路径可用 `RACCOON_CHROMIUM_PATH` 指定。
+7. **Docker 使用浏览器**：默认 `Dockerfile` 为极简 scratch 镜像不含浏览器。需要容器内自动补号或手动短信滑块时，使用 `Dockerfile.browser`（自带 Chromium、中文字体、Xvfb 和可选 x11vnc）：
+
+```sh
+docker build -f Dockerfile.browser -t raccoon2api-go:browser .
+docker run -d --name raccoon -p 127.0.0.1:8788:8788 -p 5900:5900 \
+  -e RACCOON_ADMIN_PASSWORD=你的管理口令 -e RACCOON_API_KEY=你的API密钥 \
+  -e RACCOON_VNC=1 -e RACCOON_VNC_PASSWORD=你的VNC密码 \
+  -v raccoon_data:/data raccoon2api-go:browser
+# 使用支持 VNC 的客户端连接 127.0.0.1:5900 即可远程完成滑块拖动
+```
+
+相关管理 API：`GET /admin/feihu`、`POST /admin/feihu/settings`、`POST /admin/feihu/test`、`POST /admin/feihu/start`、`POST /admin/feihu/stop`。
 
 ## JSON 备份与迁移
 
@@ -180,6 +203,8 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/max-concurrent \
 | RACCOON_CHAT_DEADLINE_SECONDS | 360 | 启动时覆盖对话总预算，0 关闭总预算 |
 | RACCOON_KEEPALIVE_INTERVAL / RACCOON_CREDITS_INTERVAL / RACCOON_CHECKIN_INTERVAL | 1800 / 3600 / 21600 | 后台任务间隔秒数 |
 | RACCOON_PUBLIC_ORIGIN | 空 | HTTPS 公网来源，用于 Secure Cookie，回调地址由 callback_base 单独配置 |
+| FEIHU_API_USER / FEIHU_API_PASS / FEIHU_SMS_PROJECT_ID / FEIHU_SMS_BASE | 空 / 11825 | 飞狐账号、密码、项目 ID 与接口地址（覆盖面板配置，Base 多个用逗号分隔） |
+| RACCOON_CHROMIUM_PATH | 自动探测 | 自动补号使用的 Chrome / Chromium / Edge 可执行文件路径 |
 
 面板「设置」可修改 `raccoon` 配置。令牌提前续期默认 300 秒，旧配置的有效窗口也限制在 300 秒内。成功刷新后一分钟内复用有效凭据。流式空闲上限 `body_timeout_seconds=300`，心跳 `stream_heartbeat_seconds=15`。目录缓存 600 秒，单号并发 2，小时预算默认关闭，按权重、空闲情况和会话亲和调度。失败冷却持久化，限制类事件可通过 `alert_webhook_url` 和 `alert_webhook_kind` 配置 JSON、飞书或企业微信告警。
 
