@@ -553,6 +553,8 @@ func writeProblemData(w http.ResponseWriter, p *problem, anth bool, extra obj) {
 		typ = "authentication_error"
 	case status == 403:
 		typ = "permission_error"
+	case status == 404 && anth:
+		typ = "not_found_error"
 	case status == 429:
 		typ = "rate_limit_error"
 	case status >= 500:

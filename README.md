@@ -101,8 +101,9 @@ JSON 导入账号示例（`refresh_token` 可省略，省略后令牌过期需�
 | 客户端接口 | 上游或本地处理 |
 |---|---|
 | `GET /v1/models` | 各可用账号分别 `GET /api/web/llm/v2/model_catalog`，合并目录（可列隐藏模型、别名和图片模型） |
+| `GET /v1/models/{id}` | 从目录查询单个模型，支持精确别名、通配别名及 `-p` 变体。找不到时返回 `404 model_not_found` |
 | `POST /v1/chat/completions` | 流式、非流式均 `POST /api/web/llm/v2/chat/completions` |
-| `POST /v1/messages` | 流式、非流式均转换为上游 `POST /api/web/llm/v2/chat/completions`，再返回 Anthropic Messages 格式；支持 `system`、工具块、图像块和 `anthropic-version` / `anthropic-beta` 兼容头 |
+| `POST /v1/messages` | 流式、非流式均转换为上游 `POST /api/web/llm/v2/chat/completions`，再返回 Anthropic Messages 格式。接受客户端的 `anthropic-version` 和 `anthropic-beta` 请求头，转换后不会将这两个头发给上游 |
 | `POST /v1/messages/count_tokens` | 本地近似估算（按字节数折算），不发起上游调用，不计预算 |
 | `POST /v1/images/generations` | `POST /api/web/llm/v2/images/gen` |
 | `POST /v1/images/edits` | `POST /api/web/llm/v2/images/edits`，接受 `multipart/form-data` 或 JSON |
@@ -126,6 +127,12 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' -d '{"uid":"10001"}'
 ```
 
+### Claude Code 与 CC Switch 接入
+
+选择 Anthropic Messages 协议，Base URL 填网关根地址（例如 `http://127.0.0.1:8788`），密钥使用 `RACCOON_API_KEY`。网关也兼容客户端重复拼接的 `/v1/v1/messages` 和末尾带斜线的 `/v1/messages/`。
+
+模型可以直接填写 `GET /v1/models` 返回的 ID。若客户端固定请求 `claude-opus-5`，在管理面板的 `model_aliases` 中将该名称映射到账号可用的模型。例如，目录中有 `raccoon-8c4485` 时可配置 `{"claude-opus-5":"raccoon-8c4485"}`。别名只影响路由，模型能力和计费取决于实际目标。通过 `GET /v1/models/claude-opus-5` 返回的 `alias_of` 可核对目标，实际对话还需验证 `POST /v1/messages`。
+
 ### 模型与请求字段处理
 
 **模型解析**
@@ -145,7 +152,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   - `developer` 角色转换为 `system`，`stop` 字符串归一化为数组，函数工具 `name`/`parameters` 做基础规整。
   - `extra_body` 保留为对象发送（剔除思考字段及 `model`/`stream`/`max_tokens`/`temperature`/`messages` 冲突键后为空则删除）。
   - 其他自定义字段需加入 `chat_extra_fields` 才会发送，否则忽略。请避免在 `user`、`metadata` 中传入敏感信息。
-- **Anthropic 协议转换**：客户端的 Messages 请求会转换为上游 Chat Completions 请求，响应和 SSE 事件再转换回 Anthropic 格式。工具调用、思考块、图像块和 `input_schema` 会保留对应语义。上游没有原生 `/messages` 端点，因此不会把该路径直接转发给上游。
+- **Anthropic 协议转换**。网关转换 `system`、文本、图片、工具定义和工具调用历史。用户同时发送工具结果和新指令时，先回传结果，再发送新指令。上游返回的推理文本会转为 `thinking` 块，客户端历史里的思考块不转发。并行工具的参数分片按调用索引归并，每个工具只产生一个 `tool_use` 块。
 
 **会话标识与亲和调度**
 

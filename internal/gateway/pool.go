@@ -146,8 +146,7 @@ func resolve(id string, m map[string]obj) string {
 	}
 	return str(m[k]["id"])
 }
-func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
-	c := g.config()
+func (g *gateway) mergedCatalog(ctx context.Context, force bool, c Config) (map[string]obj, *problem) {
 	all := map[string]obj{}
 	available := false
 	var last *problem
@@ -186,9 +185,37 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	if all[defaultModel] == nil && c.Hidden {
 		all[defaultModel] = obj{"object": "model", "id": defaultModel, "owned_by": "raccoon", "context_window": 180000, "max_tokens": 80000, "fallback": true}
 	}
-	for id, target := range c.Aliases {
-		if !strings.Contains(id, "*") && resolve(target, all) != "" {
-			all[id] = obj{"id": id, "object": "model", "owned_by": "raccoon", "alias_of": target}
+	return all, nil
+}
+
+// As in prepareChat and acquire, expand a single alias and resolve its target
+// against real catalog entries. Synthetic aliases must never become targets.
+func catalogEntry(id string, c Config, catalog map[string]obj) obj {
+	actual := resolve(alias(id, c.Aliases), catalog)
+	m := catalog[strings.ToLower(actual)]
+	if m == nil || strings.EqualFold(id, actual) {
+		return m
+	}
+	return obj{"id": id, "object": "model", "owned_by": "raccoon", "alias_of": actual}
+}
+
+func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
+	c := g.config()
+	catalog, p := g.mergedCatalog(ctx, force, c)
+	if p != nil {
+		return nil, p
+	}
+	all := make(map[string]obj, len(catalog)+len(c.Aliases))
+	for key, m := range catalog {
+		if entry := catalogEntry(str(m["id"]), c, catalog); entry != nil {
+			all[key] = entry
+		}
+	}
+	for id := range c.Aliases {
+		if !strings.Contains(id, "*") {
+			if entry := catalogEntry(id, c, catalog); entry != nil {
+				all[id] = entry
+			}
 		}
 	}
 	if c.Images {
@@ -203,61 +230,32 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	return out, nil
 }
 
-// model returns the OpenAI-compatible representation for one model ID. The
-// list endpoint and this endpoint deliberately share the same catalog and
-// alias resolution, so clients that probe /models/{id} see the same answer as
-// a subsequent chat request.
 func (g *gateway) model(ctx context.Context, requested string) (obj, *problem) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" || strings.Contains(requested, "/") {
 		return nil, fail(404, "model_not_found", "model not found")
 	}
-	all, p := g.models(ctx, false)
+	c := g.config()
+	catalog, p := g.mergedCatalog(ctx, false, c)
 	if p != nil {
 		return nil, p
 	}
-	byID := make(map[string]obj, len(all))
-	for _, m := range all {
-		if id := str(m["id"]); id != "" {
-			byID[strings.ToLower(id)] = m
-		}
+	m := catalogEntry(requested, c, catalog)
+	if c.Images && slices.Contains(images, strings.ToLower(requested)) {
+		m = obj{"owned_by": "raccoon", "is_image": true}
 	}
-	if m := byID[strings.ToLower(requested)]; m != nil {
-		return modelDetails(m, requested, ""), nil
-	}
-	resolved := alias(requested, g.config().Aliases)
-	actual := resolve(resolved, byID)
-	if actual == "" {
-		return nil, fail(404, "model_not_found", "model not found")
-	}
-	m := byID[strings.ToLower(actual)]
 	if m == nil {
 		return nil, fail(404, "model_not_found", "model not found")
 	}
-	if strings.EqualFold(requested, actual) {
-		return modelDetails(m, requested, ""), nil
-	}
-	return modelDetails(m, requested, str(m["id"])), nil
-}
-
-// modelDetails includes the fields expected by both OpenAI-compatible clients
-// and Anthropic clients probing GET /v1/models/{id}. Extra fields are harmless
-// for OpenAI clients, while type/display_name keep the Anthropic response
-// compatible with its model schema.
-func modelDetails(m obj, requested, aliasOf string) obj {
+	// Advertise both OpenAI and Anthropic fields without mutating the cache.
 	out := maps.Clone(m)
-	if requested != "" {
-		out["id"] = requested
-	}
+	out["id"] = requested
 	out["object"] = "model"
 	out["type"] = "model"
-	if out["display_name"] == nil || str(out["display_name"]) == "" {
-		out["display_name"] = out["id"]
+	if str(out["display_name"]) == "" {
+		out["display_name"] = requested
 	}
-	if aliasOf != "" {
-		out["alias_of"] = aliasOf
-	}
-	return out
+	return out, nil
 }
 
 func (g *gateway) candidates(session string) []*account {

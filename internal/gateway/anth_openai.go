@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -105,14 +104,6 @@ func anthBlocksContent(blocks []any) any {
 	return out
 }
 
-func toolResultContent(block obj) string {
-	c := block["content"]
-	if l := list(c); l != nil {
-		return anthTextOf(l)
-	}
-	return str(c)
-}
-
 func anthToOpenAI(payload obj) (obj, *problem) {
 	messages := []any{}
 	if sys := strings.TrimSpace(anthTextOf(payload["system"])); sys != "" {
@@ -164,7 +155,7 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 				})
 			case "tool_result":
 				toolResults = append(toolResults, obj{
-					"role": "tool", "tool_call_id": str(b["tool_use_id"]), "content": toolResultContent(b),
+					"role": "tool", "tool_call_id": str(b["tool_use_id"]), "content": anthTextOf(b["content"]),
 				})
 			}
 		}
@@ -175,6 +166,9 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 		} else if arr, ok := content.([]any); ok {
 			hasContent = len(arr) > 0
 		}
+		// A single user message may contain both tool results and a follow-up.
+		// Complete the pending calls before starting the next chat turn.
+		messages = append(messages, toolResults...)
 		switch {
 		case role == "assistant" && len(toolCalls) > 0:
 			var cval any = content
@@ -187,7 +181,6 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 		case hasContent || len(toolResults) == 0:
 			messages = append(messages, obj{"role": role, "content": content})
 		}
-		messages = append(messages, toolResults...)
 	}
 
 	out := obj{"messages": messages, "stream": payload["stream"] == true}
@@ -217,17 +210,8 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 			}
 		}
 	}
-	if stops := list(payload["stop_sequences"]); len(stops) > 0 {
-		arr := make([]string, 0, len(stops))
-		for _, s := range stops {
-			if v := str(s); v != "" {
-				arr = append(arr, v)
-			}
-		}
-		if len(arr) > 0 {
-			out["stop"] = arr
-		}
-	}
+	// normalizeOpenAI validates the original JSON array without trimming it.
+	out["stop"] = list(payload["stop_sequences"])
 	if tools := list(payload["tools"]); len(tools) > 0 {
 		converted := []any{}
 		for _, tr := range tools {
@@ -357,8 +341,8 @@ func openAIRespToAnthropic(result obj, clientModel string) obj {
 }
 
 type anthToolSlot struct {
-	id   string
-	name string
+	id, name string
+	args     strings.Builder
 }
 
 // relayAnthropic converts upstream OpenAI chat.completion.chunk SSE frames into an
@@ -392,9 +376,11 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 	started := false
 	openIndex := -1
 	openKind := ""
-	curToolKey := 0
 	nextIndex := 0
-	toolSlots := map[int]anthToolSlot{}
+	toolSlots := map[int]*anthToolSlot{}
+	var streaming *anthToolSlot
+	var queued []*anthToolSlot
+	buffered := 0
 	pendingFinish := ""
 	usageIn, usageOut := int64(0), int64(0)
 	var tail strings.Builder
@@ -409,7 +395,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 			"message": obj{
 				"id": msgID, "type": "message", "role": "assistant", "model": model,
 				"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-				"usage": obj{"input_tokens": 0, "output_tokens": 0},
+				"usage": obj{"input_tokens": usageIn, "output_tokens": 0},
 			},
 		})
 	}
@@ -423,9 +409,38 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 		openKind = ""
 		return sendEvent("content_block_stop", obj{"type": "content_block_stop", "index": idx})
 	}
+	startTool := func(slot *anthToolSlot) bool {
+		if slot.name == "" {
+			res.p = fail(502, "bad_stream", "missing upstream tool name")
+			return false
+		}
+		if slot.id == "" {
+			slot.id = "toolu_" + nonce(8)
+		}
+		if !closeBlock() {
+			return false
+		}
+		openIndex, openKind = nextIndex, "tool_use"
+		nextIndex++
+		return sendEvent("content_block_start", obj{
+			"type": "content_block_start", "index": openIndex,
+			"content_block": obj{"type": "tool_use", "id": slot.id, "name": slot.name, "input": obj{}},
+		})
+	}
+	sendArgs := func(args string) bool {
+		return args == "" || sendEvent("content_block_delta", obj{
+			"type": "content_block_delta", "index": openIndex,
+			"delta": obj{"type": "input_json_delta", "partial_json": args},
+		})
+	}
 	finishTail := func() {
 		if !sendMessageStart() || !closeBlock() {
 			return
+		}
+		for _, slot := range queued {
+			if !startTool(slot) || !sendArgs(slot.args.String()) || !closeBlock() {
+				return
+			}
 		}
 		finish := pendingFinish
 		if finish == "" {
@@ -441,7 +456,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 		if !sendEvent("message_delta", obj{
 			"type":  "message_delta",
 			"delta": obj{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": obj{"output_tokens": usageOut},
+			"usage": obj{"input_tokens": usageIn, "output_tokens": usageOut},
 		}) {
 			return
 		}
@@ -591,51 +606,56 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 					return
 				}
 			}
-			for _, cr := range list(delta["tool_calls"]) {
+			for i, cr := range list(delta["tool_calls"]) {
 				callObj := object(cr)
 				if callObj == nil {
 					continue
 				}
-				key := int(number(callObj["index"]))
-				fn := object(callObj["function"])
-				name := anthStr(fn["name"])
-				args := anthStr(fn["arguments"])
-				id := str(callObj["id"])
-				slot, exists := toolSlots[key]
-				if !exists {
-					if !closeBlock() {
-						return
-					}
-					idx := nextIndex
-					nextIndex++
-					if id == "" {
-						id = "toolu_" + strconv.Itoa(key) + "_" + nonce(4)
-					}
-					slot = anthToolSlot{id: id, name: name}
-					toolSlots[key] = slot
-					openIndex = idx
-					openKind = "tool_use"
-					curToolKey = key
-					if !sendEvent("content_block_start", obj{"type": "content_block_start", "index": idx, "content_block": obj{"type": "tool_use", "id": id, "name": name, "input": obj{}}}) {
-						return
-					}
-				} else if !(openKind == "tool_use" && openIndex >= 0 && curToolKey == key) {
-					if !closeBlock() {
-						return
-					}
-					idx := nextIndex
-					nextIndex++
-					openIndex = idx
-					openKind = "tool_use"
-					curToolKey = key
-					if !sendEvent("content_block_start", obj{"type": "content_block_start", "index": idx, "content_block": obj{"type": "tool_use", "id": slot.id, "name": slot.name, "input": obj{}}}) {
-						return
-					}
+				key := i
+				if callObj["index"] != nil {
+					key = int(number(callObj["index"]))
 				}
-				if args != "" {
-					if !sendEvent("content_block_delta", obj{"type": "content_block_delta", "index": openIndex, "delta": obj{"type": "input_json_delta", "partial_json": args}}) {
+				fn := object(callObj["function"])
+				args := anthStr(fn["arguments"])
+				slot := toolSlots[key]
+				if slot == nil {
+					slot = &anthToolSlot{}
+					toolSlots[key] = slot
+					queued = append(queued, slot)
+				}
+				// Claude consumes one contiguous block at a time. Stream the
+				// first call live and group parallel fragments by upstream index.
+				if slot == streaming {
+					if openKind != "tool_use" {
+						res.p = fail(502, "bad_stream", "tool delta after block end")
 						return
 					}
+					if !sendArgs(args) {
+						return
+					}
+					continue
+				}
+				if slot.id == "" {
+					slot.id = str(callObj["id"])
+					buffered += len(slot.id)
+				}
+				if slot.name == "" {
+					slot.name = str(fn["name"])
+					buffered += len(slot.name)
+				}
+				buffered += len(args)
+				if buffered > 8<<20 || len(queued) > 1024 {
+					res.p = fail(502, "bad_stream", "upstream tool buffer limit exceeded")
+					return
+				}
+				slot.args.WriteString(args)
+				if streaming == nil && slot == queued[0] && slot.id != "" && slot.name != "" {
+					if !startTool(slot) || !sendArgs(slot.args.String()) {
+						return
+					}
+					streaming, queued = slot, queued[1:]
+					buffered -= slot.args.Len() + len(slot.id) + len(slot.name)
+					slot.args.Reset()
 				}
 			}
 		}

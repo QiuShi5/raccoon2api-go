@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -37,19 +36,13 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 				obj{"type": "tool_use", "id": "t1", "name": "lookup", "input": obj{"q": "a"}},
 			}},
 			obj{"role": "user", "content": []any{
-				obj{"role": "user", "type": "tool_result", "tool_use_id": "t1", "content": "found a"},
+				obj{"type": "tool_result", "tool_use_id": "t1", "content": "  found a\n"},
+				obj{"type": "text", "text": "continue"},
 			}},
-			obj{"role": "user", "content": "continue"},
 		},
 		"tools":       []any{obj{"name": "lookup", "description": "search", "input_schema": obj{"type": "object", "properties": obj{"q": obj{"type": "string"}}}}},
 		"tool_choice": obj{"type": "any"},
 		"thinking":    obj{"type": "enabled", "budget_tokens": 1024},
-	}
-	// Fix role typo on tool_result block key (type already set).
-	payload["messages"] = []any{
-		obj{"role": "user", "content": "hi"},
-		obj{"role": "assistant", "content": []any{obj{"type": "tool_use", "id": "t1", "name": "lookup", "input": obj{"q": "a"}}}},
-		obj{"role": "user", "content": []any{obj{"type": "tool_result", "tool_use_id": "t1", "content": "found a"}}},
 	}
 	out := decoded(t, request(g, "/v1/messages", payload))
 	if upstreamPath != chatPath {
@@ -59,9 +52,12 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 		t.Fatalf("upstream model = %v, want resolved sn-ok", gotBody["model"])
 	}
 	msgs := list(gotBody["messages"])
-	// system + user + assistant(tool_calls) + tool(result) = 4 messages, zero nulls
-	if len(msgs) != 4 {
-		t.Fatalf("translated message count = %d, want 4: %v", len(msgs), msgs)
+	if len(msgs) != 5 || object(msgs[4])["role"] != "user" || object(msgs[4])["content"] != "continue" {
+		t.Fatalf("expected follow-up text after the matching tool result: %v", msgs)
+	}
+	parts := list(object(msgs[1])["content"])
+	if len(parts) != 2 || object(object(parts[0])["image_url"])["url"] != "data:image/png;base64,AAAA" || object(parts[1])["text"] != "find abc" {
+		t.Fatalf("missing image or text: %v", parts)
 	}
 	for i, m := range msgs {
 		if m == nil || object(m) == nil {
@@ -75,7 +71,7 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 	if len(tc) != 1 || str(object(object(tc[0])["function"])["name"]) != "lookup" || str(object(object(tc[0])["function"])["arguments"]) != `{"q":"a"}` {
 		t.Fatalf("assistant tool_calls conversion wrong: %v", msgs[2])
 	}
-	if str(object(msgs[3])["role"]) != "tool" || str(object(msgs[3])["tool_call_id"]) != "t1" || str(object(msgs[3])["content"]) != "found a" {
+	if str(object(msgs[3])["role"]) != "tool" || str(object(msgs[3])["tool_call_id"]) != "t1" || object(msgs[3])["content"] != "  found a\n" {
 		t.Fatalf("tool_result conversion wrong: %v", msgs[3])
 	}
 	if gotBody["tool_choice"] != "required" || list(gotBody["tools"]) == nil || gotBody["thinking"] != nil {
@@ -108,17 +104,31 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 	}
 }
 
-func TestAnthropicStreamTranslationEvents(t *testing.T) {
-	var mu sync.Mutex
-	var requests int
+func TestAnthropicStopSequencesPreserveWhitespace(t *testing.T) {
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == catalogPath {
 			models(w)
 			return
 		}
-		mu.Lock()
-		requests++
-		mu.Unlock()
+		var data obj
+		b, _ := io.ReadAll(r.Body)
+		if decode(b, &data) != nil || string(encode(data["stop"])) != "[\"\\n\\nHuman:\",\"\\n\"]" {
+			t.Errorf("stop sequences changed in chat payload: %s", b)
+		}
+		fmt.Fprint(w, complete)
+	})
+	check(t, request(g, "/v1/messages", obj{
+		"model": "sn-ok", "max_tokens": 32, "stop_sequences": []any{"\n\nHuman:", "\n"},
+		"messages": []any{obj{"role": "user", "content": "hello"}},
+	}), 200)
+}
+
+func TestAnthropicStreamTranslationEvents(t *testing.T) {
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			models(w)
+			return
+		}
 		if r.URL.Path != chatPath {
 			t.Errorf("upstream path = %s, want chatPath", r.URL.Path)
 		}
@@ -157,15 +167,59 @@ func TestAnthropicStreamTranslationEvents(t *testing.T) {
 		`"type":"text_delta"`, `"text":"checking"`,
 		`"type":"tool_use"`, `"name":"run"`, `"id":"call_9"`,
 		`"partial_json":"{\"x\":"`, `"partial_json":"42}"`,
-		`"stop_reason":"tool_use"`, `"output_tokens":9`,
+		`"stop_reason":"tool_use"`, `"input_tokens":20`, `"output_tokens":9`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stream output missing %q:\n%s", want, out)
 		}
 	}
-	// Partial JSON arguments concatenate to valid JSON {"x":42}.
-	if !strings.Contains(out, `"partial_json":"{\"x\":"`) {
-		t.Fatal("fragment 1 missing")
+}
+
+func TestAnthropicInterleavedToolCalls(t *testing.T) {
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			models(w)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, calls := range []string{
+			`[{"index":0,"id":"a","function":{"name":"left","arguments":"{\"x\":"}},{"index":1,"id":"b","function":{"arguments":""}}]`,
+			`[{"index":1,"function":{"name":"right","arguments":"{\"y\":"}}]`,
+			`[{"index":0,"function":{"arguments":"1}"}},{"index":1,"function":{"arguments":"2}"}}]`,
+		} {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":%s}}]}\n\n", calls)
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n")
+	})
+	out := check(t, request(g, "/v1/messages", obj{"model": "sn-ok", "max_tokens": 128, "stream": true,
+		"messages": []any{obj{"role": "user", "content": "call both"}}}), 200)
+	var blocks []string
+	var current string
+	for _, line := range strings.Split(out, "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var event obj
+		if decode([]byte(data), &event) != nil {
+			t.Fatal(line)
+		}
+		if strings.HasPrefix(str(event["type"]), "content_block_") && str(event["index"]) != fmt.Sprint(len(blocks)) {
+			t.Fatalf("unexpected block index: %s", line)
+		}
+		switch event["type"] {
+		case "content_block_start":
+			b := object(event["content_block"])
+			current = str(b["id"]) + "/" + str(b["name"]) + "/"
+		case "content_block_delta":
+			current += anthStr(object(event["delta"])["partial_json"])
+		case "content_block_stop":
+			blocks = append(blocks, current)
+			current = ""
+		}
+	}
+	if strings.Join(blocks, ",") != `a/left/{"x":1},b/right/{"y":2}` || !strings.Contains(out, `"stop_reason":"tool_use"`) {
+		t.Fatalf("expected one complete block per tool, got %v", blocks)
 	}
 }
 

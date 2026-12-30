@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -231,7 +230,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(path) > 1 && strings.HasSuffix(path, "/") {
 		path = strings.TrimSuffix(path, "/")
 	}
-	anth := strings.HasPrefix(path, "/messages")
+	anth := strings.HasPrefix(path, "/messages") || (strings.HasPrefix(path, "/models/") && r.Header.Get("Anthropic-Version") != "")
 	if !equal(bearer(r), g.key) && !equal(r.Header.Get("X-Api-Key"), g.key) {
 		writeProblem(w, fail(401, "invalid_api_key", "invalid gateway key"), anth)
 		return
@@ -257,17 +256,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		if r.Method == "GET" && strings.HasPrefix(path, "/models/") {
 			if !g.config().Enabled {
-				writeProblem(w, fail(503, "disabled", "gateway disabled"), false)
+				writeProblem(w, fail(503, "disabled", "gateway disabled"), anth)
 				return
 			}
-			id, err := url.PathUnescape(strings.TrimPrefix(path, "/models/"))
-			if err != nil {
-				writeProblem(w, fail(404, "model_not_found", "model not found"), false)
-				return
-			}
-			model, p := g.model(r.Context(), id)
+			// net/http already decoded URL.Path once.
+			model, p := g.model(r.Context(), strings.TrimPrefix(path, "/models/"))
 			if p != nil {
-				writeProblem(w, p, false)
+				writeProblem(w, p, anth)
 				return
 			}
 			writeJSON(w, 200, model)
