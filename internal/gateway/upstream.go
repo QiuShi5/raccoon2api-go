@@ -63,20 +63,41 @@ type route struct {
 	version                  uint64
 }
 
-func (g *gateway) clientLocked(slot string) (*http.Client, error) {
+func (g *gateway) clientLocked(slot string, uids ...string) (*http.Client, error) {
+	seed := slot
+	if seed == "" {
+		seed = "probe"
+	}
+	if len(uids) > 0 && strings.TrimSpace(uids[0]) != "" {
+		seed = strings.TrimSpace(uids[0])
+	}
 	var proxy *url.URL
+	key := slot
 	if slot != "" || len(g.cfg.Slots) > 0 {
+		rawURL := ""
 		for _, p := range g.cfg.Slots {
 			if p.ID == slot && p.Enabled {
-				proxy, _ = url.Parse(p.URL)
+				rawURL = p.URL
 				break
 			}
 		}
+		if rawURL == "" {
+			return nil, errors.New("proxy unavailable")
+		}
+		expanded, err := expandProxyUserinfo(rawURL, proxyTemplateToken(seed))
+		if err != nil {
+			return nil, errors.New("proxy template invalid")
+		}
+		proxy, _ = url.Parse(expanded)
 		if proxy == nil {
 			return nil, errors.New("proxy unavailable")
 		}
+		if expanded != rawURL {
+			// Templated URLs expand per account: key the client pool by the concrete URL.
+			key = slot + "\x00" + expanded
+		}
 	}
-	if c := g.clients[slot]; c != nil {
+	if c := g.clients[key]; c != nil {
 		return c, nil
 	}
 	t := http.DefaultTransport.(*http.Transport).Clone()
@@ -89,7 +110,7 @@ func (g *gateway) clientLocked(slot string) (*http.Client, error) {
 	t.DisableKeepAlives = os.Getenv("RACCOON_UPSTREAM_POOL") == "0"
 	t.DialContext = (&net.Dialer{Timeout: seconds(g.cfg.Config.Timeout), KeepAlive: 30 * time.Second}).DialContext
 	c := &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	g.clients[slot] = c
+	g.clients[key] = c
 	return c, nil
 }
 func (g *gateway) route(a *account) (route, *problem) { return g.routeFor(context.Background(), a) }
@@ -102,7 +123,7 @@ func (g *gateway) routeFor(ctx context.Context, a *account) (route, *problem) {
 	if g.accounts[a.UID] != a {
 		return route{}, fail(503, "unavailable", "account paused")
 	}
-	c, e := g.clientLocked(a.Slot)
+	c, e := g.clientLocked(a.Slot, a.UID)
 	if e != nil {
 		return route{}, fail(503, "proxy", "assigned proxy unavailable")
 	}
@@ -160,6 +181,9 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 	resp, e := rt.client.Do(req.WithContext(httptrace.WithClientTrace(child, trace)))
 	if tr, ok := ctx.Value(traceKey{}).(*requestTrace); ok {
 		tr.outbound++
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			tr.rateLimits++
+		}
 		if ticket.kind == "inference" || ticket.kind == "image" {
 			if written.Load() || resp != nil {
 				tr.posts++
@@ -220,6 +244,10 @@ func readJSON(resp *http.Response, limit int64) (raw []byte, decoded obj, proble
 	}
 	if int64(len(b)) > limit {
 		return nil, nil, fail(502, "response_limit", "upstream response too large")
+	}
+	// Empty-body or edge-header 403 is an edge WAF block on the egress IP, not a user auth error.
+	if resp.StatusCode == 403 && (len(bytes.TrimSpace(b)) == 0 || strings.TrimSpace(resp.Header.Get("X-TT-System-Error")) != "") {
+		return nil, nil, fail(503, "edge_denied", "上游边缘节点拦截了当前出口请求，请稍后重试")
 	}
 	var m obj
 	if decode(b, &m) != nil || m == nil {

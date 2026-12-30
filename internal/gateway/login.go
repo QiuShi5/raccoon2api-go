@@ -79,7 +79,7 @@ func (g *gateway) saveLogin(ctx context.Context, rt route, m obj) (string, error
 			g.mu.Unlock()
 			return "", localFailure(403, "review_required", "受限账号需要先人工确认恢复")
 		}
-		client, err := g.clientLocked(a.Slot)
+		client, err := g.clientLocked(a.Slot, a.UID)
 		if err != nil {
 			g.mu.Unlock()
 			return "", err
@@ -146,6 +146,12 @@ func (g *gateway) exchange(ctx context.Context, code, slot string) (string, erro
 		if p.Status == 429 || p.Local {
 			return "", p
 		}
+		if p.Code == "200035" {
+			return "", fail(400, "200035", "授权码已失效，请重新发起登录")
+		}
+		if p.Status >= 500 {
+			return "", errors.New("登录服务暂时不可用，请稍后重试")
+		}
 		return "", errors.New("授权失败或授权码已过期")
 	}
 	return g.saveLogin(ctx, rt, m)
@@ -163,6 +169,48 @@ func (g *gateway) gcLoginLocked() {
 		}
 	}
 }
+
+// parseOAuthCallbackCode accepts custom-scheme desktop callbacks, the session's
+// exact HTTP redirect (allowing loopback host aliases on the same port), and raw codes.
+func parseOAuthCallbackCode(raw, id, redirect string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || id == "" {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "ac_") && !strings.Contains(raw, "://") && !strings.Contains(raw, "?") {
+		return raw, true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Fragment != "" || u.Query().Get("state") != id {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "office-raccoon":
+		if !strings.EqualFold(u.Host, "auth") || u.Path != "/callback" {
+			return "", false
+		}
+	case "http", "https":
+		ok := u.Scheme+"://"+u.Host+u.EscapedPath() == redirect
+		if !ok && u.Path == "/auth/callback" {
+			if r, err := url.Parse(redirect); err == nil && u.Scheme == r.Scheme && u.Port() == r.Port() {
+				isLoop := func(h string) bool { return h == "localhost" || h == "::1" || strings.HasPrefix(h, "127.") }
+				ok = isLoop(u.Hostname()) && isLoop(r.Hostname())
+			}
+		}
+		if !ok {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	code := u.Query().Get("code")
+	if code == "" {
+		code = u.Query().Get("authorization_code")
+	}
+	return code, code != ""
+}
+
 func (g *gateway) authorization(ctx context.Context, path string, m obj) (obj, error) {
 	g.mu.Lock()
 	g.gcLoginLocked()
@@ -185,7 +233,7 @@ func (g *gateway) authorization(ctx context.Context, path string, m obj) (obj, e
 			q.Set("desktop_callback", "loopback")
 		}
 		g.oauth[id] = &login{kind: "browser", redirect: redirect, slot: str(m["slot_id"]), status: "pending", expires: time.Now().Add(10 * time.Minute)}
-		return obj{"ok": true, "session_id": id, "auth_url": g.origin + "/authorize?" + q.Encode(), "expires_in": 600, "redirect": redirect}, nil
+		return obj{"ok": true, "session_id": id, "auth_url": g.origin + "/code/authorize?" + q.Encode(), "expires_in": 600, "redirect": redirect}, nil
 	}
 	id := str(m["session_id"])
 	s := g.oauth[id]
@@ -211,15 +259,12 @@ func (g *gateway) authorization(ctx context.Context, path string, m obj) (obj, e
 	}
 	code := str(m["code"])
 	if v := str(m["callback_url"]); v != "" {
-		u, e := url.Parse(v)
-		if e != nil || u.Query().Get("state") != id || u.Scheme+"://"+u.Host+u.EscapedPath() != s.redirect || u.User != nil || u.Fragment != "" {
+		parsed, ok := parseOAuthCallbackCode(v, id, s.redirect)
+		if !ok {
 			g.mu.Unlock()
 			return nil, errors.New("回调地址与当前登录会话不匹配")
 		}
-		code = u.Query().Get("code")
-		if code == "" {
-			code = u.Query().Get("authorization_code")
-		}
+		code = parsed
 	}
 	if code == "" || len(code) > 4096 || s.status != "pending" {
 		g.mu.Unlock()

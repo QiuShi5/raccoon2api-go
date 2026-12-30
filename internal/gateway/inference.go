@@ -14,16 +14,16 @@ import (
 )
 
 type call struct {
-	path, kind, model, ct, session string
-	data                           obj
-	raw                            []byte
-	stream, anth, image            bool
-	count                          int
-	headers                        http.Header
-	output                         *streamOutput
-	imageCharge                    float64
-	imageSubmitted                 bool
-	exclude                        string
+	path, kind, model, ct, session, sessionSource string
+	data                                          obj
+	raw                                           []byte
+	stream, anth, image                           bool
+	count                                         int
+	headers                                       http.Header
+	output                                        *streamOutput
+	imageCharge                                   float64
+	imageSubmitted                                bool
+	exclude                                       string
 }
 type result struct {
 	p         *problem
@@ -62,6 +62,74 @@ func cleanThinking(m obj) {
 		}
 	}
 }
+
+func safeSessionCandidate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 512 || strings.ContainsAny(s, "\r\n\x00") {
+		return ""
+	}
+	return s
+}
+
+func sessionFromMetadata(metadata obj) (string, string) {
+	for _, key := range []string{"session_id", "conversation_id"} {
+		if s := safeSessionCandidate(str(metadata[key])); s != "" {
+			return s, "metadata." + key
+		}
+	}
+	// Claude Code has used a JSON encoded user_id containing a session_id and
+	// older clients used the _session_<uuid> form. A plain user_id is ignored,
+	// since it identifies an account or person rather than one conversation.
+	if raw := safeSessionCandidate(str(metadata["user_id"])); raw != "" {
+		if strings.HasPrefix(raw, "_session_") {
+			return raw, "metadata.user_id"
+		}
+		var nested obj
+		if decode([]byte(raw), &nested) == nil {
+			for _, key := range []string{"session_id", "conversation_id"} {
+				if s := safeSessionCandidate(str(nested[key])); s != "" {
+					return s, "metadata.user_id." + key
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func requestSessionID(r *http.Request, data obj) (string, string) {
+	metadata := object(data["metadata"])
+	// These routing-only fields must never be forwarded to an upstream API.
+	// Capture their values below before removing them from the normalized body.
+	bodySession, bodySource := "", ""
+	for _, key := range []string{"session_id", "conversation_id"} {
+		if s := safeSessionCandidate(str(data[key])); s != "" && bodySession == "" {
+			bodySession, bodySource = s, "body."+key
+		}
+		delete(data, key)
+	}
+	metadataSession, metadataSource := "", ""
+	if metadata != nil {
+		metadataSession, metadataSource = sessionFromMetadata(metadata)
+		delete(metadata, "session_id")
+		delete(metadata, "conversation_id")
+		if strings.HasPrefix(metadataSource, "metadata.user_id") {
+			delete(metadata, "user_id")
+		}
+	}
+	for _, h := range []string{"X-Session-ID", "X-Conversation-ID", "X-Claude-Code-Session-ID", "OpenAI-Session-ID"} {
+		if s := safeSessionCandidate(r.Header.Get(h)); s != "" {
+			return s, strings.ToLower(h)
+		}
+	}
+	if bodySession != "" {
+		return bodySession, bodySource
+	}
+	if metadataSession != "" {
+		return metadataSession, metadataSource
+	}
+	return "", ""
+}
+
 func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *problem) {
 	messages := list(data["messages"])
 	if len(messages) == 0 {
@@ -93,7 +161,7 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	if x.stream {
 		x.headers.Set("Accept", "text/event-stream")
 	}
-	session := r.Header.Get("X-Session-ID")
+	session, sessionSource := requestSessionID(r, data)
 	for _, v := range messages {
 		m := object(v)
 		if m == nil || str(m["role"]) == "" {
@@ -102,6 +170,7 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	}
 	if session != "" {
 		x.session = digest(session)
+		x.sessionSource = sessionSource
 	}
 	cleanThinking(data)
 	if extra := object(data["extra_body"]); extra != nil {
@@ -164,6 +233,16 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 			row["stream"] = x.stream
 			row["requested_model"] = x.model
 		}
+		if tr.sessionTag != "" {
+			row["session_tag"] = tr.sessionTag
+			row["session_source"] = tr.sessionSource
+			row["session_reused"] = tr.sessionReused
+			row["session_new"] = !tr.sessionReused
+		}
+		if tr.rateLimits > 0 || res.p != nil && res.p.Status == 429 {
+			row["rate_limited"] = true
+			row["rate_limit_events"] = tr.rateLimits
+		}
 		if tr.previous != "" {
 			row["previous_account"] = tr.previous
 			row["failover_reason"] = tr.reason
@@ -212,16 +291,22 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		reject(p)
 		return
 	}
-	if !x.image && x.session == "" {
-		// Implicit conversation token from message-prefix chain; drives both
-		// account stickiness (x.session in acquire) and the upstream session header.
-		x.session = g.sessionToken(list(x.data["messages"]))
-	}
 	if !g.enterInference() {
 		reject(rateError("busy", 1))
 		return
 	}
 	defer g.leaveInference()
+	if !x.image && x.session == "" {
+		// Allocate implicit identity only after local global admission succeeds,
+		// so rejected requests do not consume session cache entries.
+		x.session = g.sessionToken(list(x.data["messages"]))
+		x.sessionSource = "implicit"
+	}
+	if !x.image && x.session != "" {
+		tr.sessionTag = digest(x.session)[:12]
+		tr.sessionSource = x.sessionSource
+		tr.sessionReused = g.observeSession(x.session)
+	}
 	ctx := context.WithValue(r.Context(), traceKey{}, tr)
 	if !x.image && c.Deadline > 0 {
 		var cancel context.CancelFunc

@@ -196,8 +196,8 @@ func (s Settings) validate() error {
 	}
 	seen := map[string]bool{}
 	for _, p := range s.Slots {
-		u, e := url.Parse(p.URL)
-		if !validID.MatchString(p.ID) || seen[p.ID] || p.Max < 0 || e != nil || u.Hostname() == "" || u.Port() == "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		u, e := parseExpandedProxyURL(p.URL, "0123456789ab")
+		if !validID.MatchString(p.ID) || seen[p.ID] || p.Max < 0 || e != nil || u == nil || u.Hostname() == "" || u.Port() == "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 			return errors.New("invalid proxy slot or duplicate id")
 		}
 		switch u.Scheme {
@@ -298,6 +298,8 @@ type gateway struct {
 	clients                                                map[string]*http.Client
 	stats                                                  map[string]*metric
 	sessions                                               map[string]time.Time
+	sessionSeen                                            map[string]time.Time
+	sessionFileMu                                          sync.Mutex
 	sticky                                                 map[string]affinity
 	oauth                                                  map[string]*login
 	smsSent                                                map[string]time.Time
@@ -312,6 +314,7 @@ type gateway struct {
 	replenish                                              *replenishState
 	convOnce                                               sync.Once
 	convs                                                  *convTracker
+	checkinTrack                                           map[string]checkinRecord
 }
 
 func newGateway(dir string) (*gateway, error) {
@@ -322,7 +325,7 @@ func newGateway(dir string) (*gateway, error) {
 		callbackPort: envInt("RACCOON_PORT", 8788),
 		key:          os.Getenv("RACCOON_API_KEY"), password: os.Getenv("RACCOON_ADMIN_PASSWORD"),
 		cfg: defaults(), accounts: map[string]*account{}, clients: map[string]*http.Client{},
-		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sticky: map[string]affinity{},
+		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sessionSeen: map[string]time.Time{}, sticky: map[string]affinity{},
 		oauth: map[string]*login{}, attempts: map[string][]time.Time{}, smsSent: map[string]time.Time{},
 		handlers: make(chan struct{}, envInt("RACCOON_MAX_HANDLERS", 96)),
 	}
@@ -423,6 +426,7 @@ func newGateway(dir string) (*gateway, error) {
 	g.usageIndex = nil
 	g.loadRiskHistory()
 	g.loadUsage()
+	g.loadSessions()
 	return g, nil
 }
 func (g *gateway) path(id string) string { return filepath.Join(g.dir, "raccoon", id+".json") }

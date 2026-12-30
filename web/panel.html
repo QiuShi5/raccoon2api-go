@@ -1391,7 +1391,9 @@ async function render(){
    metricCard('统计请求数',req,'推理提交 '+(sum.upstream_posts??'—')+' · 本地拒绝 '+(sum.local_rejections??'—'),'activity',''),
    metricCard('失败请求数',fail,'失败率 '+(req?(fail*100/req).toFixed(1):'0.0')+'%','shield','amber'),
    metricCard('总 Token 数',Number(sum.total_tokens||0).toLocaleString(),'输入 + 输出合计','layers','blue'),
-   metricCard('平均成功率',req?((100-fail*100/req).toFixed(1))+'%':'100%','按返回状态码统计','check','')
+   metricCard('平均成功率',req?((100-fail*100/req).toFixed(1))+'%':'100%','按返回状态码统计','check',''),
+   metricCard('会话复用率',Number(sum.session_reuse_rate||0).toFixed(1)+'%', '新建 '+(sum.sessions_new??0)+' · 复用 '+(sum.sessions_reused??0), 'activity','blue'),
+   metricCard('429 关联',Number(sum.rate_limited||0), '新会话 '+(sum.rate_limited_new_session??0)+' · 复用会话 '+(sum.rate_limited_reused_session??0), 'shield','amber')
   )
   v.append(mg)
   const {card}=cardShell('请求明细','activity')
@@ -1401,9 +1403,11 @@ async function render(){
    const rows=(x.rows||[]).slice().reverse().filter(r=>usageFilter.status==='all'||(usageFilter.status==='ok'?Number(r.status)<400:Number(r.status)>=400)).map(r=>{
     const st=Number(r.status),sb=st<400?badge(st+' 正常','green'):badge(st+' '+(r.error||'错误'),'red')
     if(r.error)sb.title=r.error
-    return [new Date(r.ts*1000).toLocaleString(),r.account||'—',r.kind||'—',node('span',r.model||'—','mono'),(r.elapsed_ms??'—')+' ms',r.http_status??'—',r.upstream_status||'—',r.upstream_posts??'—',sb,btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
+    const session=r.session_tag?(r.session_reused?'复用 ':'新建 ')+r.session_tag:'—'
+    const limited=r.rate_limited?badge('429'+(r.rate_limit_events?(' ×'+r.rate_limit_events):''),'amber'):'—'
+    return [new Date(r.ts*1000).toLocaleString(),r.account||'—',r.kind||'—',node('span',r.model||'—','mono'),(r.elapsed_ms??'—')+' ms',r.http_status??'—',r.upstream_status||'—',r.upstream_posts??'—',node('span',session,'mono'),limited,sb,btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
    })
-   host.replaceChildren(buildTable(['时间','账号','接口类型','模型','耗时','HTTP','上游','提交数','最终状态','诊断'],rows,'暂无用量日志。网关处理请求后会在这里显示。'))
+   host.replaceChildren(buildTable(['时间','账号','接口类型','模型','耗时','HTTP','上游','提交数','会话','429','最终状态','诊断'],rows,'暂无用量日志。网关处理请求后会在这里显示。'))
   }
   for(const [k,t] of [['all','全部'],['ok','成功'],['fail','失败']]){
    const b=node('button',t,k===usageFilter.status?'on':'');b.type='button'

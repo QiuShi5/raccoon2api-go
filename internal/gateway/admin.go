@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -19,11 +18,7 @@ func masked(s Settings) Settings {
 		s.Config.Webhook = "***"
 	}
 	for i, v := range s.Slots {
-		u, _ := url.Parse(v.URL)
-		if u.User != nil {
-			u.User = url.UserPassword("***", "***")
-			s.Slots[i].URL = u.String()
-		}
+		s.Slots[i].URL = maskProxyURLString(v.URL)
 	}
 	return s
 }

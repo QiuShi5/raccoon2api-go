@@ -12,13 +12,98 @@ func restricted(code string) bool {
 	return code == "200108" || code == "200109" || code == "200114" || code == "policy_block"
 }
 func classifyText(status int, text string) *problem {
+	if status == 403 && strings.TrimSpace(text) == "" {
+		return fail(503, "edge_denied", "上游边缘节点拦截了当前出口请求，请稍后重试")
+	}
 	if restricted(strings.TrimSpace(text)) {
 		return fail(403, strings.TrimSpace(text), "上游明确限制账号使用，需人工确认")
 	}
 	return classify(status, obj{"message": text})
 }
+
+var (
+	contextLimitPhrases = []string{
+		"exceeds the context limit", "range of input length", "windowexceedederror",
+		"maximum context length", "context length exceeded", "context length exceeds",
+		"reduce the length of the messages", "exceeds the context window", "context window exceeded",
+		"prompt is too long", "input is too long", "context_length_exceeded",
+		"超出上下文", "上下文长度超", "上下文超限", "上下文窗口超", "输入过长",
+	}
+	contentFilterCodes = []string{"common_sensitive_words", "sensitive_words_error", "new_sensitive", "100041"}
+	rejectionPhrases   = []string{
+		"content blocked", "content moderation", "moderation", "sensitive content",
+		"unsafe content", "prohibited content", "policy violation", "violates policy",
+		"safety policy", "not allowed to generate", "内容审核", "审核未通过",
+		"内容违规", "违规内容", "敏感内容", "涉及敏感", "81011",
+	}
+)
+
+func contextLimitSignal(text string) bool {
+	lower := strings.ToLower(text)
+	for _, s := range contextLimitPhrases {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func contentFilterSignal(code string, text string) bool {
+	lower := strings.ToLower(text)
+	for _, s := range contentFilterCodes {
+		if strings.Contains(lower, s) || code == s {
+			return true
+		}
+	}
+	if code == "1026" || strings.Contains(lower, "1026") {
+		for _, w := range []string{"sensitive", "audit", "审核", "敏感", "内容"} {
+			if strings.Contains(lower, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rejectionPhraseSignal(text string) bool {
+	lower := strings.ToLower(text)
+	for _, s := range rejectionPhrases {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaSignal(codes []string, msg string) bool {
+	for _, c := range codes {
+		if c == "1000007" || c == "14018" {
+			return true
+		}
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "point_exhausted") || strings.Contains(lower, "credits exhausted") ||
+		strings.Contains(msg, "[1000007]") || strings.Contains(msg, "[14018]") {
+		return true
+	}
+	if strings.Contains(lower, "insufficient") {
+		for _, w := range []string{"point", "credit", "balance", "quota", "余额", "积分", "额度"} {
+			if strings.Contains(lower, w) {
+				return true
+			}
+		}
+	}
+	for _, pair := range [][2]string{{"积分", "不足"}, {"积分", "耗尽"}, {"额度", "不足"}, {"额度", "耗尽"}, {"余额", "不足"}, {"余额", "耗尽"}} {
+		if strings.Contains(lower, pair[0]) && strings.Contains(lower, pair[1]) {
+			return true
+		}
+	}
+	return strings.Contains(lower, "quota exceeded") || strings.Contains(lower, "quota exhausted")
+}
+
 func classify(status int, m obj) *problem {
 	e := object(m["error"])
+	d := object(m["data"])
 	// Never scan generated model content for error strings.
 	if status >= 200 && status < 300 && m["error"] == nil && (str(m["code"]) == "" || str(m["code"]) == "0") && m["type"] != "error" {
 		if m["choices"] != nil || m["content"] != nil || m["data"] != nil || m["message"] == nil {
@@ -31,42 +116,89 @@ func classify(status int, m obj) *problem {
 			return nil
 		}
 	}
-	code := first(e, "code", "type")
-	if code == "" {
-		code = first(m, "code", "type")
+	// Collect business codes from error, data and top-level envelopes (numeric codes first).
+	codes := []string{}
+	for _, c := range []string{
+		first(e, "code", "error_code"),
+		first(d, "code", "error_code"),
+		first(m, "code", "error_code"),
+	} {
+		if c != "" && c != "0" {
+			codes = append(codes, c)
+		}
 	}
-	msg := first(e, "message", "msg", "details")
+	code := first(e, "code", "error_code", "type")
+	if code == "" || code == "0" {
+		code = first(m, "code", "error_code", "type")
+	}
+	msg := first(e, "message", "msg", "details", "detail", "error_description")
 	if msg == "" {
-		msg = first(m, "message", "msg", "details")
+		msg = first(m, "message", "msg", "details", "detail", "error_description")
+	}
+	if msg == "" {
+		msg = first(d, "message", "msg")
 	}
 	if v, ok := m["error"].(string); ok {
 		msg = v
 	}
+	hasCode := func(vals ...string) bool {
+		for _, c := range codes {
+			for _, v := range vals {
+				if c == v || strings.Contains(msg, "["+v+"]") {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for _, v := range []string{"200108", "200109", "200114"} {
-		if code == v || str(m["code"]) == v || strings.Contains(msg, "["+v+"]") || strings.TrimSpace(msg) == v {
+		if hasCode(v) || strings.TrimSpace(msg) == v {
 			return fail(403, v, "上游限制了账号或模型服务，已暂停并等待人工确认")
 		}
 	}
 	if restrictedMessage(msg) {
 		return fail(403, "policy_block", "上游明确限制账号使用，需人工确认")
 	}
-	switch code {
-	case "200103", "200113", "rate_limit_error", "limiter_request_error":
-		return fail(429, code, "upstream rate limit")
-	case "200001", "200003", "200009":
+	// Upstream service faults must never be read as auth failures or content issues.
+	for _, v := range []string{"200901", "200902", "200903", "200904", "200905"} {
+		if hasCode(v) {
+			return fail(502, v, "upstream service unavailable")
+		}
+	}
+	// Non-account failures: fixed status/message, never penalize or trigger replay.
+	if contentFilterSignal(code, msg) || (status == 403 && rejectionPhraseSignal(msg) && !sessionDeadText(msg)) || code == "81011" {
+		return fail(400, "content_blocked", "上游内容审核拒答（账号未受影响）")
+	}
+	if contextLimitSignal(msg) {
+		return fail(400, "context_length_exceeded", "请求输入超过模型的上下文上限，请缩短输入或减少对话历史后重试")
+	}
+	if hasCode("200035") {
+		return fail(400, "200035", "授权码已失效，请重新发起登录")
+	}
+	if hasCode("200103", "200113") || code == "rate_limit_error" || code == "limiter_request_error" || strings.Contains(strings.ToLower(msg), "request exceed max time") {
+		return fail(429, "rate_limit", "upstream rate limit")
+	}
+	if hasCode("200001", "200003", "200009") {
 		return fail(401, code, "upstream authorization failed")
-	case "200901", "200902", "200903", "200904", "200905":
-		return fail(502, code, "upstream service unavailable")
-	case "1000007", "14018":
-		return fail(402, code, "insufficient credits")
+	}
+	// HTTP 401 must stay 401 so single-token refresh/reauth logic can react.
+	if status == 401 {
+		return fail(401, "auth", "upstream authorization failed")
+	}
+	// Quota exhaustion wins over 5xx and generic 429 envelopes.
+	if status == 402 || quotaSignal(codes, msg) {
+		qc := "credits"
+		for _, c := range codes {
+			if c == "1000007" || c == "14018" {
+				qc = c
+				break
+			}
+		}
+		return fail(402, qc, "insufficient credits")
 	}
 	switch {
 	case status == 429:
 		return fail(429, "rate_limit", "upstream rate limit")
-	case status == 401:
-		return fail(401, "auth", "upstream authorization failed")
-	case status == 402 || strings.Contains(msg, "额度不足") || strings.Contains(msg, "积分不足") || strings.Contains(strings.ToLower(msg), "insufficient credit"):
-		return fail(402, "credits", "insufficient credits")
 	case status == 403:
 		return fail(403, "permission_denied", "upstream permission denied")
 	}
@@ -75,6 +207,16 @@ func classify(status int, m obj) *problem {
 	}
 	// Unknown upstream values can contain reflected prompts or credentials.
 	return fail(status, "upstream_error", "upstream request failed")
+}
+
+func sessionDeadText(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, s := range []string{"invalid token", "token expired", "登录态已失效", "凭证已失效", "请重新登录", "session expired"} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	return false
 }
 func restrictedMessage(msg string) bool {
 	if strings.Contains(msg, "未检测到") || strings.Contains(msg, "未被限制") || strings.Contains(msg, "没有检测到") || strings.Contains(msg, "不存在异常") {
@@ -99,7 +241,8 @@ func applyRetryAfter(resp *http.Response, p *problem) {
 	}
 }
 func (g *gateway) penalize(a *account, p *problem) {
-	if p == nil || p.Handled || p.Local || p.Status == 499 || p.Code == "changed" {
+	if p == nil || p.Handled || p.Local || p.Status == 499 || p.Code == "changed" ||
+		p.Code == "context_length_exceeded" || p.Code == "content_blocked" || p.Code == "edge_denied" {
 		return
 	}
 	p.Handled = true

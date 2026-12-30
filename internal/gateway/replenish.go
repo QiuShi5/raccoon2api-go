@@ -388,7 +388,13 @@ func (g *gateway) resolveReplenishProxy(override string) (slotID, proxyURL strin
 				if !p.Enabled {
 					return "", "", fmt.Errorf("指定代理 %s 已停用", pref)
 				}
-				return p.ID, p.URL, nil
+				// Use the slot-seeded expansion so the browser bridge exits on the
+				// exact same URL as clientLocked(slotID) used for send_sms.
+				u, uerr := parseExpandedProxyURL(p.URL, p.ID)
+				if uerr != nil {
+					return "", "", errors.New("代理模板地址无效")
+				}
+				return p.ID, u.String(), nil
 			}
 		}
 		return "", "", fmt.Errorf("指定代理 %s 不存在", pref)
@@ -422,7 +428,11 @@ func (g *gateway) resolveReplenishProxy(override string) (slotID, proxyURL strin
 	}
 	for _, p := range g.cfg.Slots {
 		if p.ID == best {
-			return p.ID, p.URL, nil
+			u, uerr := parseExpandedProxyURL(p.URL, p.ID)
+			if uerr != nil {
+				return "", "", errors.New("代理模板地址无效")
+			}
+			return p.ID, u.String(), nil
 		}
 	}
 	return "", "", nil

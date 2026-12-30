@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,9 +34,12 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	if p != nil {
 		return nil, p
 	}
+	g.mu.Lock()
+	g.markCheckinDoneIfClaimedLocked(a.UID, status)
+	g.mu.Unlock()
 	balance, p := g.balance(ctx, a)
 	if p != nil {
-		return nil, p
+		return obj{"status": status}, p
 	}
 	g.mu.Lock()
 	if g.accounts[a.UID] == a {
@@ -49,6 +53,12 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	return obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}, nil
 }
 
+func (g *gateway) markCheckinDoneIfClaimedLocked(uid, status string) {
+	if status == "claimed" {
+		g.markCheckinDoneLocked(uid, time.Now())
+	}
+}
+
 // One bounded worker prevents sweeps from overlapping each other or accumulating
 // a goroutine per account. Recheck all switches after the job leaves the queue.
 type maintenance struct {
@@ -56,11 +66,94 @@ type maintenance struct {
 	name    string
 }
 
+type checkinRecord struct {
+	day   string
+	tries int
+	last  time.Time
+	done  bool
+}
+
+func checkinPolicy() (gap time.Duration, maxTries int) {
+	gap = time.Duration(envInt("RACCOON_CHECKIN_RETRY_MINUTES", 30)) * time.Minute
+	maxTries = min(max(envInt("RACCOON_CHECKIN_MAX_ATTEMPTS", 5), 1), 20)
+	return gap, maxTries
+}
+
+// Caller holds g.mu. Per-account daily idempotence for automatic check-ins.
+func (g *gateway) checkinDueLocked(uid string, now time.Time) bool {
+	gap, maxTries := checkinPolicy()
+	day := now.In(beijing).Format(time.DateOnly)
+	st, ok := g.checkinTrack[uid]
+	if !ok || st.day != day {
+		return true
+	}
+	if st.done || st.tries >= maxTries {
+		return false
+	}
+	return st.last.IsZero() || now.Sub(st.last) >= gap
+}
+
+func (g *gateway) recordAutoCheckin(uid string, at time.Time, status string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.checkinTrack == nil {
+		g.checkinTrack = map[string]checkinRecord{}
+	}
+	day := at.In(beijing).Format(time.DateOnly)
+	st := g.checkinTrack[uid]
+	if st.day != day {
+		st = checkinRecord{day: day}
+	}
+	st.tries++
+	st.last = at
+	if status == "claimed" {
+		st.done = true
+	}
+	g.checkinTrack[uid] = st
+}
+
+func (g *gateway) markCheckinDoneLocked(uid string, at time.Time) {
+	if g.checkinTrack == nil {
+		g.checkinTrack = map[string]checkinRecord{}
+	}
+	day := at.In(beijing).Format(time.DateOnly)
+	st := g.checkinTrack[uid]
+	if st.day != day {
+		st = checkinRecord{day: day}
+	}
+	st.done = true
+	if st.last.IsZero() {
+		st.last = at
+	}
+	g.checkinTrack[uid] = st
+}
+
 func (g *gateway) maintain(ctx context.Context, job maintenance) {
 	a := job.account
+	if job.name == "checkin" {
+		g.mu.Lock()
+		c := g.cfg.Config
+		due := c.Enabled && !c.Stop && c.AutoClaim && g.accounts[a.UID] == a && g.checkinDueLocked(a.UID, time.Now())
+		g.mu.Unlock()
+		if !due || ctx.Err() != nil {
+			return
+		}
+		// Stagger accounts to avoid synchronized claim bursts; cancellable on shutdown.
+		delay := time.Duration(3000+rand.IntN(5001)) * time.Millisecond
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
 	g.mu.Lock()
 	c := g.cfg.Config
 	blocked := !c.Enabled || c.Stop || g.accounts[a.UID] != a || a.TasksOff || a.busy > 0 || a.active > 0 || a.blocked(time.Now().Unix(), false) != nil
+	if job.name == "checkin" && !g.checkinDueLocked(a.UID, time.Now()) {
+		blocked = true
+	}
 	g.mu.Unlock()
 	if blocked || ctx.Err() != nil {
 		return
@@ -76,7 +169,14 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 		}
 	case "checkin":
 		if c.AutoClaim {
-			_, p = g.checkin(ctx, a)
+			started := time.Now()
+			res, issue := g.checkin(ctx, a)
+			status := ""
+			if res != nil {
+				status = str(res["status"])
+			}
+			g.recordAutoCheckin(a.UID, started, status)
+			p = issue
 		}
 	}
 	g.penalize(a, p)
@@ -114,12 +214,25 @@ func (g *gateway) scheduler(ctx context.Context) {
 					if time.Now().In(beijing).Hour() < 8 {
 						continue
 					}
-					interval = envInt("RACCOON_CHECKIN_INTERVAL", 21600)
+					// Scan cadence; per-account retry spacing is governed by checkinPolicy.
+					interval = max(envInt("RACCOON_CHECKIN_INTERVAL", 60), 15)
 				}
 				if next[name].After(time.Now()) {
 					continue
 				}
-				for _, a := range g.all() {
+				accts := g.all()
+				if name == "checkin" {
+					rand.Shuffle(len(accts), func(i, j int) { accts[i], accts[j] = accts[j], accts[i] })
+				}
+				for _, a := range accts {
+					if name == "checkin" {
+						g.mu.Lock()
+						due := !a.Disabled && g.checkinDueLocked(a.UID, time.Now())
+						g.mu.Unlock()
+						if !due {
+							continue
+						}
+					}
 					select {
 					case queue <- maintenance{a, name}:
 					case <-ctx.Done():
@@ -166,6 +279,7 @@ func (g *gateway) usage(limit string) obj {
 	rows := append([]obj{}, g.usageRows[max(0, len(g.usageRows)-n):]...)
 	g.journal.Unlock()
 	var total, failed, localRejected, posts int
+	var sessionsNew, sessionsReused, rateLimited, rateLimitedNew, rateLimitedReused int
 	byModel, byAccount := map[string]int{}, map[string]int{}
 	for _, row := range rows {
 		posts += int(number(row["upstream_posts"]))
@@ -174,6 +288,20 @@ func (g *gateway) usage(limit string) obj {
 				localRejected++
 			}
 			failed++
+		}
+		if row["session_new"] == true {
+			sessionsNew++
+		}
+		if row["session_reused"] == true {
+			sessionsReused++
+		}
+		if row["rate_limited"] == true {
+			rateLimited++
+			if row["session_reused"] == true {
+				rateLimitedReused++
+			} else {
+				rateLimitedNew++
+			}
 		}
 		u := object(row["usage"])
 		if n, err := strconv.Atoi(str(u["total_tokens"])); err == nil && n >= 0 {
@@ -188,13 +316,20 @@ func (g *gateway) usage(limit string) obj {
 			byAccount[uid]++
 		}
 	}
-	return obj{"ok": true, "rows": rows, "summary": obj{"requests": len(rows), "failed": failed, "local_rejections": localRejected, "upstream_posts": posts, "total_tokens": total, "by_model": byModel, "by_account": byAccount}}
+	reuseRate := 0.0
+	if sessionsNew+sessionsReused > 0 {
+		reuseRate = float64(sessionsReused) * 100 / float64(sessionsNew+sessionsReused)
+	}
+	return obj{"ok": true, "rows": rows, "summary": obj{"requests": len(rows), "failed": failed, "local_rejections": localRejected, "upstream_posts": posts, "total_tokens": total, "by_model": byModel, "by_account": byAccount, "sessions_new": sessionsNew, "sessions_reused": sessionsReused, "session_reuse_rate": reuseRate, "rate_limited": rateLimited, "rate_limited_new_session": rateLimitedNew, "rate_limited_reused_session": rateLimitedReused}}
 }
 
 type traceKey struct{}
 type requestTrace struct {
 	id, previous, reason      string
 	posts, upstream, outbound int
+	sessionTag, sessionSource string
+	sessionReused             bool
+	rateLimits                int
 }
 
 // Restrict logs to numeric counters. Upstream extensions may contain echoed text.
