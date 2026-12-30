@@ -631,6 +631,19 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 
 测试与联调环境变量：`WB_RACCOON_ORIGIN`、`WB_RACCOON_LLM_BASE`、`WB_RACCOON_AUTH_BASE`、`WB_RACCOON_POINTS_BASE`、`WB_RACCOON_POINTS_V2_BASE` 可将上游指向可信测试服务。**勿将真实令牌发送到不可信的覆盖地址**（这些地址同样不能带 userinfo）。
 
+### GitHub Releases 自动发布
+
+[Release 工作流](https://github.com/cjw414522569/raccoon2api-go/actions/workflows/release.yml) 在推送 `v主版本.次版本.修订号` 格式的标签时发布正式版。普通分支推送不会发布。建议先在 Actions 页面选择 **Run workflow** 手动试跑。试跑只生成可下载的 `release-packages` 构建产物，保留 7 天。
+
+确认待发布提交后创建并推送一个新标签。例如，发布下一修订版时可执行以下命令。
+
+```sh
+git tag -a v1.2.1 -m "Raccoon2API-Go v1.2.1"
+git push origin refs/tags/v1.2.1
+```
+
+工作流会运行 `go vet`、竞态测试和 `go run ./scripts/pack`，核对压缩包中的程序与编译结果，再将 Windows x64、Linux x64、Linux ARM64 三个压缩包及其 `SHA256SUMS` 发布至 [Releases](https://github.com/cjw414522569/raccoon2api-go/releases)。发布说明由 GitHub 自动生成。只有发布任务使用内置令牌的仓库写权限，无需配置个人访问令牌。已有正式版本不会被覆盖。
+
 ### 参考来源与行为边界
 
 - 协议依据本地 `raccoon2api` 的 `c163a97`，服务端行为参考 `raccoon2api-hub` 的 `cca8651`。
