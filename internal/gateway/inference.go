@@ -14,6 +14,8 @@ import (
 )
 
 type call struct {
+	aliasRule, aliasType                                       string
+	response                                                   *responseState
 	path, kind, model, ct, session, sessionSource, clientModel string
 	data                                                       obj
 	raw                                                        []byte
@@ -141,11 +143,12 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	if _, ok := data["stream"].(bool); !ok && data["stream"] != nil {
 		return nil, fail(400, "stream", "stream must be boolean")
 	}
-	id := alias(str(data["model"]), c.Aliases)
-	if slices.Contains(images, id) || len(id) > 256 {
+	requested := str(data["model"])
+	id, rule, kind := matchAlias(requested, c.Aliases)
+	if slices.Contains(images, id) || len(id) > 256 || len(requested) > 256 {
 		return nil, fail(400, "model_not_found", "invalid chat model")
 	}
-	x := &call{model: id, ct: "application/json", data: data, stream: data["stream"] == true, anth: anth, path: "/chat/completions", kind: "chat", clientModel: str(data["model"]), headers: http.Header{}}
+	x := &call{model: id, ct: "application/json", data: data, stream: data["stream"] == true, anth: anth, path: "/chat/completions", kind: "chat", clientModel: requested, aliasRule: rule, aliasType: kind, headers: http.Header{}}
 	if x.stream {
 		x.headers.Set("Accept", "text/event-stream")
 	}
@@ -214,7 +217,7 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 	w.Header().Set("X-Request-ID", tr.id)
 	var x *call
 	var res result
-	var uid, served string
+	var uid, served, postedModel, requested string
 	attempts := 0
 	reject := func(p *problem) { res.p = p; writeProblem(w, p, anth) }
 	defer func() {
@@ -233,7 +236,14 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		if x != nil {
 			row["kind"] = x.kind
 			row["stream"] = x.stream
-			row["requested_model"] = x.model
+			row["requested_model"] = x.clientModel
+			row["alias_rule"], row["alias_type"] = x.aliasRule, x.aliasType
+			row["resolved_model"], row["upstream_model"] = x.model, postedModel
+		} else {
+			if requested != "" && len(requested) <= 256 {
+				row["requested_model"] = requested
+			}
+			row["alias_type"] = "unresolved"
 		}
 		if tr.sessionTag != "" {
 			row["session_tag"] = tr.sessionTag
@@ -287,7 +297,12 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 			writeJSON(w, 200, obj{"input_tokens": estimate(m)})
 			return
 		}
-		x, p = prepareChat(r, m, anth, c)
+		requested, _ = m["model"].(string)
+		if path == "/responses" {
+			x, p = g.prepareResponses(r, m, c)
+		} else {
+			x, p = prepareChat(r, m, anth, c)
+		}
 	}
 	if p != nil {
 		reject(p)
@@ -320,6 +335,7 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		ctx, abort = context.WithCancel(ctx)
 		defer abort()
 		x.output = newStreamOutput(ctx, w, x.anth, int(number(x.data["n"])), c.Heartbeat, abort)
+		x.output.response = x.response
 		defer x.output.stop()
 	}
 	for {
@@ -338,7 +354,11 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		g.mu.Lock()
 		prior := a.Balance
 		g.mu.Unlock()
+		before := tr.posts
 		res = g.attempt(ctx, w, a, x, model, c)
+		if tr.posts > before {
+			postedModel = model
+		}
 		if x.imageCharge > 0 {
 			g.settleImage(a, x, res.p)
 		} else if res.p == nil && x.image && prior != nil {
@@ -450,6 +470,9 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 				b.ticket.observe(issue)
 			}
 		}
+		if x.response != nil {
+			return g.relayResponses(ctx, x, stream, c, observe)
+		}
 		if x.anth {
 			return relayAnthropic(ctx, x.output, stream, c, x.clientModel, observe)
 		}
@@ -473,10 +496,15 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 			return result{p: fail(502, "loop_guard", "repetitive upstream output")}
 		}
 	}
-	if x.anth {
+	if x.response != nil {
+		raw, p = g.completeResponse(x, m)
+		if p != nil {
+			return result{p: p}
+		}
+	} else if x.anth {
 		raw = encode(openAIRespToAnthropic(m, x.clientModel))
 	}
-	// Preserve all choices, actual model, provider-specific fields and token details byte for byte.
+	// Chat Completions preserves all choices and provider-specific fields.
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, err := w.Write(raw)

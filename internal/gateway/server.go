@@ -146,6 +146,14 @@ func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
 	http.SetCookie(w, cookie)
 	writeJSON(w, 200, obj{"ok": true})
 }
+func apiPath(path string) string {
+	// Some clients append /v1 even if it is in their configured base URL.
+	for i := 0; i < 2 && strings.HasPrefix(path, "/v1/"); i++ {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	return strings.TrimSuffix(path, "/")
+}
+
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -158,13 +166,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The handler gate runs before normal API dispatch. Only record
 		// authenticated inference calls, never guesses or arbitrary paths.
 		if r.Method == "POST" && (equal(bearer(r), g.key) || equal(r.Header.Get("X-Api-Key"), g.key)) {
-			path := strings.TrimPrefix(r.URL.Path, "/v1")
+			path := apiPath(r.URL.Path)
 			switch path {
-			case "/messages", "/chat/completions", "/images/generations", "/images/edits":
+			case "/messages", "/responses", "/chat/completions", "/images/generations", "/images/edits":
 				id := nonce(12)
 				w.Header().Set("X-Request-ID", id)
 				g.record(obj{"ts": time.Now().Unix(), "request_id": id, "kind": strings.TrimPrefix(path, "/"),
-					"http_status": 503, "status": 503, "local": true, "error": "busy", "attempts": 0, "upstream_posts": 0, "outbound_count": 0})
+					"http_status": 503, "status": 503, "local": true, "error": "busy", "alias_type": "unresolved", "attempts": 0, "upstream_posts": 0, "outbound_count": 0})
 			}
 		}
 		writeProblem(w, fail(503, "busy", "too many requests"), false)
@@ -216,20 +224,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Session-ID, X-Conversation-ID, X-Claude-Code-Session-ID, OpenAI-Session-ID")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, Retry-After")
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(204)
 		return
 	}
-	path = strings.TrimPrefix(path, "/v1")
-	// Tolerate client Base URLs that already include /v1 or trailing slashes.
-	if strings.HasPrefix(path, "/v1/") {
-		path = strings.TrimPrefix(path, "/v1")
-	}
-	if len(path) > 1 && strings.HasSuffix(path, "/") {
-		path = strings.TrimSuffix(path, "/")
-	}
+	path = apiPath(path)
 	anth := strings.HasPrefix(path, "/messages") || (strings.HasPrefix(path, "/models/") && r.Header.Get("Anthropic-Version") != "")
 	if !equal(bearer(r), g.key) && !equal(r.Header.Get("X-Api-Key"), g.key) {
 		writeProblem(w, fail(401, "invalid_api_key", "invalid gateway key"), anth)
@@ -251,9 +252,17 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, obj{"object": "list", "data": models})
-	case "POST /messages", "POST /messages/count_tokens", "POST /chat/completions", "POST /images/generations", "POST /images/edits":
+	case "POST /messages", "POST /messages/count_tokens", "POST /responses", "POST /chat/completions", "POST /images/generations", "POST /images/edits":
 		g.infer(w, r, path)
 	default:
+		if (r.Method == "GET" || r.Method == "DELETE") && strings.HasPrefix(path, "/responses/") {
+			if !g.config().Enabled {
+				writeProblem(w, fail(503, "disabled", "gateway disabled"), false)
+				return
+			}
+			g.responses.serve(w, strings.TrimPrefix(path, "/responses/"), r.Method == "DELETE")
+			return
+		}
 		if r.Method == "GET" && strings.HasPrefix(path, "/models/") {
 			if !g.config().Enabled {
 				writeProblem(w, fail(503, "disabled", "gateway disabled"), anth)

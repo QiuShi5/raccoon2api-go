@@ -276,6 +276,7 @@ type affinity struct {
 	until time.Time
 }
 type gateway struct {
+	responses                                              responseCache
 	community                                              string
 	activity                                               activityWorker
 	budgetMu                                               sync.Mutex // always before mu, serializes the journal and review checkpoints

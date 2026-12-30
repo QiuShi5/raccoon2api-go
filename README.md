@@ -1,9 +1,9 @@
 # raccoon2api-go
 
-小浣熊 Windows / Linux API 网关：把获授权的办公小浣熊账号池包装成原生 **OpenAI Chat Completions** 与 **Anthropic Messages** 接口，同时支持 SSE、生图与改图、账号池、代理池和飞狐自动补号。
+小浣熊 Windows / Linux API 网关，为获授权的办公小浣熊账号池提供 **OpenAI Chat Completions**、**OpenAI Responses** 和 **Anthropic Messages** 接口，同时支持 SSE、生图与改图、账号池、代理池和飞狐自动补号。
 
 - **单文件部署**：纯 Go 标准库实现，管理面板通过 `go:embed` 内嵌进单个可执行文件，运行无需 Python 或桌面客户端。
-- **协议友好**：兼容 OpenAI SDK（`/v1`）与 Anthropic SDK（根地址），原生透传 Anthropic `system`、工具块与 beta 头。
+- **协议兼容**。可接入 OpenAI SDK（`/v1`）与 Anthropic SDK（根地址）。网关将 Responses 和 Messages 转换为上游 Chat Completions 请求，再按客户端协议返回结果。
 - **账号与出口隔离**：每个账号固定独立 `User-Agent`、独立代理出口，按权重、空闲度与会话亲和调度。
 - **严格的出站保护**：每次上游 HTTP 调用原子扣减频率/每日预算并持久化，遇上游明确风控立即停止该账号并等待人工确认。对话可选在确认未发出或收到明确的余额拒绝后切换一次账号。
 - **自动化运维**：支持 OAuth 浏览器授权、微信扫码、短信登录、JSON 批量导入导出，以及对接飞狐接码的自动补号。
@@ -103,6 +103,8 @@ JSON 导入账号示例（`refresh_token` 可省略，省略后令牌过期需�
 | `GET /v1/models` | 各可用账号分别 `GET /api/web/llm/v2/model_catalog`，合并目录（可列隐藏模型、别名和图片模型） |
 | `GET /v1/models/{id}` | 从目录查询单个模型，支持精确别名、通配别名及 `-p` 变体。找不到时返回 `404 model_not_found` |
 | `POST /v1/chat/completions` | 流式、非流式均 `POST /api/web/llm/v2/chat/completions` |
+| `POST /v1/responses` | 转换为上游 Chat Completions，返回 Responses JSON 或 SSE 事件流 |
+| `GET /v1/responses/{id}`、`DELETE /v1/responses/{id}` | 读取或删除当前实例内显式保存的响应，均需 API 密钥 |
 | `POST /v1/messages` | 流式、非流式均转换为上游 `POST /api/web/llm/v2/chat/completions`，再返回 Anthropic Messages 格式。接受客户端的 `anthropic-version` 和 `anthropic-beta` 请求头，转换后不会将这两个头发给上游 |
 | `POST /v1/messages/count_tokens` | 本地近似估算（按字节数折算），不发起上游调用，不计预算 |
 | `POST /v1/images/generations` | `POST /api/web/llm/v2/images/gen` |
@@ -127,11 +129,49 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' -d '{"uid":"10001"}'
 ```
 
+### OpenAI Responses 与 CC Switch
+
+CC Switch 选择 `openai_responses` 时，确认请求发往 `POST /v1/responses`。OpenAI SDK 的 Base URL 填 `http://127.0.0.1:8788/v1`。网关也接受 `/responses`、`/v1/v1/responses` 和末尾斜杠。
+
+```sh
+curl -N http://127.0.0.1:8788/v1/responses \
+  -H "Authorization: Bearer $RACCOON_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"raccoon-8c4485","instructions":"用中文简短回答","input":"你好","stream":true,"store":false}'
+```
+
+- **输入和输出**。`input` 支持字符串或消息和工具历史数组。支持文本、用户图片 URL 或 Data URL、`instructions`、`max_output_tokens`、`temperature`、`top_p`、`text.format` 的文本、JSON 对象与 JSON Schema 模式。最终能力取决于上游模型。响应的 `model` 保留客户端请求名，实际提交的模型见用量日志。
+- **工具**。支持 `function`、`tool_choice`、`parallel_tool_calls` 和并行参数增量。客户端执行函数后，用对应的 `call_id` 传回 `function_call_output`。网关会校验调用与结果的配对。上游返回的推理文本会转换为 `reasoning` 摘要项，历史推理项不回传上游。
+- **多轮对话**。默认 `store: false`，客户端每轮携带完整历史。显式指定 `store: true` 后，成功完成的响应及其上下文只保留在当前进程内存中，最长 30 分钟，最多 128 条、序列化数据合计 64 MiB，超限先移除最早的记录。下一轮可用 `previous_response_id` 续接并复用会话，上一轮的 `instructions` 不会自动继承。多实例部署需将续接请求发回同一实例。过期、删除、重启或未保存的 ID 返回 `404 response_not_found`。持有网关 API 密钥和响应 ID 的客户端均可读取该响应，请妥善保管。
+- **兼容范围**。不提供托管搜索、文件输入、后台任务、托管会话或自动截断。无法转换的工具和输入项会返回 `400`。客户端 `metadata` 可用于会话识别，不发给上游。思考控制参数沿用网关的清理策略。
+
 ### Claude Code 与 CC Switch 接入
 
 选择 Anthropic Messages 协议，Base URL 填网关根地址（例如 `http://127.0.0.1:8788`），密钥使用 `RACCOON_API_KEY`。网关也兼容客户端重复拼接的 `/v1/v1/messages` 和末尾带斜线的 `/v1/messages/`。
 
 模型可以直接填写 `GET /v1/models` 返回的 ID。若客户端固定请求 `claude-opus-5`，在管理面板的 `model_aliases` 中将该名称映射到账号可用的模型。例如，目录中有 `raccoon-8c4485` 时可配置 `{"claude-opus-5":"raccoon-8c4485"}`。别名只影响路由，模型能力和计费取决于实际目标。通过 `GET /v1/models/claude-opus-5` 返回的 `alias_of` 可核对目标，实际对话还需验证 `POST /v1/messages`。
+
+### 核对模型路由
+
+打开管理面板的 **用量日志 → 请求明细**，可按模型 ID 或别名规则搜索。Chat Completions、Messages 和 Responses 共用同一套规则。网关先匹配精确别名，再匹配最长通配前缀。没有匹配规则时按请求名查目录。以下示例假设目标模型均在账号目录内。
+
+```json
+{
+  "claude-opus-5": "sn-kimi-k3-1-pro",
+  "claude-sonnet-4-5": "sn-glm-5-4",
+  "claude-haiku-4-5": "sn-deepseek-v4-1-flash-1214",
+  "claude-*": "sn-deepseek-v4-1-flash-1214"
+}
+```
+
+| 客户端请求模型 | 命中规则 | 最终上游模型 |
+|---|---|---|
+| `claude-opus-5` | 精确 `claude-opus-5` | `sn-kimi-k3-1-pro` |
+| `claude-sonnet-4-5` | 精确 `claude-sonnet-4-5` | `sn-glm-5-4` |
+| `claude-haiku-4-5` | 精确 `claude-haiku-4-5` | `sn-deepseek-v4-1-flash-1214` |
+| `claude-other` | 通配 `claude-*` | `sn-deepseek-v4-1-flash-1214` |
+| `sn-kimi-k3-1-pro` | 直连 | `sn-kimi-k3-1-pro` |
+
+`/admin/usage` 和 `usage.jsonl` 中的 `requested_model` 是网关收到的名称，`alias_type` 和 `alias_rule` 记录规则类型及原文，`resolved_model` 是别名展开后的目标，`upstream_model` 是最后一次实际提交的模型 ID。若账号目录只含 `-p` 变体，面板会同时显示配置目标和实际提交值。未提交推理时显示「未提交」，历史记录缺失的路由信息显示为「—」。如果 CC Switch 已在本地改写模型名，网关只能记录改写后收到的名称。
 
 ### 模型与请求字段处理
 
@@ -165,7 +205,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
 - **账号亲和联动**：内部会话 token 同时作为 `sticky` 会话亲和键（粘性保持 2 小时），因此分叉后的分支在账号分配上也彼此独立。
 - **工具调用历史**。OpenAI 的每个 `tool_calls[].id` 应唯一，下一轮对话前必须有且只有一条匹配的 `role=tool` 结果。相邻且不含正文和其他元数据的工具声明会合并。缺少结果、重复 ID、孤立结果均返回 `400 tool_history`，不丢弃历史消息。
 - **有限故障切换**。启用 `chat_failover` 后，对话仅在拨号未成功，或收到 HTTP `402` 且业务码为 `1000007` 或 `14018` 的积分不足拒绝时，才会排除原账号并重新匹配一次模型、并发和预算。两个账号共享原请求的截止时间和全局推理名额。限流、风控、权限拒绝、一般性服务错误、结果不明、已经收到生成内容以及图像请求均不触发换号。
-- **非流式响应**：按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`；上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
+- **Chat Completions 非流式响应**按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`。上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
 - **细分错误分类（不罚号与换号边界）**：上游 HTTP 和 SSE 错误帧统一按以下优先级归类，业务码支持从顶层、`error` 和 `data` 嵌套容器提取（`code` / `error_code`）：
   - `context_length_exceeded`（输入超模型上下文，如 `maximum context length`、`prompt is too long`、`超出上下文` 等）：固定返回 HTTP `400`、`type=invalid_request_error`、`code=context_length_exceeded` 和固定文案（不回显上游阈值或请求 ID），方便 Claude Code 等客户端触发自动压缩上下文；**不冷却、不罚账号、不触发换号**。
   - `content_blocked`（明确审核码如 `100041`、`common_sensitive_words`、`sensitive_words_error`、`new_sensitive`、`1026`+审核词或 `81011`，或 HTTP 403 带审核措辞且不含登录失效字样）：固定返回 HTTP `400`（`code=content_blocked`），不回显被拒正文；即便上游把审核错误裹在 `429`/`5xx` 信封里也不会误罚账号或触发换号。
@@ -178,8 +218,9 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
 - **心跳机制**：流式请求从排队等账号、等上游响应头到接收正文全程由心跳保护。只要距离上次向客户端写数据超过 `stream_heartbeat_seconds`（默认 `15` 秒），就发送 `: keep-alive` 注释帧；设为 `0` 可关闭。
 - **状态码与错误时机**：第一条写向客户端的数据（心跳或正文帧）会将 HTTP 状态提交为 `200`。
   - 在首次写入之前发生失败（如无可用账号、模型不存在、上游直接报错），客户端收到标准 HTTP 错误码和 JSON 错误体。
-  - 首次写入之后发生失败（如上游超时、流中断、风控拦截），网关在流内追加 `error` 事件并附带结束标记（OpenAI 为 `[DONE]`，Anthropic 为 `message_stop`），HTTP 状态保持 `200`。
-- **结束与完整性**：OpenAI 正常流以 `[DONE]` 结束，Anthropic 以 `message_stop` 结束；若上游未发结束标记但已完整收到各选项的 `finish_reason`/`stop_reason`，网关补发结束标记。多选项（`n`）输出缺少完成标记或流提前断开视为 `502 incomplete_stream`。
+  - 首次写入之后发生失败（如上游超时、流中断、风控拦截），HTTP 状态保持 `200`。Responses 发出 `response.failed`，Chat Completions 和 Messages 发出错误及各自的结束标记。
+- **Responses 事件**从 `response.created` 开始，按序发送文本、推理摘要和函数参数增量。成功以 `response.completed` 及完整输出快照结束。长度截断或内容过滤以 `response.incomplete` 结束。Responses 不发送 `[DONE]`。
+- **结束与完整性**。Chat Completions 正常流以 `[DONE]` 结束，Anthropic 以 `message_stop` 结束。若上游未发结束标记但已完整收到各选项的 `finish_reason`/`stop_reason`，网关补发结束标记。多选项（`n`）输出缺少完成标记或流提前断开视为 `502 incomplete_stream`。
 - **流式兼容**。OpenAI 工具参数分片中的空函数名会被移除，调用索引、参数和 SSE 事件元数据保留。Anthropic Messages 流会把上游 Chat Completions 增量转换为 `message_start`、`content_block_*`、`message_delta` 和 `message_stop` 事件。可用 `json_stream_fallback` 将上游误回的完整 JSON 转为流式响应。
 - **不延长上游读取超时**：心跳只是向客户端保活，不会重置上游空闲计时器（受 `body_timeout_seconds` 限制）。已写出内容后绝不重放推理。
 

@@ -70,6 +70,7 @@ func scanFrames(ctx context.Context, r io.Reader, out chan<- frame) {
 // The first write commits HTTP 200. Before that point we can still return an
 // ordinary HTTP error. All subsequent errors are sent as SSE events.
 type streamOutput struct {
+	response     *responseState
 	w            http.ResponseWriter
 	mu           sync.Mutex
 	sent, closed bool
@@ -146,6 +147,10 @@ func (s *streamOutput) finish(res *result) {
 	s.closed = true
 	res.sent = s.sent
 	if s.sent && res.p != nil && res.p.Status != 499 {
+		if s.response != nil {
+			s.response.failLocked(s, res.p)
+			return
+		}
 		payload := obj{"error": obj{"message": res.p.Message, "code": res.p.Code, "type": "server_error"}}
 		prefix := "data: "
 		if s.anth {
@@ -157,6 +162,23 @@ func (s *streamOutput) finish(res *result) {
 			s.writeLocked(s.done())
 		}
 	}
+}
+
+func decodeStreamFrame(f frame) (obj, *problem) {
+	var m obj
+	if decode(f.data, &m) != nil || m == nil {
+		if f.event == "error" || restrictedMessage(string(f.data)) {
+			return nil, classifyText(502, string(f.data))
+		}
+		return nil, fail(502, "bad_stream", "invalid SSE JSON")
+	}
+	if p := classify(200, m); p != nil {
+		return nil, p
+	}
+	if f.event == "error" || m["type"] == "error" {
+		return nil, classify(502, m)
+	}
+	return m, nil
 }
 
 func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, observe func(*problem)) (res result) {
@@ -241,21 +263,9 @@ func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, obs
 				send(done, true)
 				return
 			}
-			var m obj
-			if decode(f.data, &m) != nil || m == nil {
-				if f.event == "error" || restrictedMessage(string(f.data)) {
-					res.p = classifyText(502, string(f.data))
-				} else {
-					res.p = fail(502, "bad_stream", "invalid SSE JSON")
-				}
-				return
-			}
-			if p := classify(200, m); p != nil {
+			m, p := decodeStreamFrame(f)
+			if p != nil {
 				res.p = p
-				return
-			}
-			if f.event == "error" || m["type"] == "error" {
-				res.p = classify(502, m)
 				return
 			}
 			maps.Copy(res.usage, object(object(m["message"])["usage"]))

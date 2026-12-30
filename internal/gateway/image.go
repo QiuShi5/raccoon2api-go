@@ -249,6 +249,12 @@ func (g *gateway) prepareImage(w http.ResponseWriter, r *http.Request, path stri
 		return bad("unknown image model")
 	}
 	x := &call{kind: "image", image: true, path: "/images/gen", model: imageModel, ct: "application/json", count: 1}
+	x.clientModel, x.aliasType = str(m["model"]), "direct"
+	if x.clientModel == "" {
+		x.aliasType = "default"
+	} else if model != imageModel {
+		x.aliasRule, x.aliasType = model, "builtin"
+	}
 	fields := obj{"prompt": m["prompt"]}
 	for _, k := range []string{"quality", "response_format"} {
 		if m[k] != nil {

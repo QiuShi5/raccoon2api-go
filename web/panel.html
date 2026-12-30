@@ -111,6 +111,11 @@ tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:#fafcfc}
 td.wrap{white-space:normal;word-break:break-word}
 .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px}
+.route-model{display:block;min-width:112px;max-width:202px;overflow-wrap:anywhere;line-height:1.45}
+.route-rule{display:flex;align-items:flex-start;flex-direction:column;gap:3px}
+.route-rule small{font-size:11px;color:var(--text-2)}
+.usage-table td,.usage-table th{padding:10px 8px}
+.usage-table .subline{display:block;color:var(--text-2);font-size:12px;white-space:nowrap}
 .muted{color:var(--text-3)}
 .fs12{font-size:12px}
 .strong{font-weight:600}
@@ -330,7 +335,7 @@ $('close').append(icon('close'))
 $('reload').append(icon('refresh'))
 
 let state,tab=0,timer,settingsDirty=false,setMode='form'
-let accountFilter={q:'',status:'all'},modelFilter={q:'',vis:'all'},usageFilter={status:'all',limit:200}
+let accountFilter={q:'',status:'all'},modelFilter={q:'',vis:'all'},usageFilter={q:'',status:'all',limit:200}
 
 function notice(msg,type='ok'){
  const wrap=$('toast-wrap')
@@ -882,6 +887,18 @@ function buildTable(head,rows,emptyText){
  t.append(tb);wrap.append(t)
  return wrap
 }
+function modelRouteCells(r){
+ const model=text=>node('span',text,'mono route-model')
+ // Older requested_model values were already expanded. Never present those as client input.
+ if(!r.alias_type)return ['—',badge('历史记录','gray'),model(r.upstream_posts===0?'未提交':r.model||'—')]
+ const labels={exact:'精确',wildcard:'通配',builtin:'内置',default:'默认',direct:'直连',unresolved:'未解析'}
+ const rule=node('div',null,'route-rule')
+ rule.append(badge(labels[r.alias_type]||'未知',r.alias_type==='wildcard'?'amber':r.alias_type==='exact'?'green':'gray'))
+ if(r.alias_rule)rule.append(model(r.alias_rule))
+ if(r.resolved_model&&r.resolved_model!==r.upstream_model)rule.append(node('small','目标 '+r.resolved_model,'mono route-model'))
+ const upstream=r.upstream_model?model(r.upstream_model):node('span','未提交','muted')
+ return [model(r.requested_model||(r.alias_type==='default'?'未指定':'—')),rule,upstream]
+}
 function metricCard(k,v,sub,ic,cls){
  const m=node('div',null,'metric'),top=node('div',null,'m-top'),icEl=node('span',null,'m-icon'+(cls?' '+cls:''))
  icEl.append(icon(ic));top.append(node('span',k),icEl)
@@ -1400,19 +1417,30 @@ async function render(){
    metricCard('429 关联',Number(sum.rate_limited||0), '新会话 '+(sum.rate_limited_new_session??0)+' · 复用会话 '+(sum.rate_limited_reused_session??0), 'shield','amber')
   )
   v.append(mg)
-  const {card}=cardShell('请求明细','activity')
+  const {card}=cardShell('请求明细','activity','按客户端请求、命中规则和最终上游模型核对路由。旧日志缺少的字段显示为「—」。')
   const tb=node('div',null,'toolbar')
-  const seg=node('div',null,'seg'),host=node('div')
+  const search=node('div',null,'search-box'),input=node('input')
+  input.type='search';input.placeholder='搜索模型 ID 或别名规则…';input.value=usageFilter.q
+  search.append(icon('search'),input)
+  const seg=node('div',null,'seg'),host=node('div',null,'usage-table')
   const draw=()=>{
-   const rows=(x.rows||[]).slice().reverse().filter(r=>usageFilter.status==='all'||(usageFilter.status==='ok'?Number(r.status)<400:Number(r.status)>=400)).map(r=>{
+   const q=usageFilter.q.trim().toLowerCase()
+   const rows=(x.rows||[]).slice().reverse().filter(r=>{
+    if(usageFilter.status!=='all'&&(usageFilter.status==='ok')!==(Number(r.status)<400))return false
+    return !q||[r.requested_model,r.alias_rule,r.resolved_model,r.upstream_model,r.model].some(v=>String(v||'').toLowerCase().includes(q))
+   }).map(r=>{
     const st=Number(r.status),sb=st<400?badge(st+' 正常','green'):badge(st+' '+(r.error||'错误'),'red')
     if(r.error)sb.title=r.error
     const session=r.session_tag?(r.session_reused?'复用 ':'新建 ')+r.session_tag:'—'
     const limited=r.rate_limited?badge('429'+(r.rate_limit_events?(' ×'+r.rate_limit_events):''),'amber'):'—'
-    return [new Date(r.ts*1000).toLocaleString(),r.account||'—',r.kind||'—',node('span',r.model||'—','mono'),(r.elapsed_ms??'—')+' ms',r.http_status??'—',r.upstream_status||'—',r.upstream_posts??'—',node('span',session,'mono'),limited,sb,btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
+    const time=new Date(r.ts*1000),sub=text=>node('span',text,'subline')
+    return [[sub(time.toLocaleDateString()),sub(time.toLocaleTimeString())],[sub(r.kind||'—'),sub(r.account||'—')],...modelRouteCells(r),
+     [sb,sub((r.elapsed_ms??'—')+' ms')],[sub((r.http_status??'—')+' / '+(r.upstream_status||'—')),sub('提交 '+(r.upstream_posts??'—')+' 次')],
+     [sub(session),limited],btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
    })
-   host.replaceChildren(buildTable(['时间','账号','接口类型','模型','耗时','HTTP','上游','提交数','会话','429','最终状态','诊断'],rows,'暂无用量日志。网关处理请求后会在这里显示。'))
+   host.replaceChildren(buildTable(['时间','接口 / 账号','客户端请求模型','命中规则','最终上游模型','最终状态 / 耗时','HTTP / 上游','会话 / 429','诊断'],rows,(x.rows||[]).length?'没有匹配的请求，请调整筛选条件。':'暂无用量日志。网关处理请求后会在这里显示。'))
   }
+  input.oninput=()=>{usageFilter.q=input.value;draw()}
   for(const [k,t] of [['all','全部'],['ok','成功'],['fail','失败']]){
    const b=node('button',t,k===usageFilter.status?'on':'');b.type='button'
    b.onclick=()=>{usageFilter.status=k;seg.querySelectorAll('button').forEach(el=>el.className=el===b?'on':'');draw()}
@@ -1420,7 +1448,7 @@ async function render(){
   }
   const sel=node('select');for(const n of [100,200,500,1000])sel.append(new Option('最近 '+n+' 条',n));sel.value=usageFilter.limit
   sel.onchange=()=>{usageFilter.limit=Number(sel.value);render().catch(handle)}
-  tb.append(seg,sel);card.append(tb,host)
+  tb.append(search,seg,sel);card.append(tb,host)
   draw();v.append(card)
 
  }else{

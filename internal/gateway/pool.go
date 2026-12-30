@@ -109,27 +109,36 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	return m, nil
 }
 func alias(id string, aliases map[string]string) string {
-	if id == "" || id == defaultAlias {
-		return defaultModel
+	target, _, _ := matchAlias(id, aliases)
+	return target
+}
+
+// Return the rule from the same lookup that picks the upstream target.
+func matchAlias(id string, aliases map[string]string) (target, rule, kind string) {
+	if id == "" {
+		return defaultModel, "", "default"
 	}
+	if id == defaultAlias {
+		return defaultModel, id, "builtin"
+	}
+	target, kind = id, "direct"
 	if v := aliases[id]; v != "" {
-		id = v
+		target, rule, kind = v, id, "exact"
 	} else {
 		best := -1
-		match := id
+		lower := strings.ToLower(id)
 		for k, v := range aliases {
 			prefix, wild := strings.CutSuffix(k, "*")
-			if wild && len(prefix) > best && strings.HasPrefix(strings.ToLower(id), strings.ToLower(prefix)) {
-				match = v
+			if wild && (len(prefix) > best || len(prefix) == best && k < rule) && strings.HasPrefix(lower, strings.ToLower(prefix)) {
+				target, rule, kind = v, k, "wildcard"
 				best = len(prefix)
 			}
 		}
-		id = match
 	}
-	if id == defaultAlias {
-		return defaultModel
+	if target == defaultAlias {
+		target = defaultModel
 	}
-	return id
+	return target, rule, kind
 }
 func resolve(id string, m map[string]obj) string {
 	k := strings.ToLower(id)
