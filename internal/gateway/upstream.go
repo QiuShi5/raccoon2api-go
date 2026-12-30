@@ -25,6 +25,7 @@ type problem struct {
 	Wait          int64
 	Local         bool
 	Handled       bool
+	authVersion   uint64 // only applies to authentication failures
 }
 
 func (p *problem) Error() string { return p.Message }
@@ -145,6 +146,9 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 	}
 	child, ticket, p := g.begin(ctx, rt, category(path))
 	if p != nil {
+		// No request was submitted. Do not count admission failures as an
+		// ambiguous image charge or an upstream account failure.
+		p.Local = true
 		return nil, p
 	}
 	resp, e := rt.client.Do(req.WithContext(httptrace.WithClientTrace(child, trace)))
@@ -259,6 +263,10 @@ func (g *gateway) token(ctx context.Context, a *account, failed string) (issue *
 		return p
 	}
 	g.mu.Lock()
+	if a.version != rt.version || a.Access != rt.access {
+		g.mu.Unlock()
+		return localFailure(409, "changed", "account changed")
+	}
 	a.confirmed = digest(rt.access)
 	g.mu.Unlock()
 	return nil
@@ -300,7 +308,7 @@ func (g *gateway) refreshLocked(ctx context.Context, a *account, failed string, 
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if a.Access != rt.access || a.Refresh != refresh || g.accounts[a.UID] != a {
+	if a.version != rt.version || a.Access != rt.access || a.Refresh != refresh || g.accounts[a.UID] != a {
 		return fail(409, "changed", "account changed")
 	}
 	d := a.Account
@@ -351,6 +359,13 @@ func (g *gateway) control(ctx context.Context, a *account, path string, in obj) 
 	return g.jsonCall(ctx, rt, path, in)
 }
 func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
+	g.mu.Lock()
+	version := a.imageVersion
+	pending := a.imageReservations
+	g.mu.Unlock()
+	if pending > 0 {
+		return nil, localFailure(409, "image_pending", "图片结算中，请稍后刷新余额")
+	}
 	ctx = context.WithValue(ctx, creditCheckKey{}, true)
 	m, p := g.control(ctx, a, g.points+"/balance", nil)
 	if p != nil {
@@ -361,6 +376,9 @@ func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if version != a.imageVersion {
+		return nil, localFailure(409, "image_pending", "图片结算已变更，请重新刷新余额")
+	}
 	if g.accounts[a.UID] != a {
 		return nil, fail(409, "deleted", "account removed")
 	}

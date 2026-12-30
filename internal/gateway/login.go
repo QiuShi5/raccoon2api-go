@@ -115,7 +115,7 @@ func (g *gateway) saveLogin(ctx context.Context, rt route, m obj) (string, error
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if rt.owner != nil && rt.owner.UID != id {
+	if rt.owner != nil && (rt.owner.UID != id || g.accounts[id] != rt.owner || rt.owner.version != rt.version) {
 		return "", errors.New("登录账号与返回的身份不一致")
 	}
 	if old := g.accounts[id]; old == nil {

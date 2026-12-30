@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -85,7 +84,19 @@ func (g *gateway) state() obj {
 }
 func (g *gateway) settings(m obj) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer func() {
+		c := g.cfg.Config
+		g.mu.Unlock()
+		// Never acquire rs.mu while holding g.mu.
+		if c.Stop || !c.Enabled {
+			rs := g.feihuState()
+			rs.mu.Lock()
+			if rs.cancel != nil && (c.Stop || rs.automatic) {
+				rs.cancel()
+			}
+			rs.mu.Unlock()
+		}
+	}()
 	s := g.cfg
 	s.Config.Extra = slices.Clone(s.Config.Extra)
 	s.Config.Aliases = maps.Clone(s.Config.Aliases)
@@ -93,7 +104,7 @@ func (g *gateway) settings(m obj) error {
 	if m["raccoon"] == nil && m["proxy_slots"] == nil {
 		m = obj{"raccoon": m}
 	}
-	for _, k := range []string{"global_max_concurrent", "max_concurrent", "global_rpm", "global_daily_limit", "rpm", "daily_limit"} {
+	for _, k := range []string{"global_max_concurrent", "max_concurrent", "control_reserve", "global_rpm", "global_daily_limit", "rpm", "daily_limit"} {
 		if n, ok := object(m["raccoon"])[k]; ok && n == nil {
 			return errors.New(k + " must be an integer")
 		}
@@ -159,8 +170,8 @@ func (g *gateway) settings(m obj) error {
 			counts[best]++
 		}
 	}
-	if e := atomicSave(filepath.Join(g.dir, "settings.json"), s); e != nil {
-		return errors.New("cannot save settings")
+	if err := g.commitSettingsLocked(s, ids, changes); err != nil {
+		return err
 	}
 	// Limit changes do not invalidate catalogs or outstanding upstream calls.
 	if !slices.Equal(s.Slots, g.cfg.Slots) || s.Config.Timeout != g.cfg.Config.Timeout {
@@ -185,16 +196,13 @@ func (g *gateway) settings(m obj) error {
 		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
 	}
 	g.cfg = s
+	g.signalCapacityLocked()
 	for id, slot := range changes {
-		a := g.accounts[id]
-		d := a.Account
-		d.Slot = slot
-		if e := g.saveLocked(a, d); e != nil {
-			return e
-		}
+		g.accounts[id].Slot = slot
 	}
 	return nil
 }
+
 func accountLimit(value any) (int, error) {
 	var n int
 	if value == nil || decode(encode(value), &n) != nil || n < 0 || n > 1000 {
@@ -204,6 +212,10 @@ func accountLimit(value any) (int, error) {
 }
 
 func (g *gateway) change(action string, a *account, m obj) error {
+	if action == "recover" {
+		g.budgetMu.Lock()
+		defer g.budgetMu.Unlock()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.accounts[a.UID] != a {
@@ -230,6 +242,7 @@ func (g *gateway) change(action string, a *account, m obj) error {
 	case "recover":
 		return g.recoverLocked(a, m)
 	case "limits":
+		defer g.signalCapacityLocked()
 		for k, field := range map[string]*int{"rpm": &d.RPM, "daily_limit": &d.Daily, "max_concurrent": &d.Concurrent} {
 			if v, ok := m[k]; ok {
 				if v == nil || decode(encode(v), field) != nil || *field < 0 {
@@ -247,24 +260,32 @@ func (g *gateway) change(action string, a *account, m obj) error {
 			return err
 		}
 		d.Concurrent = n
+		defer g.signalCapacityLocked()
 		// Safe during an active stream. Only subsequent allocations use the new limit.
 		return g.saveLocked(a, d)
 	case "weight":
-		d.Weight = int(number(m["weight"]))
-		if d.Weight < 1 {
-			return errors.New("positive weight required")
+		if v := m["weight"]; v == nil || decode(encode(v), &d.Weight) != nil || d.Weight < 1 || d.Weight > 100 {
+			return errors.New("weight must be an integer from 1 to 100")
 		}
 	case "proxy":
 		d.Slot = str(m["slot_id"])
 	case "user-agent":
 		d.UA = str(m["user_agent"])
 	case "reserve-credits":
-		d.Reserve = number(m["reserve_credits"])
-	case "disabled-models":
-		d.Block = nil
-		if decode(encode(m["disabled_models"]), &d.Block) != nil {
-			return errors.New("expected model array")
+		if v := m["reserve_credits"]; v == nil || decode(encode(v), &d.Reserve) != nil || d.Reserve < 0 {
+			return errors.New("reserve_credits must be a non-negative number")
 		}
+	case "disabled-models":
+		var blocked []string
+		if decode(encode(m["disabled_models"]), &blocked) != nil || blocked == nil {
+			return errors.New("disabled_models must be an array of model IDs")
+		}
+		for _, id := range blocked {
+			if strings.TrimSpace(id) == "" {
+				return errors.New("empty model ID")
+			}
+		}
+		d.Block = blocked
 	case "clear-cooldown":
 		if d.Hold != "" || d.RateUntil > time.Now().Unix() {
 			return errors.New("当前状态不能通过解除冷却恢复，请查看风险事件")
@@ -284,7 +305,19 @@ func (g *gateway) change(action string, a *account, m obj) error {
 	default:
 		return errors.New("unknown account operation")
 	}
-	return g.putLocked(d)
+	// Metadata and disabling must remain available during long streams.
+	// They change neither the route nor the identity of the catalog.
+	switch action {
+	case "proxy", "user-agent":
+		return g.putLocked(d)
+	case "set-all", "enable":
+		if !d.Disabled && a.Disabled {
+			if err := g.assignLocked(&d); err != nil {
+				return err
+			}
+		}
+	}
+	return g.saveLocked(a, d)
 }
 func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 	all := g.all()
@@ -322,18 +355,30 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 		}
 		return g.feihuPublicState(), nil
 	case "feihu/test":
-		// Allow testing unsaved values from the form or using saved ones when blank.
-		user, pass := str(m["user"]), str(m["pass"])
-		if user == "" || pass == "" {
-			su, sp, _ := g.feihuCredentials()
-			if user == "" {
-				user = su
-			}
-			if pass == "" {
-				pass = sp
-			}
+		if g.config().Stop {
+			return nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
 		}
-		info, err := g.feihuState().fc.test(ctx, user, pass)
+		rs := g.feihuState()
+		rs.mu.Lock()
+		user, pass, _ := rs.credentialsLocked()
+		if rs.configErr != nil {
+			rs.mu.Unlock()
+			return nil, errors.New("飞狐配置无效")
+		}
+		fc := rs.fc
+		rs.mu.Unlock()
+		if v := str(m["user"]); v != "" {
+			user = v
+		}
+		if v := str(m["pass"]); v != "" {
+			pass = v
+		}
+		// A connection test always validates the supplied identity independently.
+		testClient := newFeihuClient()
+		testClient.owner = g
+		testClient.bases = fc.bases
+		testClient.httpClient = fc.httpClient
+		info, err := testClient.test(ctx, user, pass)
 		if err != nil {
 			return nil, err
 		}

@@ -297,6 +297,47 @@ func parseExpiry(v any) (int64, error) {
 	}
 	return 0, errors.New("invalid expires_at")
 }
+
+// A short-lived index for bulk validation. It never outlives the locked
+// startup/import pass, so regular account edits need no index maintenance.
+type accountIndex struct {
+	owner map[[2]string]string
+	slots map[string]int
+}
+
+func newAccountIndex(accounts map[string]*account) *accountIndex {
+	idx := &accountIndex{owner: make(map[[2]string]string), slots: make(map[string]int)}
+	for _, a := range accounts {
+		idx.add(a.Account)
+	}
+	return idx
+}
+func indexKeys(d Account) [5][2]string {
+	return [5][2]string{{"id", strings.ToLower(d.UID)}, {"ua", strings.ToLower(strings.TrimSpace(d.UA))}, {"token", d.Access}, {"ref", d.JetRef}, {"jet", d.JetID}}
+}
+func (idx *accountIndex) add(d Account) {
+	for _, k := range indexKeys(d) {
+		if k[1] != "" {
+			idx.owner[k] = d.UID
+		}
+	}
+	if !d.Disabled {
+		idx.slots[d.Slot]++
+	}
+}
+func (idx *accountIndex) remove(d Account) {
+	for _, k := range indexKeys(d) {
+		delete(idx.owner, k)
+	}
+	if !d.Disabled {
+		idx.slots[d.Slot]--
+	}
+}
+func (idx *accountIndex) conflicts(field, value, id string) bool {
+	owner := idx.owner[[2]string{field, value}]
+	return owner != "" && owner != id
+}
+
 func (g *gateway) prepareAccountLocked(m obj, id, token string) (Account, error) {
 	d := Account{UID: id, Weight: 1}
 	if a := g.accounts[id]; a != nil {
@@ -339,7 +380,11 @@ func (g *gateway) prepareAccountLocked(m obj, id, token string) (Account, error)
 	if e != nil {
 		return d, e
 	}
-	d.Exp = exp
+	// Metadata-only updates must not erase an opaque token's explicit expiry.
+	_, explicit := m["expires_at"]
+	if old := g.accounts[id]; explicit || old == nil || old.Access != token {
+		d.Exp = exp
+	}
 	if val, ok := m["max_concurrent"]; ok {
 		n, e := accountLimit(val)
 		if e != nil {
@@ -347,9 +392,15 @@ func (g *gateway) prepareAccountLocked(m obj, id, token string) (Account, error)
 		}
 		d.Concurrent = n
 	}
-	for other, a := range g.accounts {
-		if other != id && (a.Access == token || d.JetRef != "" && a.JetRef == d.JetRef || d.JetID != "" && a.JetID == d.JetID) {
+	if idx := g.usageIndex; idx != nil {
+		if idx.conflicts("token", token, id) || idx.conflicts("ref", d.JetRef, id) || idx.conflicts("jet", d.JetID, id) {
 			return d, errors.New("credential already assigned to another account")
+		}
+	} else {
+		for other, a := range g.accounts {
+			if other != id && (a.Access == token || d.JetRef != "" && a.JetRef == d.JetRef || d.JetID != "" && a.JetID == d.JetID) {
+				return d, errors.New("credential already assigned to another account")
+			}
 		}
 	}
 	e = g.validateAccountLocked(&d)
@@ -396,7 +447,7 @@ func (g *gateway) imports(ctx context.Context, m obj, mode string, preview bool)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	// Validate the entire batch against a staged index before the first disk write.
-	stage := gateway{cfg: g.cfg, accounts: maps.Clone(g.accounts)}
+	stage := gateway{cfg: g.cfg, accounts: maps.Clone(g.accounts), usageIndex: newAccountIndex(g.accounts)}
 	seen := map[string]bool{}
 	rows := []obj{}
 	plan := []Account{}
@@ -425,6 +476,10 @@ func (g *gateway) imports(ctx context.Context, m obj, mode string, preview bool)
 		if e != nil {
 			return nil, fmt.Errorf("entry %d: %w", i+1, e)
 		}
+		if old := stage.accounts[id]; old != nil {
+			stage.usageIndex.remove(old.Account)
+		}
+		stage.usageIndex.add(d)
 		stage.accounts[id] = &account{UID: id, Account: d}
 		rows = append(rows, obj{"uid": id, "nickname": d.Name, "action": op})
 		ids = append(ids, id)

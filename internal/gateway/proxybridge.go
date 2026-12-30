@@ -3,6 +3,8 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -78,7 +80,7 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 		if closed {
 			return
 		}
-		upstream, err := dialProxyTunnel(u, host, port, 20*time.Second)
+		upstream, err := dialProxyTunnel(r.Context(), u, host, port, 20*time.Second, nil)
 		if err != nil {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 			return
@@ -97,9 +99,16 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 		b.track(upstream)
 		b.track(client)
 		_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		defer func() {
+			upstream.Close()
+			client.Close()
+			b.mu.Lock()
+			delete(b.conns, upstream)
+			delete(b.conns, client)
+			b.mu.Unlock()
+		}()
 		go func() {
 			defer upstream.Close()
-			defer client.Close()
 			_, _ = io.Copy(upstream, client)
 		}()
 		_, _ = io.Copy(client, upstream)
@@ -154,7 +163,7 @@ func (b *proxyBridge) Close() {
 	}
 }
 
-func dialProxyTunnel(proxy *url.URL, host string, port int, timeout time.Duration) (net.Conn, error) {
+func dialProxyTunnel(parent context.Context, proxy *url.URL, host string, port int, timeout time.Duration, roots *x509.CertPool) (net.Conn, error) {
 	proxyPort := proxy.Port()
 	if proxyPort == "" {
 		switch strings.ToLower(proxy.Scheme) {
@@ -166,15 +175,27 @@ func dialProxyTunnel(proxy *url.URL, host string, port int, timeout time.Duratio
 			proxyPort = "80"
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(proxy.Hostname(), proxyPort))
 	if err != nil {
 		return nil, err
 	}
+	raw := conn
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	defer conn.SetDeadline(time.Time{})
+	// Authenticate the proxy before writing any CONNECT headers.
+	if strings.EqualFold(proxy.Scheme, "https") {
+		secure := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname(), RootCAs: roots, MinVersion: tls.VersionTLS12})
+		if err := secure.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("HTTPS proxy TLS handshake: %w", err)
+		}
+		conn = secure
+	}
 
 	switch strings.ToLower(proxy.Scheme) {
 	case "http", "https":

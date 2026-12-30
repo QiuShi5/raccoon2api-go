@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -18,7 +17,8 @@ import (
 )
 
 const feihuConfigFile = "feihu.json"
-const replenishmentMaxPhoneSwitches = 5
+const replenishmentMaxOrders = 5
+const replenishRoundTimeout = 15 * time.Minute
 
 // feihuConfig persists Feihu credentials, project and replenishment policy.
 type feihuConfig struct {
@@ -68,12 +68,13 @@ type replenishStatus struct {
 }
 
 type replenishState struct {
-	mu          sync.Mutex
-	cfg         feihuConfig
-	fc          *feihuClient
-	status      replenishStatus
-	cancel      context.CancelFunc
-	triggerOnce sync.Mutex
+	mu        sync.Mutex
+	cfg       feihuConfig
+	fc        *feihuClient
+	status    replenishStatus
+	cancel    context.CancelFunc
+	automatic bool
+	configErr error
 	// Overridable hooks for unit tests.
 	smsSendOverride  func(ctx context.Context, rt route, phone, captcha string) error
 	smsLoginOverride func(ctx context.Context, rt route, phone, code string) (string, error)
@@ -83,6 +84,7 @@ type replenishState struct {
 func (g *gateway) feihuState() *replenishState {
 	g.replenishOnce.Do(func() {
 		rs := &replenishState{fc: newFeihuClient(), cfg: defaultFeihuConfig()}
+		rs.fc.owner = g
 		rs.status.MaxAttempts = rs.cfg.MaxAttempts
 		g.replenish = rs
 	})
@@ -95,23 +97,46 @@ func (rs *replenishState) path(g *gateway) string {
 
 func (g *gateway) loadFeihuConfig() error {
 	rs := g.feihuState()
-	b, err := os.ReadFile(rs.path(g))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	cfg := defaultFeihuConfig()
-	_ = json.Unmarshal(b, &cfg)
+	b, err := os.ReadFile(rs.path(g))
+	if err == nil {
+		if decode(b, &cfg) != nil || strings.TrimSpace(string(b)) == "null" {
+			return errors.New("invalid feihu.json")
+		}
+	} else if !os.IsNotExist(err) {
+		return errors.New("cannot read feihu.json")
+	}
 	cfg, err = sanitizeFeihuConfig(cfg)
 	if err != nil {
 		return err
 	}
-	rs.cfg = cfg
-	rs.applyRuntimeConfigLocked()
+	return rs.configureLocked(g, cfg, false)
+}
+
+// Keep environment overrides out of the persistent file. Replace the whole
+// session when settings change, so a late login cannot repopulate a new cache.
+func (rs *replenishState) configureLocked(g *gateway, cfg feihuConfig, persist bool) error {
+	bases := cfg.Bases
+	if raw, ok := os.LookupEnv("FEIHU_SMS_BASE"); ok && strings.TrimSpace(raw) != "" {
+		var err error
+		bases, err = validateFeihuBases(strings.Split(raw, ","))
+		if err != nil {
+			return errors.New("invalid FEIHU_SMS_BASE")
+		}
+	}
+	if persist {
+		if err := atomicSave(rs.path(g), cfg); err != nil {
+			return errors.New("无法保存飞狐配置")
+		}
+	}
+	fc := newFeihuClient()
+	fc.owner = g
+	fc.bases = append([]string(nil), bases...)
+	fc.pid = cfg.ProjectID
+	rs.fc.httpClient.CloseIdleConnections()
+	rs.cfg, rs.fc, rs.configErr = cfg, fc, nil
 	rs.status.MaxAttempts = cfg.MaxAttempts
 	return nil
 }
@@ -151,13 +176,6 @@ func sanitizeFeihuConfig(c feihuConfig) (feihuConfig, error) {
 	return c, nil
 }
 
-func (rs *replenishState) applyRuntimeConfigLocked() {
-	rs.fc.mu.Lock()
-	rs.fc.bases = append([]string(nil), rs.cfg.Bases...)
-	rs.fc.pid = rs.cfg.ProjectID
-	rs.fc.mu.Unlock()
-}
-
 func maskPhone(p string) string {
 	r := []rune(p)
 	if len(r) < 7 {
@@ -171,13 +189,18 @@ func (g *gateway) feihuPublicState() obj {
 	rs.mu.Lock()
 	cfg := rs.cfg
 	st := rs.status
-	rs.mu.Unlock()
+	user, pass, enabled := rs.credentialsLocked()
+	cfg.Enabled = enabled
+	cfg.Bases = rs.fc.bases
+	configError := rs.configErr != nil
 	st.Logs = append([]replenishLogEntry{}, st.Logs...)
+	rs.mu.Unlock()
 	if st.NextRetryAt > 0 && time.Now().Unix() >= st.NextRetryAt {
 		st.NextRetryAt = 0
 	}
 	proxies := []obj{}
 	g.mu.Lock()
+	stopped := g.cfg.Config.Stop
 	for _, p := range g.cfg.Slots {
 		proxies = append(proxies, obj{"id": p.ID, "name": p.Name, "enabled": p.Enabled, "url": maskProxyDisplay(p.URL)})
 	}
@@ -186,10 +209,12 @@ func (g *gateway) feihuPublicState() obj {
 		"ok": true,
 		"feihu": obj{
 			"enabled":                cfg.Enabled,
-			"configured":             cfg.User != "" && cfg.Pass != "",
-			"user":                   maskFeihuSecret(cfg.User),
-			"pass":                   maskFeihuSecret(cfg.Pass),
-			"project_id":             cfg.ProjectID,
+			"configured":             user != "" && pass != "",
+			"config_error":           configError,
+			"bases_from_env":         strings.TrimSpace(os.Getenv("FEIHU_SMS_BASE")) != "",
+			"user":                   maskFeihuSecret(user),
+			"pass":                   strings.Repeat("*", min(len(pass), 8)),
+			"project_id":             rs.pidValue(),
 			"bases":                  cfg.Bases,
 			"auto_replenish":         cfg.AutoReplenish,
 			"min_accounts":           cfg.MinAccounts,
@@ -197,10 +222,11 @@ func (g *gateway) feihuPublicState() obj {
 			"retry_interval_minutes": cfg.RetryIntervalMinutes,
 			"proxy_slot":             cfg.ProxySlot,
 		},
-		"proxies":         proxies,
-		"status":          st,
-		"browser":         detectBrowserInfo(),
-		"usable_accounts": g.usableAccountCount(),
+		"outbound_stopped": stopped,
+		"proxies":          proxies,
+		"status":           st,
+		"browser":          detectBrowserInfo(),
+		"usable_accounts":  g.usableAccountCount(),
 	}
 }
 
@@ -228,10 +254,6 @@ func (g *gateway) usableAccountCount() int {
 	return n
 }
 
-func (rs *replenishState) saveLocked(g *gateway) error {
-	return atomicSave(rs.path(g), rs.cfg)
-}
-
 // updateFeihuSettings applies PATCH-like updates from the admin panel.
 func (g *gateway) updateFeihuSettings(m obj) error {
 	rs := g.feihuState()
@@ -254,7 +276,7 @@ func (g *gateway) updateFeihuSettings(m obj) error {
 		}
 		next.ProjectID = n
 	}
-	if raw, ok := m["bases"]; ok {
+	if raw, ok := m["bases"]; ok && strings.TrimSpace(os.Getenv("FEIHU_SMS_BASE")) == "" {
 		arr := list(raw)
 		bases := make([]string, 0, len(arr))
 		for _, b := range arr {
@@ -307,19 +329,22 @@ func (g *gateway) updateFeihuSettings(m obj) error {
 			return fmt.Errorf("指定的代理 %s 不存在", next.ProxySlot)
 		}
 	}
-	if err := rs.saveLocked(g); err != nil {
-		return errors.New("无法保存飞狐配置")
+	if rs.status.Running && next.Enabled && (!rs.automatic || next.AutoReplenish) {
+		return errors.New("请先停止当前任务再修改飞狐配置")
 	}
-	rs.cfg = next
-	rs.applyRuntimeConfigLocked()
-	rs.status.MaxAttempts = next.MaxAttempts
+	if err := rs.configureLocked(g, next, true); err != nil {
+		return err
+	}
+	if rs.status.Running && rs.cancel != nil {
+		rs.cancel()
+	}
 	return nil
 }
 
-func (g *gateway) feihuCredentials() (user, pass string, enabled bool) {
-	rs := g.feihuState()
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
+func (rs *replenishState) credentialsLocked() (user, pass string, enabled bool) {
+	if rs.configErr != nil {
+		return "", "", false
+	}
 	user, pass = rs.cfg.User, rs.cfg.Pass
 	if v := strings.TrimSpace(os.Getenv("FEIHU_API_USER")); v != "" {
 		user = v
@@ -432,16 +457,11 @@ func (g *gateway) sendSMSDetail(ctx context.Context, rt route, phone, captcha st
 	if restricted(code) {
 		return fail(403, code, "上游限制："+code)
 	}
-	// Keep upstream message for flow-control classification, truncate to avoid bloat.
-	msg = strings.TrimSpace(msg)
-	if len([]rune(msg)) > 160 {
-		msg = string([]rune(msg)[:160])
+	// Only the classification can reach logs. Never retain reflected SMS data.
+	if isDailyLimitError(errors.New(code + " " + msg)) {
+		return errors.New("触发号码天级流控")
 	}
-	status := resp.StatusCode
-	if status < 400 {
-		status = 400
-	}
-	return fail(status, code, fmt.Sprintf("短信发送失败 (code=%s)：%s", code, msg))
+	return fail(max(400, resp.StatusCode), "sms_failed", "短信发送失败")
 }
 
 func (g *gateway) loginSMSDirect(ctx context.Context, rt route, phone, code string) (string, error) {
@@ -466,9 +486,15 @@ func isDailyLimitError(err error) bool {
 
 // --- Single replenishment round ---
 
-func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempts int, onPhase func(string)) (string, string, error) {
+func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPhase func(string)) (string, string, error) {
 	rs := g.feihuState()
-	user, pass, enabled := g.feihuCredentials()
+	rs.mu.Lock()
+	user, pass, enabled := rs.credentialsLocked()
+	fc := rs.fc
+	rs.mu.Unlock()
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
 	if !enabled || user == "" || pass == "" {
 		return "", "", errors.New("飞狐接码未启用或未配置 API 账号密码")
 	}
@@ -500,7 +526,7 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempt
 	}
 
 	var savedUID, usedMasked string
-	maxSwitch := replenishmentMaxPhoneSwitches
+	maxSwitch := *remaining
 	err = runBrowser(ctx, proxyURL, func(bd browserDriver) error {
 		var lastInner error
 		for sw := 0; sw < maxSwitch; sw++ {
@@ -508,13 +534,14 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempt
 				return ctx.Err()
 			}
 			onPhase(fmt.Sprintf("正在从飞狐取号（项目 %d）…", rs.pidValue()))
-			order, oerr := rs.fc.startOrder(ctx, user, pass, rs.pidValue())
+			(*remaining)--
+			order, oerr := fc.startOrder(ctx, user, pass, rs.pidValue())
 			if oerr != nil {
 				return oerr
 			}
 			masked := maskPhone(order.Phone)
 			release := func() {
-				rs.fc.releaseOrder(user, pass, order.OrderID)
+				fc.releaseOrder(ctx, user, pass, order.OrderID)
 			}
 			onPhase(fmt.Sprintf("已取号 %s，准备图形验证…", masked))
 
@@ -536,7 +563,7 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempt
 			}
 
 			onPhase(fmt.Sprintf("短信已发送至 %s，正在轮询飞狐验证码…", masked))
-			code, perr := g.waitFeihuCode(ctx, order.OrderID, onPhase)
+			code, perr := fc.waitFeihuCode(ctx, user, pass, order.OrderID, onPhase)
 			if perr != nil {
 				release()
 				return perr
@@ -551,6 +578,10 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, attemptNo, maxAttempt
 			}
 			release()
 			if lerr != nil {
+				var p *problem
+				if errors.As(lerr, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+					return lerr
+				}
 				lastInner = lerr
 				if sw+1 < maxSwitch {
 					onPhase("短信登录失败，换号重试…")
@@ -584,19 +615,19 @@ func (rs *replenishState) pidValue() int {
 	return rs.cfg.ProjectID
 }
 
-func (g *gateway) waitFeihuCode(ctx context.Context, orderID string, onPhase func(string)) (string, error) {
-	rs := g.feihuState()
-	user, pass, _ := g.feihuCredentials()
-	deadline := time.Now().Add(130 * time.Second)
+func (fc *feihuClient) waitFeihuCode(ctx context.Context, user, pass, orderID string, onPhase func(string)) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 130*time.Second)
+	defer cancel()
 	for {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if time.Now().After(deadline) {
-			return "", errors.New("等待飞狐短信超时（130 秒内未收到验证码，已释放号码）")
-		}
-		res, err := rs.fc.pollMessage(ctx, user, pass, orderID)
+		res, err := fc.pollMessage(ctx, user, pass, orderID)
 		if err != nil {
+			var p *problem
+			if errors.As(err, &p) || ctx.Err() != nil {
+				return "", err
+			}
 			// Transient poll error: retry after interval unless deadline exceeded.
 			onPhase("查询短信暂时失败：" + err.Error() + "，稍后重试…")
 		} else {
@@ -629,11 +660,17 @@ func firstMatch(pattern, s string) string {
 
 func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 	rs := g.feihuState()
-	user, pass, enabled := g.feihuCredentials()
+	rs.mu.Lock()
+	c := g.config()
+	if c.Stop || isAuto && (!c.Enabled || !rs.cfg.AutoReplenish) {
+		rs.mu.Unlock()
+		return localFailure(503, "outbound_stopped", "出站或自动任务已暂停")
+	}
+	user, pass, enabled := rs.credentialsLocked()
 	if !enabled || user == "" || pass == "" {
+		rs.mu.Unlock()
 		return errors.New("请先在「自动补号」页面启用并配置飞狐 API 账号与密码")
 	}
-	rs.mu.Lock()
 	if rs.status.Running {
 		rs.mu.Unlock()
 		return errors.New("已有补号任务正在进行中")
@@ -643,11 +680,14 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 	rs.status.Message = "开始补号（" + trigger + "）"
 	rs.status.Attempt = 0
 	rs.status.LastError = ""
-	rs.status.NextRetryAt = 0
-	// Replenishment is an account-registration task: it still respects outbound_stopped
-	// and request budgets, but works even while inference is paused.
-	ctx, cancel := context.WithCancel(context.Background())
-	_ = isAuto
+	if isAuto {
+		rs.status.NextRetryAt = 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), replenishRoundTimeout)
+	rs.automatic = isAuto
+	if isAuto {
+		ctx = context.WithValue(ctx, backgroundKey{}, true)
+	}
 	rs.cancel = cancel
 	maxAttempts := rs.cfg.MaxAttempts
 	retryMin := rs.cfg.RetryIntervalMinutes
@@ -657,7 +697,8 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 		defer cancel()
 		var lastErr error
 		uid, phone := "", ""
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
+		remaining := replenishmentMaxOrders
+		for attempt := 1; attempt <= maxAttempts && remaining > 0; attempt++ {
 			if ctx.Err() != nil {
 				lastErr = errors.New("任务已取消")
 				break
@@ -668,7 +709,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.mu.Unlock()
 
 			var err error
-			uid, phone, err = g.runReplenishAttempt(ctx, attempt, maxAttempts, func(p string) {
+			uid, phone, err = g.runReplenishAttempt(ctx, &remaining, func(p string) {
 				rs.mu.Lock()
 				if rs.status.Running {
 					rs.status.Message = fmt.Sprintf("[第 %d/%d 次] %s", attempt, maxAttempts, p)
@@ -680,11 +721,24 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 				break
 			}
 			lastErr = err
-			log.Printf("[feihu-replenish] attempt %d/%d failed: %v", attempt, maxAttempts, err)
+			log.Printf("[feihu-replenish] attempt %d/%d failed", attempt, maxAttempts)
+			var p *problem
+			if errors.Is(err, errOrderUnknown) || errors.As(err, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+				break
+			}
 		}
 
 		rs.mu.Lock()
 		rs.status.Running = false
+		rs.cancel = nil
+		if errors.Is(lastErr, errOrderUnknown) {
+			rs.cfg.AutoReplenish = false
+			if err := atomicSave(rs.path(g), rs.cfg); err != nil {
+				rs.configErr = err
+			}
+		} else if lastErr != nil && ctx.Err() != nil {
+			lastErr = ctx.Err()
+		}
 		rs.status.LastRunAt = time.Now().Unix()
 		if lastErr == nil {
 			rs.status.Phase = "ok"
@@ -696,14 +750,18 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.status.Logs = append([]replenishLogEntry{{Time: time.Now().Unix(), OK: true, UID: uid, Phone: phone, Reason: "补号成功"}}, rs.status.Logs...)
 		} else {
 			msg := lastErr.Error()
-			if ctx.Err() != nil && msg == "context canceled" {
+			if errors.Is(lastErr, context.Canceled) {
 				msg = "任务已取消"
+			} else if errors.Is(lastErr, context.DeadlineExceeded) {
+				msg = "任务已超时"
 			}
 			rs.status.Phase = "failed"
 			rs.status.Message = msg
 			rs.status.LastResult = "failed"
 			rs.status.LastError = msg
-			rs.status.NextRetryAt = time.Now().Add(time.Duration(retryMin) * time.Minute).Unix()
+			if isAuto {
+				rs.status.NextRetryAt = time.Now().Add(time.Duration(retryMin) * time.Minute).Unix()
+			}
 			rs.status.Logs = append([]replenishLogEntry{{Time: time.Now().Unix(), OK: false, Phone: phone, Reason: msg}}, rs.status.Logs...)
 		}
 		if len(rs.status.Logs) > 50 {
@@ -723,7 +781,7 @@ func (g *gateway) stopReplenish() {
 	rs.mu.Unlock()
 }
 
-// feihuSchedulerLoop runs background checks (auto replenish + expired active order cleanup).
+// feihuSchedulerLoop checks the available account count.
 func (g *gateway) feihuSchedulerLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
@@ -755,7 +813,7 @@ func (g *gateway) checkAutoReplenish() {
 		return
 	}
 	if g.usableAccountCount() < minAcc {
-		if g.config().Stop {
+		if c := g.config(); c.Stop || !c.Enabled {
 			return
 		}
 		_ = g.startReplenish("自动检测可用账号不足", true)

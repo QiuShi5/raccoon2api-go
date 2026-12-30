@@ -20,7 +20,7 @@ RUN apt-get update \
 
 COPY --from=build /gateway /gateway
 COPY deploy/browser-entry.sh /usr/local/bin/raccoon-browser-entry.sh
-RUN chmod 0755 /usr/local/bin/raccoon-browser-entry.sh /gateway
+RUN sed -i 's/\r$//' /usr/local/bin/raccoon-browser-entry.sh && chmod 0755 /usr/local/bin/raccoon-browser-entry.sh /gateway
 
 USER 65532:65532
 ENV HOME=/data \

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -34,20 +35,81 @@ func bearer(r *http.Request) string {
 	}
 	return ""
 }
-func (g *gateway) authorized(r *http.Request) bool {
-	if equal(bearer(r), g.password) {
-		return true
+func adminIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
 	}
-	cookie, e := r.Cookie("raccoon_admin")
-	if e != nil {
-		return false
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
 	}
-	if r.Method != "GET" && r.Header.Get("X-Raccoon-Admin") != "1" {
-		return false
+	ip = ip.Unmap()
+	var trusted []netip.Prefix
+	for _, raw := range strings.Split(os.Getenv("RACCOON_TRUSTED_PROXIES"), ",") {
+		if p, e := netip.ParsePrefix(strings.TrimSpace(raw)); e == nil {
+			trusted = append(trusted, p)
+		}
 	}
+	if len(trusted) > 0 {
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			ok := false
+			for _, p := range trusted {
+				if p.Contains(ip) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			addr, e := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if e != nil {
+				break
+			}
+			ip = addr.Unmap()
+		}
+	}
+	return ip.String()
+}
+
+// Both admin credential paths share a rolling one-minute failure window.
+// Missing credentials (such as the first visit to the panel) are not guesses.
+func (g *gateway) checkAdminLocked(ip, password string) *problem {
+	now := time.Now()
+	for k, v := range g.attempts {
+		for len(v) > 0 && now.Sub(v[0]) >= time.Minute {
+			v = v[1:]
+		}
+		if len(v) == 0 {
+			delete(g.attempts, k)
+		} else {
+			g.attempts[k] = v
+		}
+	}
+	if v := g.attempts[ip]; len(v) >= 8 {
+		return rateError("admin_rate_limit", 1+int64(time.Until(v[0].Add(time.Minute))/time.Second))
+	}
+	if !equal(password, g.password) {
+		g.attempts[ip] = append(g.attempts[ip], now)
+		return fail(401, "invalid_api_key", "invalid admin credential")
+	}
+	delete(g.attempts, ip)
+	return nil
+}
+func (g *gateway) authorizeAdmin(r *http.Request) *problem {
+	ip := adminIP(r)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.sessions[cookie.Value].After(time.Now())
+	if key := bearer(r); key != "" {
+		return g.checkAdminLocked(ip, key)
+	}
+	cookie, err := r.Cookie("raccoon_admin")
+	if err == nil && (r.Method == "GET" || r.Header.Get("X-Raccoon-Admin") == "1") && g.sessions[cookie.Value].After(time.Now()) {
+		return nil
+	}
+	return fail(401, "invalid_api_key", "admin authorization required")
 }
 func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
 	m, p := readObj(w, r, 8192)
@@ -66,28 +128,17 @@ func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
 		delete(g.sessions, old.Value)
 	}
 	if !logout {
-		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		ip := adminIP(r)
 		now := time.Now()
 		for id, exp := range g.sessions {
 			if exp.Before(now) {
 				delete(g.sessions, id)
 			}
 		}
-		for k, v := range g.attempts {
-			if len(v) == 0 || now.Sub(v[len(v)-1]) >= time.Minute {
-				delete(g.attempts, k)
-			}
-		}
-		if len(g.attempts[ip]) >= 8 {
-			writeProblem(w, fail(429, "rate_limit", "try again later"), false)
+		if p := g.checkAdminLocked(ip, str(m["password"])); p != nil {
+			writeProblem(w, p, false)
 			return
 		}
-		if !equal(str(m["password"]), g.password) {
-			g.attempts[ip] = append(g.attempts[ip], now)
-			writeProblem(w, fail(401, "invalid_api_key", "invalid password"), false)
-			return
-		}
-		delete(g.attempts, ip)
 		cookie.Value = nonce(32)
 		cookie.MaxAge = 43200
 		g.sessions[cookie.Value] = now.Add(12 * time.Hour)
@@ -144,8 +195,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.login(w, r, path == "/admin/logout")
 			return
 		}
-		if !g.authorized(r) {
-			writeProblem(w, fail(401, "invalid_api_key", "admin authorization required"), false)
+		if p := g.authorizeAdmin(r); p != nil {
+			writeProblem(w, p, false)
 			return
 		}
 		g.admin(w, r)

@@ -103,9 +103,13 @@ func (g *gateway) penalize(a *account, p *problem) {
 		return
 	}
 	p.Handled = true
+	if restricted(p.Code) {
+		g.budgetMu.Lock()
+		defer g.budgetMu.Unlock()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.accounts[a.UID] != a {
+	if g.accounts[a.UID] != a || p.Status == 401 && p.authVersion != 0 && p.authVersion != a.version {
 		return
 	}
 	c := g.cfg.Config

@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -41,7 +40,7 @@ type cdpReply struct {
 func dialCDP(ctx context.Context, wsURL string) (*cdpClient, error) {
 	u, err := url.Parse(wsURL)
 	if err != nil || u.Scheme != "ws" {
-		return nil, fmt.Errorf("无效的 CDP WebSocket 地址：%s", wsURL)
+		return nil, errors.New("无效的 CDP WebSocket 地址")
 	}
 	port := u.Port()
 	if port == "" {
@@ -62,11 +61,13 @@ func dialCDP(ctx context.Context, wsURL string) (*cdpClient, error) {
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\n" +
 		"Sec-WebSocket-Version: 13\r\n\r\n"
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	deadline := time.Now().Add(10 * time.Second)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
 	}
+	_ = conn.SetDeadline(deadline)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		conn.Close()
 		return nil, err
@@ -263,7 +264,7 @@ func (c *cdpClient) call(ctx context.Context, method string, params any) (json.R
 		return nil, errors.New("CDP 连接已关闭")
 	case r := <-ch:
 		if r.err != "" {
-			return nil, errors.New(r.err)
+			return nil, errors.New("浏览器调试命令失败")
 		}
 		return r.result, nil
 	}
@@ -291,7 +292,7 @@ func (c *cdpClient) evaluate(ctx context.Context, expr string) (string, error) {
 		return "", err
 	}
 	if out.Exception != nil {
-		return "", errors.New("页面脚本异常：" + out.Exception.Text)
+		return "", errors.New("页面脚本异常")
 	}
 	if out.Result.Value == nil {
 		return "", nil
@@ -348,12 +349,4 @@ func freeTCPPort() (int, error) {
 	p := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	return p, nil
-}
-
-func cleanBrowserError(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > 300 {
-		s = s[:300]
-	}
-	return s
 }

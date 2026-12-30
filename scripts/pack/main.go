@@ -73,6 +73,9 @@ func writeTarGz(dest string, files map[string][]byte, execFiles map[string]bool)
 	sort.Strings(names)
 	for _, name := range names {
 		data := files[name]
+		if strings.HasSuffix(name, ".sh") {
+			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		}
 		mode := fs.FileMode(0644)
 		if execFiles[name] {
 			mode = 0755
@@ -176,7 +179,7 @@ func packSource() error {
 			return nil
 		}))
 	}
-	for _, f := range []string{"README.md", "go.mod", "Makefile", "Dockerfile", "Dockerfile.slim", "docker-compose.yml", ".dockerignore", ".gitignore"} {
+	for _, f := range []string{"README.md", "go.mod", "Makefile", "Dockerfile", "Dockerfile.slim", "docker-compose.yml", ".dockerignore", ".gitignore", ".gitattributes"} {
 		b, err := os.ReadFile(f)
 		must(err)
 		files[root+f] = b

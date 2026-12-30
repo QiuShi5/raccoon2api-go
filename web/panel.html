@@ -490,7 +490,7 @@ function edit(a){
  add('独立 User-Agent（留空使用默认）','user-agent',a.user_agent,{full:true})
  add('禁用模型（逗号分隔）','disabled-models',(a.disabled_models||[]).join(', '),{full:true,conv:v=>v.split(/[,，\n]/).map(s=>s.trim()).filter(Boolean)})
  const paths={note:'note',group:'group',weight:'weight','reserve-credits':'reserve-credits',proxy:'proxy','user-agent':'user-agent','disabled-models':'disabled-models'}
- const keys={note:'note',group:'group',weight:'weight','reserve-credits':'reserve_credits',proxy:'slot_id','user-agent':'user_agent','disabled-models':'disabled-models'}
+ const keys={note:'note',group:'group',weight:'weight','reserve-credits':'reserve_credits',proxy:'slot_id','user-agent':'user_agent','disabled-models':'disabled_models'}
  sec.append(btn('保存全部修改',async()=>{
   const tasks=[]
   for(const [k,item] of Object.entries(inputs)){
@@ -549,7 +549,7 @@ function slot(i){
 /* ---------- Settings schema & form ---------- */
 const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},
- global_max_concurrent:32,max_concurrent:2,busy_wait_seconds:10,hourly_limit:0,
+ global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,
  models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
@@ -570,6 +570,7 @@ const SET_GROUPS=[
  {id:'concurrency',title:'并发与限流',icon:'zap',desc:'控制全局与单账号并发额度、忙时排队与小时预算',cols:3,fields:[
   {k:'global_max_concurrent',t:'int',min:1,max:1000,label:'全局并发上限',desc:'1–1000，所有推理请求共享'},
   {k:'max_concurrent',t:'int',min:1,max:1000,label:'单账号默认并发',desc:'1–1000，未被单独覆盖的账号使用此值'},
+  {k:'control_reserve',t:'int',min:0,max:1000,label:'管理请求额外并发',desc:'供续期、模型目录、积分等请求使用。全局额外名额为此值，每账号最多增加 1 个。设为 0 时共用原上限。'},
   {k:'busy_wait_seconds',t:'int',min:0,max:31536000,label:'账号忙时等待 (秒)',desc:'全部账号繁忙时最长排队秒数，0 为立即拒绝'},
   {k:'hourly_limit',t:'int',min:0,max:31536000,label:'单账号小时预算',desc:'每账号每小时最大请求次数，0 为不限制'}
  ]},
@@ -578,7 +579,7 @@ const SET_GROUPS=[
   {k:'chat_deadline_seconds',t:'int',min:0,max:31536000,label:'对话截止时限 (秒)',desc:'单次对话整体最长耗时上限'},
   {k:'body_timeout_seconds',t:'int',min:0,max:31536000,label:'流式空闲超时 (秒)',desc:'流式响应无数据的最大等待时间，0 则用流式超时'},
   {k:'stream_timeout_seconds',t:'int',min:1,max:31536000,label:'流式总超时兜底 (秒)',desc:'≥1，body_timeout 为 0 时生效'},
-  {k:'stream_heartbeat_seconds',t:'int',min:0,max:31536000,label:'流式心跳间隔 (秒)',desc:'SSE keep-alive 发送间隔，0 为关闭心跳'},
+  {k:'stream_heartbeat_seconds',t:'int',min:0,max:31536000,label:'流式心跳间隔 (秒)',desc:'等待首帧时也发送心跳，0 为关闭。首个心跳后错误将通过 SSE 发送'},
   {k:'models_ttl_seconds',t:'int',min:1,max:31536000,label:'模型目录缓存 (秒)',desc:'≥1，目录缓存有效期'},
   {k:'refresh_skew_seconds',t:'int',min:0,max:31536000,label:'令牌提前刷新窗口 (秒)',desc:'有效窗口不超过 300 秒，0 表示过期后才刷新'}
  ]},
@@ -658,7 +659,7 @@ function setDirty(d=true){
 }
 function buildTagsField(f,initial){
  const item=node('div',null,'f-item span-all')
- item.append(node('div',f.label,'f-label'),node('div',f.key,'f-key'))
+ item.append(node('div',f.label,'f-label'),node('div',f.k,'f-key'))
  const box=node('div',null,'tags-box')
  const inp=node('input');inp.placeholder='输入字段名后按回车添加，如 temperature'
  const tags=initial.slice()
@@ -711,14 +712,14 @@ function renderSettingsForm(){
    if(f.t==='bool'){
     item.classList.add('switch-card')
     const left=node('div')
-    left.append(node('div',f.label,'f-label'),node('div',f.key,'f-key'),node('div',f.desc,'f-desc'))
+    left.append(node('div',f.label,'f-label'),node('div',f.k,'f-key'),node('div',f.desc,'f-desc'))
     const lab=node('label',null,'switch'),cb=node('input');cb.type='checkbox';cb.checked=!!r[f.k]
     lab.append(cb,node('span',null,'track'))
     cb.onchange=()=>setDirty(true)
     item.append(left,lab);setDraft[f.k]=cb
     grid.append(item);continue
    }
-   item.append(node('div',f.label,'f-label'),node('div',f.key,'f-key'))
+   item.append(node('div',f.label,'f-label'),node('div',f.k,'f-key'))
    let input
    if(f.t==='select'){input=node('select');for(const [v,t] of f.options)input.append(new Option(t,v));input.value=r[f.k]||f.options[0][0]}
    else{
@@ -874,7 +875,7 @@ function metricCard(k,v,sub,ic,cls){
 }
 
 
-let feihuTimer=null,feihuDraft={user:'',pass:'',bases:'',dirty:false}
+let feihuTimer=null
 async function renderFeihu(v){
  const d=await api('feihu');if(tab!==7)return
  const cfg=d.feihu,st=d.status||{},br=d.browser||{}
@@ -889,17 +890,21 @@ async function renderFeihu(v){
  else bar.append(badge('空闲','gray'))
  const info=node('span',st.message||'尚未执行补号任务',st.phase==='failed'?'strong':'');if(st.phase==='failed')info.style.color='var(--red)'
  bar.append(info)
+ if(cfg.config_error)bar.append(badge('飞狐配置异常，已暂停。请检查 feihu.json 和环境变量','red'))
+ if(d.outbound_stopped)bar.append(badge('已停止全部出站','red'))
  const act=node('div',null,'bar mt16')
- act.append(btn('立即补号 1 个账号',async()=>{
+ const start=btn('立即补号 1 个账号',async()=>{
   await api('feihu/start',{})
   notice('已启动补号任务')
   setTimeout(()=>{if(tab===7)render().catch(()=>{})},600)
- },'primary'))
+ },'primary')
+ start.disabled=!!(st.running||d.outbound_stopped||cfg.config_error||!cfg.enabled||!cfg.configured)
+ act.append(start)
  if(st.running)act.append(btn('停止当前任务',async()=>{await api('feihu/stop',{});notice('已发送停止指令');setTimeout(()=>{if(tab===7)render().catch(()=>{})},400)},'danger'))
  act.append(node('span',`当前可用账号 ${d.usable_accounts||0} 个 · 自动补号目标最低 ${cfg.min_accounts} 个`,'muted fs12'))
- scard.append(bar,act)
+ scard.append(bar,act,node('div','每轮最多取号 5 次，最长 15 分钟。取号结果不确定时会停止重试并关闭自动补号，请核对平台订单。','muted fs12 mt16'))
  if(st.attempt||st.next_retry_at||st.last_run_at){
-  const meta=node('div','muted fs12 mt16')
+  const meta=node('div',null,'muted fs12 mt16')
   const parts=[]
   if(st.running)parts.push(`当前尝试：第 ${st.attempt||1}/${st.max_attempts} 次`)
   if(st.last_run_at)parts.push(`上次结束：${new Date(st.last_run_at*1000).toLocaleString()}`)
@@ -929,7 +934,7 @@ async function renderFeihu(v){
  addField('项目 ID（办公小浣熊默认 11825，商汤科技 10499）','project_id',cfg.project_id||11825,'number')
  addField('失败重试间隔（分钟）','retry_interval_minutes',cfg.retry_interval_minutes||10,'number')
  addField('最低可用账号数（低于此值自动补号）','min_accounts',cfg.min_accounts??5,'number')
- addField('单轮最大尝试次数（1–10）','max_attempts',cfg.max_attempts||3,'number')
+ addField('单轮任务尝试上限（1–10，共用 5 次取号额度）','max_attempts',cfg.max_attempts||3,'number')
 
  const proxySel=field(grid,'补号使用的代理出口（浏览器与 send_sms 必须同一出口 IP）','','select')
  proxySel.append(new Option('自动选择已启用的代理（推荐）',''))
@@ -937,8 +942,12 @@ async function renderFeihu(v){
  for(const p of d.proxies||[])proxySel.append(new Option(`${p.name||p.id} (${p.id})${p.enabled?'':' [已停用]'}`,p.id))
  proxySel.value=cfg.proxy_slot||''
 
- const bases=field(form,'飞狐接口地址列表（每行一个，连接失败自动切换；请求超时不切换避免重复扣费）',(cfg.bases||[]).join('\n'),'textarea')
+ const bases=field(form,'飞狐接口地址（每行一个，仅确认未连接时切换）',(cfg.bases||[]).join('\n'),'textarea')
  bases.style.minHeight='105px'
+ if(cfg.bases_from_env){
+  bases.disabled=true
+  form.append(node('small','地址由环境变量 FEIHU_SMS_BASE 指定，保存面板设置不会改写此项。'))
+ }
 
  const btns=node('div',null,'bar')
  btns.append(
@@ -953,6 +962,7 @@ async function renderFeihu(v){
     proxy_slot:proxySel.value,
     bases:bases.value.split(/[\n,]/).map(s=>s.trim()).filter(Boolean)
    }
+   if(cfg.bases_from_env)delete patch.bases
    if(fields.user.value.trim())patch.user=fields.user.value.trim()
    if(fields.pass.value.trim())patch.pass=fields.pass.value.trim()
    await api('feihu/settings',patch)
@@ -960,7 +970,6 @@ async function renderFeihu(v){
    await render()
   },'primary'),
   btn('测试飞狐连接与余额',async()=>{
-   // Save first if user typed new credentials so test matches what will run
    const user=fields.user.value.trim(),pass=fields.pass.value.trim()
    const body={}
    if(user)body.user=user
@@ -969,6 +978,7 @@ async function renderFeihu(v){
    inspect('飞狐连接测试成功',{ok:true,balance:'余额：'+r.balance+' 元',max_num:'最大取号数：'+r.max_num,available_num:'可取号数：'+r.available_num})
   })
  )
+ btns.lastElementChild.disabled=!!(d.outbound_stopped||cfg.config_error)
  form.append(btns);v.append(form)
 
  // Browser environment & instructions
@@ -980,7 +990,7 @@ async function renderFeihu(v){
   '1. 同一代理 IP 要求：阿里云图形验证会校验验证码请求与发送短信请求的出口 IP。因此补号浏览器会通过本地代理桥走「补号代理出口」，与服务端发送验证码保持一致。',
   '2. 滑块验证：启动补号后本机（或 Linux 桌面/Xvfb 显示环境）会弹出 Chrome 窗口加载阿里云验证组件，自动点击「验证」后如出现滑块/拼图，请拖动完成一次即可，后续收码、登录、入库全自动完成。',
   '3. 未安装浏览器：Windows/macOS 通常已自带 Chrome 或 Edge；Linux 服务器请安装 chromium，并在无显示环境安装 xvfb（如需远程手动滑块，可额外运行 x11vnc），或设置环境变量 RACCOON_CHROMIUM_PATH 指定浏览器路径。',
-  '4. 号码流控处理：如果手机号触发上游天级流控（Permits / BUSINESS_LIMIT_CONTROL），系统会自动释放该号码并换号重试；任何失败都会自动释放飞狐号码避免占用配额。'
+  '4. 任务结束时会尝试释放已知订单。停止出站、超时或余额不足等情况可能导致释放失败，请在飞狐平台核对。'
  ].join('\n'),'caution')
  tipBox.style.whiteSpace='pre-line';bcard.append(tipBox)
 
@@ -1034,14 +1044,16 @@ function renderBudgets(v){
  v.append(pageHeader('请求限制','请按上游授权额度填写。全局和默认频率、每日上限填 0 表示不限。',[outboundButton()]))
  const top=cardShell('全局限制','globe','所有账号及登录、管理和后台请求合并计算').card
  const now=node('div',null,'bar mb10')
- for(const label of ['出站并发 '+used(state.active_requests,cfg.global_max_concurrent),'近 60 秒 '+used(u.minute,cfg.global_rpm),'今日 '+used(u.today,cfg.global_daily_limit)])
+ for(const label of ['出站并发 '+used(state.active_requests,cfg.global_max_concurrent+(cfg.control_reserve||0)),'近 60 秒 '+used(u.minute,cfg.global_rpm),'今日 '+used(u.today,cfg.global_daily_limit)])
   now.append(badge(label,'gray'))
- top.append(now);budgetForm(top,null,true);v.append(top)
+ top.append(now)
+ if(cfg.control_reserve)top.append(node('small','出站上限含管理请求专用名额。全局额外 '+cfg.control_reserve+' 个，单账号额外 1 个。可在设置页调整。'))
+ budgetForm(top,null,true);v.append(top)
  const def=cardShell('单账号默认限制','sliders','分钟用量按滚动 60 秒统计，每日额度在北京时间 00:00 重置。失败请求也会计数。').card
  budgetForm(def,null);v.append(def)
  const list=cardShell('账号用量与覆盖值','users','显示当前用量与实际生效的上限。点击刷新获取最新统计。').card
  list.append(buildTable(['账号','出站并发','近 60 秒','今日','设置来源','操作'],state.accounts.map(a=>[
-  a.nickname||a.uid,used(a.active_requests,a.effective_max_concurrent),used(a.usage.minute,a.effective_rpm),used(a.usage.today,a.effective_daily_limit),
+  a.nickname||a.uid,used(a.active_requests,a.effective_max_concurrent+(cfg.control_reserve?1:0)),used(a.usage.minute,a.effective_rpm),used(a.usage.today,a.effective_daily_limit),
   [a.max_concurrent?'并发':'',a.rpm?'分钟':'',a.daily_limit?'每日':''].filter(Boolean).join(' · ')||'继承默认',
   btn('设置限制',()=>budgetForm(modal('请求限制 · '+a.uid),a),'sm')
  ]),'添加账号后可在此单独设置限制。'))

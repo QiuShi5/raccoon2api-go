@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"mime/multipart"
 	"net"
@@ -19,6 +20,33 @@ import (
 	"strings"
 	"time"
 )
+
+// Settle estimates against the same snapshot used by admission. Never mutate
+// the shared balance map in place. An ambiguous result needs reconciliation.
+func (g *gateway) settleImage(a *account, x *call, p *problem) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	a.imagePending = max(0, a.imagePending-x.imageCharge)
+	a.imageReservations--
+	if a.imageReservations == 0 {
+		a.imagePending = 0
+	}
+	a.imageVersion++
+	if !x.imageSubmitted || p != nil && (p.Local || p.Status < 499) {
+		return
+	}
+	d := a.Account
+	d.Balance = maps.Clone(d.Balance)
+	d.Balance["available_points"] = max(0, number(d.Balance["available_points"])-x.imageCharge)
+	if p != nil && d.Hold == "" {
+		d.Hold = "credits"
+		d.Reason = "image_cost_unconfirmed"
+		d.HeldAt = time.Now().Unix()
+	}
+	if g.saveLocked(a, d) != nil {
+		a.Account = d
+	}
+}
 
 func (g *gateway) learnCost(ctx context.Context, a *account, before obj, n int) {
 	after, p := g.balance(ctx, a)
@@ -39,6 +67,18 @@ func (g *gateway) learnCost(ctx context.Context, a *account, before obj, n int) 
 	if atomicSave(filepath.Join(g.dir, "settings.json"), next) == nil {
 		g.cfg = next
 	}
+}
+
+func validImageResponse(m obj) bool {
+	for _, item := range list(m["data"]) {
+		image := object(item)
+		for _, key := range []string{"url", "b64_json"} {
+			if value, ok := image[key].(string); ok && strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func clampSize(s string) string {

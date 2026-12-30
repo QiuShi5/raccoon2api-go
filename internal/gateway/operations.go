@@ -188,7 +188,11 @@ func (g *gateway) usage(limit string) obj {
 			failed++
 		}
 		u := object(row["usage"])
-		total += int(number(u["total_tokens"]) + number(u["input_tokens"]) + number(u["output_tokens"]))
+		if n, err := strconv.Atoi(str(u["total_tokens"])); err == nil && n >= 0 {
+			total += n
+		} else {
+			total += int(number(first(u, "input_tokens", "prompt_tokens")) + number(first(u, "output_tokens", "completion_tokens")))
+		}
 		byModel[str(row["model"])]++
 		byAccount[str(row["account"])]++
 	}

@@ -144,6 +144,10 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 		cat, p := g.catalog(ctx, a, force)
 		if p != nil {
 			g.penalize(a, p)
+			if !force && p.Code == "outbound_stopped" {
+				last = p
+				continue
+			}
 			if restricted(p.Code) || p.Status == 429 || p.Status == 403 || p.Local {
 				return nil, p
 			}
@@ -181,14 +185,14 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	}
 	return out, nil
 }
-func (g *gateway) candidates(session string, skip map[*account]bool) []*account {
+func (g *gateway) candidates(session string) []*account {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
 	pref := g.sticky[session]
 	var out []*account
 	for _, a := range g.accounts {
-		if skip[a] || a.Disabled {
+		if a.Disabled {
 			continue
 		}
 		if _, err := g.clientLocked(a.Slot); err != nil {
@@ -238,20 +242,30 @@ func (a *account) concurrencyLimit(c Config) int {
 	return c.Concurrent
 }
 
-func (g *gateway) acquire(ctx context.Context, id, session string, skip map[*account]bool, image bool, units int) (*account, string, *problem) {
+func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *problem) {
+	id, session, image, units := x.model, x.session, x.image, x.count
 	cfg := g.config()
 	stop := time.Now().Add(seconds(cfg.Busy))
 	for {
 		busy, unknown, missing := false, false, false
 		var last *problem
-		for _, a := range g.candidates(session, skip) {
+		for _, a := range g.candidates(session) {
 			if ctx.Err() != nil {
 				return nil, "", netProblem(ctx.Err())
 			}
 			g.mu.Lock()
+			if g.cfg.Config.Stop {
+				g.mu.Unlock()
+				return nil, "", localFailure(503, "outbound_stopped", "所有出站请求已停止")
+			}
 			pre := a.blocked(time.Now().Unix(), false)
 			if pre == nil {
 				pre = g.quotaLocked(a, time.Now())
+			}
+			if pre == nil && (a.atCapacity(g.cfg.Config, false) || a.busy >= a.concurrencyLimit(g.cfg.Config)) {
+				g.mu.Unlock()
+				busy = true
+				continue
 			}
 			g.mu.Unlock()
 			if pre != nil {
@@ -264,6 +278,10 @@ func (g *gateway) acquire(ctx context.Context, id, session string, skip map[*acc
 			if !image {
 				m, p := g.catalog(ctx, a, false)
 				if p != nil {
+					if p.Local && p.Code == "account_busy" {
+						busy = true
+						continue
+					}
 					if p.Code != "changed" {
 						g.penalize(a, p)
 					}
@@ -295,11 +313,12 @@ func (g *gateway) acquire(ctx context.Context, id, session string, skip map[*acc
 				g.mu.Unlock()
 				continue
 			}
-			need := a.Reserve
+			cost := 0.0
 			if image {
-				need += cfg.ImageCost * float64(units)
+				cost = g.cfg.Config.ImageCost * float64(units)
 			}
-			if need > 0 && a.Balance != nil && (number(a.Balance["available_points"]) < need || number(a.Balance["available_points"]) <= a.Reserve) {
+			available := number(a.Balance["available_points"]) - a.imagePending
+			if (a.Reserve > 0 && a.Balance == nil) || (a.Reserve+cost > 0 && a.Balance != nil && (available < a.Reserve+cost || available <= a.Reserve)) {
 				last = fail(402, "credits", "account credit reserve reached")
 				g.mu.Unlock()
 				continue
@@ -315,10 +334,16 @@ func (g *gateway) acquire(ctx context.Context, id, session string, skip map[*acc
 				g.mu.Unlock()
 				continue
 			}
-			if a.busy >= a.concurrencyLimit(g.cfg.Config) {
+			if a.busy >= a.concurrencyLimit(g.cfg.Config) || a.atCapacity(g.cfg.Config, false) {
 				busy = true
 				g.mu.Unlock()
 				continue
+			}
+			if cost > 0 && a.Balance != nil {
+				x.imageCharge = cost
+				a.imagePending += cost
+				a.imageReservations++
+				a.imageVersion++
 			}
 			a.busy++
 			a.picks++

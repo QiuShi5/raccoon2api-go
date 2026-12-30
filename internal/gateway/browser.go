@@ -120,6 +120,8 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 			return err
 		}
 		bridge = br
+		stopBridge := context.AfterFunc(ctx, br.Close)
+		defer stopBridge()
 		proxyArg = fmt.Sprintf("--proxy-server=http://127.0.0.1:%d", bridge.Port())
 	}
 	defer func() {
@@ -153,17 +155,20 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		if disp == "" {
 			return errors.New("未找到可用的 Xvfb 显示编号")
 		}
-		xvfb := exec.Command(xvfbBin, disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp")
+		xvfb := exec.CommandContext(ctx, xvfbBin, disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp")
 		if serr := xvfb.Start(); serr != nil {
 			return fmt.Errorf("启动 Xvfb 失败：%w", serr)
 		}
 		defer func() {
 			_ = xvfb.Process.Kill()
-			_, _ = xvfb.Process.Wait()
+			_ = xvfb.Wait()
 		}()
 		sock := fmt.Sprintf("/tmp/.X11-unix/X%s", strings.TrimPrefix(disp, ":"))
 		ready := false
 		for i := 0; i < 40; i++ {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if _, serr := os.Stat(sock); serr == nil {
 				ready = true
 				break
@@ -198,7 +203,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		args = append(args, proxyArg, "--proxy-bypass-list=127.0.0.1;localhost")
 	}
 	args = append(args, origin+"/captcha.html")
-	cmd := exec.Command(browser, args...)
+	cmd := exec.CommandContext(ctx, browser, args...)
 	cmd.Env = env
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
@@ -207,7 +212,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 	}()
 
 	var wsURL string
@@ -217,7 +222,8 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		resp, herr := httpClient.Get(cdpListURL(port))
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cdpListURL(port), nil)
+		resp, herr := httpClient.Do(req)
 		if herr == nil {
 			b, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
@@ -235,6 +241,8 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		return err
 	}
 	defer cdp.Close()
+	stopCDP := context.AfterFunc(ctx, cdp.Close)
+	defer stopCDP()
 
 	sess := &replenishBrowserDriver{cdp: cdp, origin: origin}
 	return run(sess)
@@ -264,7 +272,7 @@ func (d *replenishBrowserDriver) sendWithCaptcha(ctx context.Context, sendFn fun
 		}
 		param, err := d.cdp.evaluate(cdpCtx, `(function(){return window.__raccoonCaptchaParam||""})()`)
 		if err == nil && param != "" {
-			return d.finishCaptcha(param, sendFn, onPhase)
+			return d.finishCaptcha(cdpCtx, param, sendFn, onPhase)
 		}
 		enabledStr, _ := d.cdp.evaluate(cdpCtx, `(function(){var b=document.getElementById('verify');return b&&!b.disabled?'1':'0'})()`)
 		if enabledStr == "1" && (!attempted || time.Since(lastClick) > 25*time.Second) {
@@ -288,13 +296,13 @@ func (d *replenishBrowserDriver) sendWithCaptcha(ctx context.Context, sendFn fun
 	return errors.New("浏览器图形验证超时（200 秒内未完成滑块/拼图验证）")
 }
 
-func (d *replenishBrowserDriver) finishCaptcha(param string, sendFn func(string) error, onPhase func(string)) error {
+func (d *replenishBrowserDriver) finishCaptcha(ctx context.Context, param string, sendFn func(string) error, onPhase func(string)) error {
 	onPhase("图形验证已通过，服务端正在发送短信验证码…")
 	err := sendFn(param)
 	bizOK := "true"
 	if err != nil {
 		bizOK = "false"
 	}
-	_, _ = d.cdp.evaluate(context.Background(), `(function(){if(window.__raccoonCaptchaResolve){var r=window.__raccoonCaptchaResolve;window.__raccoonCaptchaResolve=null;window.__raccoonCaptchaParam=null;r({captchaResult:true,bizResult:`+bizOK+`});}return "ok"})()`)
+	_, _ = d.cdp.evaluate(ctx, `(function(){if(window.__raccoonCaptchaResolve){var r=window.__raccoonCaptchaResolve;window.__raccoonCaptchaResolve=null;window.__raccoonCaptchaParam=null;r({captchaResult:true,bizResult:`+bizOK+`});}return "ok"})()`)
 	return err
 }

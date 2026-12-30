@@ -39,11 +39,8 @@ const feihuDefaultPID = 11825 // 办公小浣熊 (10499 = 商汤科技)
 const feihuPollMinInterval = 10 * time.Second
 
 type feihuOrder struct {
-	OrderID  string
-	Phone    string
-	PID      int
-	Created  time.Time
-	Released bool
+	OrderID string
+	Phone   string
 }
 
 type feihuSMSResult struct {
@@ -53,17 +50,17 @@ type feihuSMSResult struct {
 }
 
 type feihuClient struct {
-	mu           sync.Mutex
-	bases        []string
-	pid          int
-	token        string
-	tokenAt      time.Time
-	loginBusy    bool
-	loginDone    chan struct{}
-	pollState    map[string]feihuPollEntry
-	timeout      time.Duration
-	httpClient   *http.Client
-	transportSet bool
+	mu         sync.Mutex
+	bases      []string
+	pid        int
+	token      string
+	tokenAt    time.Time
+	loginBusy  bool
+	loginDone  chan struct{}
+	pollState  map[string]feihuPollEntry
+	owner      *gateway
+	tokenKey   string
+	httpClient *http.Client
 }
 
 type feihuPollEntry struct {
@@ -76,7 +73,6 @@ func newFeihuClient() *feihuClient {
 		bases:     append([]string(nil), feihuDefaultBases...),
 		pid:       feihuDefaultPID,
 		pollState: map[string]feihuPollEntry{},
-		timeout:   20 * time.Second,
 		httpClient: &http.Client{
 			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
@@ -110,8 +106,8 @@ func validateFeihuBases(bases []string) ([]string, error) {
 			continue
 		}
 		u, err := url.Parse(b)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
-			return nil, fmt.Errorf("无效的飞狐接口地址：%s", b)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			return nil, errors.New("无效的飞狐接口地址")
 		}
 		if !seen[b] {
 			seen[b] = true
@@ -124,39 +120,78 @@ func validateFeihuBases(bases []string) ([]string, error) {
 	return out, nil
 }
 
-// isFeihuSentTimeout reports whether a request failed after being sent (ambiguous
-// outcome) — in that case we must not retry on another base URL.
-func isFeihuSentTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
-}
+var (
+	errFeihuDial    = errors.New("飞狐连接失败")
+	errOrderUnknown = errors.New("取号结果未知，已停止重试，请人工核对订单后再启用自动补号")
+)
 
+// Never expose url.Error or vendor messages: request URLs contain secrets.
+// A completed dial does not imply that a failed request was never processed.
 func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Values) (map[string]any, error) {
 	u, err := url.Parse(strings.TrimRight(base, "/") + path)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("飞狐地址解析失败")
 	}
 	u.RawQuery = query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("飞狐请求参数错误")
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := fc.httpClient.Do(req)
-	if err != nil {
-		return nil, err
+	status := 0
+	if fc.owner != nil {
+		child, t, p := fc.owner.begin(ctx, route{}, "feihu_"+strings.TrimPrefix(path, "/"))
+		if p != nil {
+			return nil, p
+		}
+		defer func() { t.finish(status) }()
+		req = req.WithContext(child)
 	}
+	client := fc.httpClient
+	if path == "/getPhone" {
+		// The provider uses GET for a purchase. A reused connection can
+		// trigger an implicit net/http retry even without application retries.
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			fresh := tr.Clone()
+			fresh.DisableKeepAlives = true
+			defer fresh.CloseIdleConnections()
+			c := *client
+			c.Transport = fresh
+			client = &c
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" && !op.Timeout() && req.Context().Err() == nil {
+			return nil, errFeihuDial
+		}
+		if path == "/getPhone" {
+			return nil, errOrderUnknown
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if req.Context().Err() != nil {
+			return nil, localFailure(503, "outbound_stopped", "出站请求已取消")
+		}
+		return nil, errors.New("飞狐请求失败或超时")
+	}
+	status = resp.StatusCode
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	var body obj
+	if err != nil || len(raw) > 4<<20 || decode(raw, &body) != nil || body == nil || status >= 500 || status < 200 || status >= 300 && status < 400 {
+		if path == "/getPhone" {
+			return nil, errOrderUnknown
+		}
+		return nil, fmt.Errorf("飞狐响应异常 (HTTP %d)", status)
 	}
-	var body map[string]any
-	if decode(raw, &body) != nil || body == nil {
-		return nil, fmt.Errorf("飞狐接口响应不是 JSON（HTTP %d）", resp.StatusCode)
+	if path == "/getPhone" && status == http.StatusRequestTimeout {
+		return nil, errOrderUnknown
+	}
+	if status >= 400 {
+		body = obj{"code": status}
 	}
 	return body, nil
 }
@@ -175,8 +210,8 @@ func (fc *feihuClient) requestFallback(ctx context.Context, path string, query u
 			return body, nil
 		}
 		lastErr = err
-		if isFeihuSentTimeout(err) {
-			return nil, fmt.Errorf("飞狐请求超时（%s），为避免重复操作已停止切换地址重发", path)
+		if !errors.Is(err, errFeihuDial) || ctx.Err() != nil {
+			return nil, err
 		}
 	}
 	if lastErr == nil {
@@ -191,7 +226,8 @@ func (fc *feihuClient) login(ctx context.Context, user, pass string) (string, er
 	}
 	for {
 		fc.mu.Lock()
-		if fc.token != "" && time.Since(fc.tokenAt) < 24*time.Hour {
+		key := digest(string(encode([]any{user, pass, fc.bases})))
+		if fc.tokenKey == key && fc.token != "" && time.Since(fc.tokenAt) < 24*time.Hour {
 			tk := fc.token
 			fc.mu.Unlock()
 			return tk, nil
@@ -218,13 +254,14 @@ func (fc *feihuClient) login(ctx context.Context, user, pass string) (string, er
 			data := mapFromAny(body["data"])
 			token, _ = data["token"].(string)
 			if codeNum(body["code"]) != 200 || token == "" {
-				err = fmt.Errorf("飞狐登录失败：%s", feihuMsg(body))
+				err = fmt.Errorf("飞狐登录失败 (code=%d)", codeNum(body["code"]))
 			}
 		}
 
 		fc.mu.Lock()
 		if err == nil {
 			fc.token = token
+			fc.tokenKey = key
 			fc.tokenAt = time.Now()
 		}
 		fc.loginBusy = false
@@ -248,7 +285,10 @@ func codeNum(v any) int {
 	case int:
 		return n
 	case json.Number:
-		x, _ := n.Int64()
+		x, err := n.Int64()
+		if err != nil {
+			return -1
+		}
 		return int(x)
 	}
 	return -1
@@ -276,13 +316,18 @@ func (fc *feihuClient) authed(ctx context.Context, user, pass, path string, extr
 		}
 		code := codeNum(body["code"])
 		msg := strings.ToLower(feihuMsg(body))
-		if code == 401 || code == 403 || strings.Contains(msg, "token") {
+		if code == 401 || code == 403 || (code != 200 && path != "/getPhone" && strings.Contains(msg, "token")) {
 			fc.mu.Lock()
 			if fc.token == tk {
 				fc.token = ""
 				fc.tokenAt = time.Time{}
 			}
 			fc.mu.Unlock()
+			// A new purchase must consume a new round allowance, even if
+			// the previous request resulted in explicit authentication denial.
+			if path == "/getPhone" {
+				return body, nil
+			}
 			continue
 		}
 		return body, nil
@@ -298,7 +343,7 @@ func (fc *feihuClient) test(ctx context.Context, user, pass string) (map[string]
 		return nil, err
 	}
 	if codeNum(body["code"]) != 200 {
-		return nil, fmt.Errorf("飞狐查询账户失败：%s", feihuMsg(body))
+		return nil, fmt.Errorf("飞狐查询账户失败 (code=%d)", codeNum(body["code"]))
 	}
 	d := mapFromAny(body["data"])
 	return map[string]any{
@@ -327,10 +372,14 @@ func (fc *feihuClient) startOrder(ctx context.Context, user, pass string, pid in
 	d := mapFromAny(body["data"])
 	phone := str(d["phone"])
 	orderID := str(d["order_id"])
-	if codeNum(body["code"]) != 200 || phone == "" || orderID == "" {
-		return nil, fmt.Errorf("飞狐取号失败：%s", feihuMsg(body))
+	code := codeNum(body["code"])
+	if code <= 0 || code == 408 || code >= 500 && code < 600 || code == 200 && (phone == "" || orderID == "") || code != 200 && (phone != "" || orderID != "") {
+		return nil, errOrderUnknown
 	}
-	return &feihuOrder{OrderID: orderID, Phone: phone, PID: pid, Created: time.Now()}, nil
+	if code != 200 {
+		return nil, fmt.Errorf("飞狐取号失败 (code=%d)", code)
+	}
+	return &feihuOrder{OrderID: orderID, Phone: phone}, nil
 }
 
 func (fc *feihuClient) pollMessage(ctx context.Context, user, pass, orderID string) (feihuSMSResult, error) {
@@ -353,7 +402,7 @@ func (fc *feihuClient) pollMessage(ctx context.Context, user, pass, orderID stri
 	}
 	d := mapFromAny(body["data"])
 	if codeNum(body["code"]) != 200 || d == nil {
-		return feihuSMSResult{}, fmt.Errorf("飞狐查询短信失败：%s", feihuMsg(body))
+		return feihuSMSResult{}, fmt.Errorf("飞狐查询短信失败 (code=%d)", codeNum(body["code"]))
 	}
 	res := feihuSMSResult{
 		Status:  int(numAny(d["status"])),
@@ -366,14 +415,14 @@ func (fc *feihuClient) pollMessage(ctx context.Context, user, pass, orderID stri
 	return res, nil
 }
 
-func (fc *feihuClient) releaseOrder(user, pass, orderID string) {
+func (fc *feihuClient) releaseOrder(ctx context.Context, user, pass, orderID string) {
 	if orderID == "" {
 		return
 	}
 	fc.mu.Lock()
 	delete(fc.pollState, orderID)
 	fc.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	_, _ = fc.authed(ctx, user, pass, "/cancelRecv", url.Values{"order_id": {orderID}})
 }

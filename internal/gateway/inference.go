@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +20,9 @@ type call struct {
 	stream, anth, image            bool
 	count                          int
 	headers                        http.Header
+	output                         *streamOutput
+	imageCharge                    float64
+	imageSubmitted                 bool
 }
 type result struct {
 	p     *problem
@@ -180,10 +184,17 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		ctx, cancel = context.WithTimeout(ctx, seconds(c.Deadline))
 		defer cancel()
 	}
+	if x.stream {
+		var abort context.CancelFunc
+		ctx, abort = context.WithCancel(ctx)
+		defer abort()
+		x.output = newStreamOutput(ctx, w, x.anth, int(number(x.data["n"])), c.Heartbeat, abort)
+		defer x.output.stop()
+	}
 	var res result
 	var uid, served string
 	attempts := 0
-	a, model, err := g.acquire(ctx, x.model, x.session, nil, x.image, x.count)
+	a, model, err := g.acquire(ctx, x)
 	if err != nil {
 		res.p = err
 	} else {
@@ -193,9 +204,16 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		prior := a.Balance
 		g.mu.Unlock()
 		res = g.attempt(ctx, w, a, x, model, c)
-		if res.p == nil && x.image && c.ImageCost == 0 && prior != nil {
+		if x.imageCharge > 0 {
+			g.settleImage(a, x, res.p)
+		} else if res.p == nil && x.image && prior != nil {
 			g.learnCost(ctx, a, prior, x.count)
 		}
+	}
+	if x.output != nil {
+		x.output.finish(&res)
+	}
+	if a != nil {
 		g.release(a, res.p)
 	}
 	if res.p != nil && !res.sent {
@@ -240,6 +258,7 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, a *account
 		}
 		if !refreshed && res.p.Status == 401 && !res.p.Handled {
 			refreshed = true
+			x.imageSubmitted = false
 			if p := g.token(ctx, a, rt.access); p != nil {
 				return result{p: p}
 			}
@@ -262,6 +281,9 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	timer := time.AfterFunc(seconds(timeout), cancel)
 	defer timer.Stop()
 	resp, p := g.send(ctx, rt, g.llm+x.path, x.ct, b, x.headers)
+	if x.image {
+		x.imageSubmitted = p == nil || !p.Local
+	}
 	timer.Stop()
 	if p != nil {
 		if ctx.Err() != nil && parent.Err() == nil {
@@ -278,7 +300,7 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 			}
 			return result{p: p}
 		}
-		res := relay(ctx, w, resp.Body, x.anth, c, func(issue *problem) {
+		res := relay(ctx, x.output, resp.Body, c, func(issue *problem) {
 			applyRetryAfter(resp, issue)
 			if b, ok := resp.Body.(*accountedBody); ok {
 				b.ticket.observe(issue)
@@ -289,6 +311,9 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	raw, m, p := readJSONBounded(ctx, resp, 64<<20, timeout, cancel)
 	if p != nil {
 		return result{p: p}
+	}
+	if x.image && !validImageResponse(m) {
+		return result{p: fail(502, "unexpected_response", "upstream returned no image data")}
 	}
 	if !x.image {
 		if !x.anth && len(list(m["choices"])) == 0 || x.anth && m["content"] == nil {
@@ -309,11 +334,15 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	return res
 }
 func readJSONBounded(ctx context.Context, resp *http.Response, limit int64, timeout int, cancel context.CancelFunc) ([]byte, obj, *problem) {
-	timer := time.AfterFunc(seconds(timeout), cancel)
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(seconds(timeout), func() { timedOut.Store(true); cancel() })
 	defer timer.Stop()
 	raw, m, p := readJSON(resp, limit)
 	if p != nil && !p.Handled && ctx.Err() != nil {
-		p = netProblem(context.DeadlineExceeded)
+		p = netProblem(ctx.Err())
+		if timedOut.Load() {
+			p = netProblem(context.DeadlineExceeded)
+		}
 	}
 	return raw, m, p
 }

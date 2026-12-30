@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -26,17 +27,21 @@ func agentName(label string) string {
 }
 
 type counter struct {
-	Day     string  `json:"day"`
-	Today   int     `json:"today"`
-	Refresh int     `json:"refreshes"`
-	Recent  []int64 `json:"recent_ms"`
-	Review  string  `json:"review,omitempty"`
-	Since   int64   `json:"since,omitempty"`
+	Sequence uint64  `json:"sequence,omitempty"`
+	Day      string  `json:"day"`
+	Today    int     `json:"today"`
+	Refresh  int     `json:"refreshes"`
+	Recent   []int64 `json:"recent_ms"`
+	Review   string  `json:"review,omitempty"`
+	Since    int64   `json:"since,omitempty"`
 }
 
 func (g *gateway) loadLimits() error {
 	b, err := os.ReadFile(filepath.Join(g.dir, "limits.json"))
 	if os.IsNotExist(err) {
+		if _, e := os.Stat(filepath.Join(g.dir, "limits.wal")); !os.IsNotExist(e) {
+			return errors.New("missing limits.json for journal")
+		}
 		return nil
 	}
 	if err != nil {
@@ -50,7 +55,7 @@ func (g *gateway) loadLimits() error {
 			return errors.New("invalid limit counter")
 		}
 	}
-	return nil
+	return g.replayBudget()
 }
 func (g *gateway) persistLimitsLocked() bool {
 	g.budgetError = atomicSave(filepath.Join(g.dir, "limits.json"), g.limits) != nil
@@ -166,6 +171,8 @@ type permit struct {
 	cancel     context.CancelFunc
 	start      time.Time
 	background bool
+	control    bool
+	version    uint64
 	once       sync.Once
 }
 
@@ -187,11 +194,25 @@ func category(path string) string {
 	return "auth"
 }
 
-// Reserve both budgets under one lock. The durable reservation precedes network I/O.
-// Never refund a transport error: the remote endpoint may already have acted.
-func (g *gateway) begin(ctx context.Context, rt route, kind string) (context.Context, *permit, *problem) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+// Control work can borrow one extra slot per account, bounded globally.
+func (a *account) atCapacity(cfg Config, control bool) bool {
+	extra := 0
+	if cfg.ControlReserve > 0 && (control || a.controls > 0) {
+		extra = 1
+	}
+	return a.active >= a.concurrencyLimit(cfg)+extra
+}
+
+func (g *gateway) signalCapacityLocked() {
+	if g.capacityChanged != nil {
+		close(g.capacityChanged)
+		g.capacityChanged = nil
+	}
+}
+
+// Caller owns g.mu and budgetMu. The permit cannot leave the queue before
+// the entire batch has reached durable storage.
+func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev map[string]counter) (context.Context, *permit, *problem) {
 	cfg := g.cfg.Config
 	if cfg.Stop {
 		return ctx, nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
@@ -201,6 +222,7 @@ func (g *gateway) begin(ctx context.Context, rt route, kind string) (context.Con
 	}
 	now := time.Now()
 	a := rt.owner
+	control := controlRequest(rt, kind)
 	bg := ctx.Value(backgroundKey{}) == true
 	if bg && !cfg.Enabled {
 		return ctx, nil, localFailure(503, "paused", "后台任务暂停")
@@ -212,55 +234,73 @@ func (g *gateway) begin(ctx context.Context, rt route, kind string) (context.Con
 		if p := a.blocked(now.Unix(), ctx.Value(creditCheckKey{}) == true); p != nil && !(rt.reauth && p.Code == "login_required") {
 			return ctx, nil, p
 		}
-		if a.active >= a.concurrencyLimit(cfg) {
+		if a.atCapacity(cfg, control) {
 			return ctx, nil, rateError("account_busy", 1)
 		}
 	}
-	if g.active >= cfg.GlobalConcurrent {
+	extra := cfg.ControlReserve
+	if !control {
+		extra = min(extra, g.controls)
+	}
+	if g.active >= cfg.GlobalConcurrent+extra {
 		return ctx, nil, rateError("global_busy", 1)
 	}
 	if p := g.quotaLocked(a, now); p != nil {
 		return ctx, nil, p
 	}
 	global := g.countLocked("", now)
-	prevGlobal := *global
-	global.charge(now, kind)
-	var prevAccount counter
-	if a != nil {
-		counter := g.countLocked(a.UID, now)
-		prevAccount = *counter
-		counter.charge(now, kind)
+	if _, ok := prev[""]; !ok {
+		prev[""] = *global
 	}
-	if !g.persistLimitsLocked() {
-		// No network operation has started when local persistence fails.
-		*global = prevGlobal
-		if a != nil {
-			*g.limits[a.UID] = prevAccount
+	global.charge(now, kind)
+	global.Sequence++
+	if a != nil {
+		c := g.countLocked(a.UID, now)
+		if _, ok := prev[a.UID]; !ok {
+			prev[a.UID] = *c
 		}
-		return ctx, nil, localFailure(503, "budget_storage", "请求预算无法保存，已拒绝出站")
+		c.charge(now, kind)
 	}
 	child, cancel := context.WithCancel(ctx)
-	ticket := &permit{g: g, a: a, kind: kind, cancel: cancel, start: now, background: bg}
+	ticket := &permit{g: g, a: a, kind: kind, cancel: cancel, start: now, background: bg, control: control, version: rt.version}
 	g.outbound[ticket] = struct{}{}
 	g.active++
+	if control {
+		g.controls++
+		if a != nil {
+			a.controls++
+		}
+	}
 	if a != nil {
 		a.active++
 	}
 	return child, ticket, nil
 }
+func (t *permit) dropLocked() {
+	t.cancel()
+	delete(t.g.outbound, t)
+	t.g.active--
+	t.g.signalCapacityLocked()
+	if t.control {
+		t.g.controls--
+		if t.a != nil {
+			t.a.controls--
+		}
+	}
+	if t.a != nil {
+		t.a.active--
+	}
+}
 func (t *permit) finish(status int) {
 	t.once.Do(func() {
-		t.cancel()
 		g := t.g
 		g.mu.Lock()
-		delete(g.outbound, t)
-		g.active--
+		t.dropLocked()
+		g.mu.Unlock()
 		uid := ""
 		if t.a != nil {
-			t.a.active--
 			uid = t.a.UID
 		}
-		g.mu.Unlock()
 		g.audit(obj{"event": "request", "account": uid, "kind": t.kind, "background": t.background, "status": status, "elapsed_ms": time.Since(t.start).Milliseconds()})
 	})
 }
@@ -274,6 +314,9 @@ type accountedBody struct {
 func (t *permit) observe(p *problem) {
 	if p == nil || p.Handled {
 		return
+	}
+	if p.Status == 401 {
+		p.authVersion = t.version
 	}
 	if t.a != nil && (restricted(p.Code) || p.Status == 429 || p.Status == 402) {
 		t.g.penalize(t.a, p)
@@ -301,6 +344,8 @@ func (g *gateway) audit(m obj) {
 			g.auditError = true
 			return
 		}
+		g.risks = g.risks[len(g.risks)-min(g.currentRisks, len(g.risks)):]
+		g.currentRisks = 0
 	}
 	f, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if e == nil {
@@ -310,6 +355,44 @@ func (g *gateway) audit(m obj) {
 		}
 	}
 	g.auditError = e != nil
+	if e == nil && m["event"] != "request" {
+		g.rememberRisk(m)
+	}
+}
+
+// Rebuild the bounded event tail once, before accepting traffic. Risk views
+// never need to scan the request log while blocking audit writers.
+func (g *gateway) loadRiskHistory() {
+	path := filepath.Join(g.dir, "audit.jsonl")
+	for _, name := range []string{path + ".1", path} {
+		g.currentRisks = 0
+		f, err := os.Open(name)
+		if err != nil {
+			continue
+		}
+		s := bufio.NewScanner(f)
+		for s.Scan() {
+			if bytes.Contains(s.Bytes(), []byte("\"event\":\"request\"")) {
+				continue
+			}
+			var m obj
+			if decode(s.Bytes(), &m) == nil && m != nil && m["event"] != "request" {
+				g.rememberRisk(m)
+			}
+		}
+		if s.Err() != nil {
+			g.auditError = true
+		}
+		f.Close()
+	}
+}
+func (g *gateway) rememberRisk(m obj) {
+	g.currentRisks++
+	g.risks = append(g.risks, m)
+	if len(g.risks) > 2000 {
+		g.risks[0] = nil
+		g.risks = g.risks[1:]
+	}
 }
 func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 	n, _ := strconv.Atoi(limit)
@@ -318,7 +401,14 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 	}
 	n = min(n, 2000)
 	g.auditMu.Lock()
-	defer g.auditMu.Unlock()
+	failed := g.auditError
+	if onlyEvents {
+		rows := append([]obj{}, g.risks[max(0, len(g.risks)-n):]...)
+		g.auditMu.Unlock()
+		slices.Reverse(rows)
+		return obj{"ok": true, "rows": rows, "audit_error": failed}
+	}
+	g.auditMu.Unlock()
 	rows := []obj{}
 	path := filepath.Join(g.dir, "audit.jsonl")
 	for _, name := range []string{path + ".1", path} {
@@ -327,14 +417,11 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 			continue
 		}
 		s := bufio.NewScanner(f)
-		if info, err := f.Stat(); !onlyEvents && err == nil && info.Size() > int64(n+1)*1024 {
+		if info, err := f.Stat(); err == nil && info.Size() > int64(n+1)*1024 {
 			_, _ = f.Seek(-int64(n+1)*1024, io.SeekEnd)
 			s.Scan()
 		}
 		for s.Scan() {
-			if onlyEvents && strings.Contains(s.Text(), `"event":"request"`) {
-				continue
-			}
 			var m obj
 			if decode(s.Bytes(), &m) == nil {
 				rows = append(rows, m)
@@ -346,5 +433,5 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 		f.Close()
 	}
 	slices.Reverse(rows)
-	return obj{"ok": true, "rows": rows, "audit_error": g.auditError}
+	return obj{"ok": true, "rows": rows, "audit_error": failed}
 }

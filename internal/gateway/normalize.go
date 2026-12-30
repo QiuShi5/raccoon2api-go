@@ -74,7 +74,7 @@ func normalizeOpenAI(m obj, c Config) {
 		delete(m, "tools")
 		delete(m, "tool_choice")
 	}
-	allowed := strings.Fields("model messages stream stream_options temperature max_tokens tools tool_choice stop extra_body top_p")
+	allowed := strings.Fields("model messages stream stream_options temperature max_tokens tools tool_choice stop extra_body top_p response_format n seed presence_penalty frequency_penalty logit_bias user parallel_tool_calls logprobs top_logprobs service_tier store metadata modalities audio prediction")
 	for k := range m {
 		if !slices.Contains(allowed, k) && !slices.Contains(c.Extra, k) {
 			delete(m, k)

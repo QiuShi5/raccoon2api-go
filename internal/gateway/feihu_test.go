@@ -87,7 +87,7 @@ func TestFeihuClientProtocolAndFallback(t *testing.T) {
 		t.Fatalf("expected polling throttled to 1 HTTP request, got %d", getMessages.Load())
 	}
 
-	fc.releaseOrder("alice", "secret123", order.OrderID)
+	fc.releaseOrder(context.Background(), "alice", "secret123", order.OrderID)
 	time.Sleep(50 * time.Millisecond)
 	if cancels.Load() != 1 {
 		t.Fatalf("expected 1 cancelRecv, got %d", cancels.Load())
@@ -198,6 +198,10 @@ func TestProxyBridgeHTTPCONNECT(t *testing.T) {
 }
 
 func TestFeihuReplenishFlowAndPhoneSwitch(t *testing.T) {
+	// A developer's real provider settings must never override this local server.
+	for _, k := range []string{"FEIHU_SMS_BASE", "FEIHU_API_USER", "FEIHU_API_PASS", "FEIHU_SMS_PROJECT_ID"} {
+		t.Setenv(k, "")
+	}
 	var releasedOrders []string
 	orderSeq := 0
 	fakeFeihu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

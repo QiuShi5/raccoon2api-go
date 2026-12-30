@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -64,7 +65,102 @@ func scanFrames(ctx context.Context, r io.Reader, out chan<- frame) {
 		emit(nil)
 	}
 }
-func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, anth bool, c Config, observe func(*problem)) (res result) {
+
+// The heartbeat covers admission and upstream headers as well as the body.
+// The first write commits HTTP 200. Before that point we can still return an
+// ordinary HTTP error. All subsequent errors are sent as SSE events.
+type streamOutput struct {
+	w            http.ResponseWriter
+	mu           sync.Mutex
+	sent, closed bool
+	last         time.Time
+	anth         bool
+	expected     int
+	stop         context.CancelFunc
+}
+
+func newStreamOutput(ctx context.Context, w http.ResponseWriter, anth bool, n, interval int, abort context.CancelFunc) *streamOutput {
+	ctx, stop := context.WithCancel(ctx)
+	s := &streamOutput{w: w, anth: anth, expected: max(1, n), last: time.Now(), stop: stop}
+	if interval > 0 {
+		go func() {
+			gap := seconds(interval)
+			t := time.NewTimer(gap)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					s.mu.Lock()
+					if s.closed || ctx.Err() != nil {
+						s.mu.Unlock()
+						return
+					}
+					remaining := gap - time.Since(s.last)
+					if remaining <= 0 {
+						if !s.writeLocked([]byte(": keep-alive\n\n")) {
+							s.mu.Unlock()
+							abort()
+							return
+						}
+						remaining = gap
+					}
+					t.Reset(remaining)
+					s.mu.Unlock()
+				}
+			}
+		}()
+	}
+	return s
+}
+
+func (s *streamOutput) writeLocked(b []byte) bool {
+	if !s.sent {
+		s.w.Header().Set("Content-Type", "text/event-stream")
+		s.w.Header().Set("Cache-Control", "no-cache")
+		s.w.Header().Set("X-Accel-Buffering", "no")
+		s.w.WriteHeader(200)
+		s.sent = true
+	}
+	rc := http.NewResponseController(s.w)
+	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	_, err := s.w.Write(b)
+	if err == nil {
+		err = rc.Flush()
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	s.last = time.Now()
+	return err == nil
+}
+func (s *streamOutput) done() []byte {
+	if s.anth {
+		return []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}
+	return []byte("data: [DONE]\n\n")
+}
+func (s *streamOutput) finish(res *result) {
+	s.stop()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	res.sent = s.sent
+	if s.sent && res.p != nil && res.p.Status != 499 {
+		payload := obj{"error": obj{"message": res.p.Message, "code": res.p.Code, "type": "server_error"}}
+		prefix := "data: "
+		if s.anth {
+			prefix = "event: error\ndata: "
+			payload["type"] = "error"
+			object(payload["error"])["type"] = "api_error"
+		}
+		if s.writeLocked([]byte(prefix + string(encode(payload)) + "\n\n")) {
+			s.writeLocked(s.done())
+		}
+	}
+}
+
+func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, observe func(*problem)) (res result) {
+	anth := out.anth
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	frames := make(chan frame, 1)
@@ -75,56 +171,39 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, anth bool
 	}
 	timer := time.NewTimer(seconds(idle))
 	defer timer.Stop()
-	var beat <-chan time.Time
-	if c.Heartbeat > 0 {
-		t := time.NewTicker(seconds(c.Heartbeat))
-		defer t.Stop()
-		beat = t.C
-	}
-	rc := http.NewResponseController(w)
-	send := func(b []byte) bool {
-		if !res.sent {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
-			w.WriteHeader(200)
-			res.sent = true
+	defer func() { observe(res.p) }()
+	send := func(b []byte, terminal bool) bool {
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		res.sent = true
+		if terminal {
+			out.closed = true
+			out.stop()
 		}
-		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		_, e := w.Write(b)
-		if e == nil {
-			e = rc.Flush()
-		}
-		_ = rc.SetWriteDeadline(time.Time{})
-		if e != nil {
+		if !out.writeLocked(b) {
 			res.p = fail(499, "cancelled", "client disconnected")
 			return false
 		}
 		return true
 	}
-	done := []byte("data: [DONE]\n\n")
-	if anth {
-		done = []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-	}
-	defer func() {
-		observe(res.p)
-		if !res.sent || res.p == nil || res.p.Status == 499 {
-			return
-		}
-		payload := obj{"error": obj{"message": res.p.Message, "code": res.p.Code, "type": "server_error"}}
-		prefix := "data: "
-		if anth {
-			prefix = "event: error\ndata: "
-			payload["type"] = "error"
-			object(payload["error"])["type"] = "api_error"
-		}
-		if send([]byte(prefix + string(encode(payload)) + "\n\n")) {
-			send(done)
-		}
-	}()
+	done := out.done()
 	var tail string
-	last := time.Now()
-	finished := false
+	stopped := false
+	choices := make(map[int]bool)
+	complete := func() bool {
+		if anth {
+			return stopped
+		}
+		if len(choices) < out.expected {
+			return false
+		}
+		for _, finished := range choices {
+			if !finished {
+				return false
+			}
+		}
+		return true
+	}
 	res.usage = obj{}
 	for {
 		select {
@@ -134,31 +213,32 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, anth bool
 		case <-timer.C:
 			res.p = netProblem(context.DeadlineExceeded)
 			return
-		case <-beat:
-			if res.sent && time.Since(last) >= seconds(c.Heartbeat) {
-				if !send([]byte(": keep-alive\n\n")) {
-					return
-				}
-			}
 		case f, ok := <-frames:
 			if !ok || f.err != nil {
-				if !ok && finished {
-					send(done)
+				if ctx.Err() != nil {
+					res.p = netProblem(ctx.Err())
+					return
+				}
+				if !ok && complete() {
+					send(done, true)
 					return
 				}
 				res.p = fail(502, "incomplete_stream", "upstream stream ended prematurely")
 				return
 			}
 			timer.Reset(seconds(idle))
-			last = time.Now()
 			if len(f.data) == 0 {
-				if res.sent && !send(append(f.raw, '\n')) {
+				if res.sent && !send(append(f.raw, '\n'), false) {
 					return
 				}
 				continue
 			}
 			if string(f.data) == "[DONE]" {
-				send(done)
+				if !anth && (out.expected > 1 || len(choices) > 1) && !complete() {
+					res.p = fail(502, "incomplete_stream", "upstream choices incomplete")
+					return
+				}
+				send(done, true)
 				return
 			}
 			var m obj
@@ -190,18 +270,18 @@ func relay(ctx context.Context, w http.ResponseWriter, body io.Reader, anth bool
 					return
 				}
 			}
-			for _, choice := range list(m["choices"]) {
-				if object(choice)["finish_reason"] != nil {
-					finished = true
+			for i, raw := range list(m["choices"]) {
+				choice := object(raw)
+				if choice["index"] != nil {
+					i = int(number(choice["index"]))
 				}
+				choices[i] = choices[i] || choice["finish_reason"] != nil
 			}
 			if object(m["delta"])["stop_reason"] != nil {
-				finished = true
+				stopped = true
 			}
-			if !send(append(f.raw, '\n')) {
-				return
-			}
-			if anth && (m["type"] == "message_stop" || f.event == "message_stop") {
+			terminal := anth && (m["type"] == "message_stop" || f.event == "message_stop")
+			if !send(append(f.raw, '\n'), terminal) || terminal {
 				return
 			}
 		}

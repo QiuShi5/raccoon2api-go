@@ -105,6 +105,7 @@ type Config struct {
 	Aliases          map[string]string `json:"model_aliases"`
 	Concurrent       int               `json:"max_concurrent"`
 	GlobalConcurrent int               `json:"global_max_concurrent"`
+	ControlReserve   int               `json:"control_reserve"`
 	Hourly           int               `json:"hourly_limit"`
 	Busy             int               `json:"busy_wait_seconds"`
 	TTL              int               `json:"models_ttl_seconds"`
@@ -150,14 +151,17 @@ type Settings struct {
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
 		Enabled:          true,
-		GlobalConcurrent: 32,
-		Images:           true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
+		GlobalConcurrent: 32, ControlReserve: 4,
+		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
 	}}
 }
 func (s Settings) validate() error {
 	c := s.Config
 	if min(c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
 		return errors.New("request limits must be non-negative integers")
+	}
+	if c.ControlReserve < 0 || c.ControlReserve > 1000 {
+		return errors.New("control_reserve must be an integer from 0 to 1000")
 	}
 	if c.GlobalConcurrent < 1 || c.GlobalConcurrent > 1000 || c.Concurrent < 1 || c.Concurrent > 1000 {
 		return errors.New("global_max_concurrent and max_concurrent must be integers from 1 to 1000")
@@ -232,7 +236,7 @@ type Account struct {
 	Claim      string   `json:"checkin_status,omitempty"`
 }
 
-// All mutable account fields are protected by gateway.mu. Slow operations never hold it.
+// gateway.mu protects mutable account state. Network traffic and budget syncs run outside it.
 type account struct {
 	// Immutable identity also available when there is no lock on the mutable snapshot.
 	UID string
@@ -247,7 +251,10 @@ type account struct {
 	confirmed                     string // digest of the IAM token confirmed for this session
 	alertAt                       time.Time
 	storageError                  bool
-	active                        int
+	imagePending                  float64
+	imageReservations             int
+	imageVersion                  uint64
+	active, controls              int
 	catalogFinished               time.Time
 	catalogErr                    *problem
 }
@@ -256,10 +263,19 @@ type affinity struct {
 	until time.Time
 }
 type gateway struct {
+	budgetMu                                               sync.Mutex // always before mu, serializes the journal and review checkpoints
+	queueMu                                                sync.Mutex
+	budgetQueue                                            []*reservation
+	flushing                                               bool
+	checkpointPending                                      bool // budgetMu: retry cleanup after a committed snapshot
+	usageIndex                                             *accountIndex
+	risks                                                  []obj
+	currentRisks                                           int
 	limits                                                 map[string]*counter
 	auditMu                                                sync.Mutex
 	budgetError, auditError                                bool
-	active                                                 int
+	active, controls                                       int
+	capacityChanged                                        chan struct{}
 	outbound                                               map[*permit]struct{}
 	mu                                                     sync.Mutex
 	dir, origin, llm, auth, points, points2, key, password string
@@ -310,6 +326,9 @@ func newGateway(dir string) (*gateway, error) {
 	}
 	settings := filepath.Join(dir, "settings.json")
 	if b, e := os.ReadFile(settings); e == nil {
+		// Existing installations keep their original aggregate outbound cap
+		// until the administrator explicitly opts in to extra control slots.
+		g.cfg.Config.ControlReserve = 0
 		if e = decode(b, &g.cfg); e != nil {
 			return nil, e
 		}
@@ -324,16 +343,21 @@ func newGateway(dir string) (*gateway, error) {
 	if e := g.cfg.validate(); e != nil {
 		return nil, e
 	}
+	if err := g.recoverBindings(); err != nil {
+		return nil, err
+	}
 	if err := g.loadLimits(); err != nil {
 		return nil, err
 	}
 	if err := g.loadFeihuConfig(); err != nil {
-		log.Printf("load feihu config: %v", err)
+		g.feihuState().configErr = err
+		log.Printf("飞狐配置无效，已停止飞狐功能: %v", err)
 	}
 	entries, e := os.ReadDir(path)
 	if e != nil {
 		return nil, e
 	}
+	g.usageIndex = newAccountIndex(nil)
 	for _, f := range entries {
 		if !strings.HasSuffix(f.Name(), ".json") || f.Name() == "state.json" || f.Name() == "provider-catalog.json" {
 			continue
@@ -356,7 +380,10 @@ func newGateway(dir string) (*gateway, error) {
 		if err := g.putLocked(a); err != nil {
 			return nil, err
 		}
+		g.usageIndex.add(g.accounts[a.UID].Account)
 	}
+	g.usageIndex = nil
+	g.loadRiskHistory()
 	return g, nil
 }
 func (g *gateway) path(id string) string { return filepath.Join(g.dir, "raccoon", id+".json") }
@@ -399,6 +426,15 @@ func (g *gateway) saveLocked(a *account, d Account) error {
 	a.Account = d
 	return nil
 }
+func reservedAccountName(id string) bool {
+	stem, _, _ := strings.Cut(strings.ToUpper(id), ".")
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	return len(stem) == 4 && (stem[:3] == "COM" || stem[:3] == "LPT") && stem[3] >= '1' && stem[3] <= '9'
+}
+
 func (g *gateway) validateAccountLocked(d *Account) error {
 	if d.RPM < 0 || d.Daily < 0 {
 		return errors.New("invalid account request limits")
@@ -412,7 +448,7 @@ func (g *gateway) validateAccountLocked(d *Account) error {
 	if d.Concurrent < 0 || d.Concurrent > 1000 {
 		return errors.New("account max_concurrent must be from 0 to 1000")
 	}
-	if !validID.MatchString(d.UID) || !filepath.IsLocal(d.UID+".json") || strings.EqualFold(d.UID, "state") || strings.EqualFold(d.UID, "provider-catalog") || d.Access == "" || len(d.Access) > 16384 || strings.ContainsAny(d.Access, "\r\n") {
+	if !validID.MatchString(d.UID) || runtime.GOOS == "windows" && reservedAccountName(d.UID) || !filepath.IsLocal(d.UID+".json") || strings.EqualFold(d.UID, "state") || strings.EqualFold(d.UID, "provider-catalog") || d.Access == "" || len(d.Access) > 16384 || strings.ContainsAny(d.Access, "\r\n") {
 		return errors.New("invalid uid or access_token")
 	}
 	if d.UA == "" {
@@ -421,12 +457,21 @@ func (g *gateway) validateAccountLocked(d *Account) error {
 	if len(d.UA) > 256 || strings.IndexFunc(d.UA, func(r rune) bool { return r < 32 || r > 126 }) >= 0 || strings.TrimSpace(d.UA) == "" {
 		return errors.New("invalid user_agent")
 	}
-	for id, a := range g.accounts {
-		if runtime.GOOS == "windows" && id != d.UID && strings.EqualFold(id, d.UID) {
+	if idx := g.usageIndex; idx != nil {
+		if runtime.GOOS == "windows" && idx.conflicts("id", strings.ToLower(d.UID), d.UID) {
 			return errors.New("account filename already in use")
 		}
-		if id != d.UID && strings.EqualFold(strings.TrimSpace(d.UA), strings.TrimSpace(a.UA)) {
+		if idx.conflicts("ua", strings.ToLower(strings.TrimSpace(d.UA)), d.UID) {
 			return errors.New("user_agent already assigned")
+		}
+	} else {
+		for id, a := range g.accounts {
+			if runtime.GOOS == "windows" && id != d.UID && strings.EqualFold(id, d.UID) {
+				return errors.New("account filename already in use")
+			}
+			if id != d.UID && strings.EqualFold(strings.TrimSpace(d.UA), strings.TrimSpace(a.UA)) {
+				return errors.New("user_agent already assigned")
+			}
 		}
 	}
 	if d.Weight == 0 {
@@ -439,7 +484,9 @@ func (g *gateway) validateAccountLocked(d *Account) error {
 	if err := g.assignLocked(d); err != nil {
 		return err
 	}
-	if a := g.accounts[d.UID]; a != nil && (a.busy > 0 || a.active > 0) {
+	// Only route changes need to wait for outstanding requests. Credentials
+	// use versioned snapshots; an old refresh cannot overwrite a new login.
+	if a := g.accounts[d.UID]; a != nil && (a.busy > 0 || a.active > 0) && (a.Slot != d.Slot || a.UA != d.UA) {
 		return errors.New("account in use")
 	}
 	return nil
@@ -460,9 +507,8 @@ func (g *gateway) commitAccountLocked(d Account) error {
 		d.Reason = lock.Review
 		d.HeldAt = lock.Since
 	}
-	if a.Access != d.Access {
-		a.refreshed = time.Time{}
-	}
+	credentialsChanged := a.Access != d.Access || a.Refresh != d.Refresh || a.Office != d.Office
+	invalidate := credentialsChanged || a.UA != d.UA || a.Slot != d.Slot
 	restored := a.Hold == "login" && d.Hold == ""
 	if e := g.saveLocked(a, d); e != nil {
 		return e
@@ -470,23 +516,38 @@ func (g *gateway) commitAccountLocked(d Account) error {
 	if restored {
 		g.audit(obj{"event": "recovered", "account": a.UID, "code": "reauthorized"})
 	}
-	a.version++
-	a.catalogErr = nil
-	a.catalogFinished = time.Time{}
-	a.models = nil
-	a.fetched = time.Time{}
+	if credentialsChanged {
+		a.refreshed = time.Time{}
+		a.confirmed = ""
+	}
+	if invalidate {
+		a.version++
+		a.catalogErr = nil
+		a.catalogFinished = time.Time{}
+		a.models = nil
+		a.fetched = time.Time{}
+	}
 	g.accounts[d.UID] = a
 	return nil
 }
 func (g *gateway) assignLocked(a *Account) error {
-	counts := map[string]int{}
-	for id, x := range g.accounts {
-		if id != a.UID && !x.Disabled {
-			counts[x.Slot]++
-		}
-	}
 	if len(g.cfg.Slots) == 0 && a.Slot == "" {
 		return nil
+	}
+	counts := map[string]int{}
+	if g.usageIndex != nil {
+		for _, s := range g.cfg.Slots {
+			counts[s.ID] = g.usageIndex.slots[s.ID]
+		}
+		if old := g.accounts[a.UID]; old != nil && !old.Disabled {
+			counts[old.Slot]--
+		}
+	} else {
+		for id, x := range g.accounts {
+			if id != a.UID && !x.Disabled {
+				counts[x.Slot]++
+			}
+		}
 	}
 	best := ""
 	for _, p := range g.cfg.Slots {
