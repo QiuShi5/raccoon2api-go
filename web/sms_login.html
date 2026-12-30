@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>商汤小浣熊 · 独立短信登录</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%}
+body{background:#f5f7f9;color:#15262e;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{width:100%;max-width:420px;background:#fff;border:1px solid #e5eaee;border-radius:16px;padding:28px 26px;box-shadow:0 16px 40px rgba(16,42,50,.08)}
+h1{margin:0 0 6px;font-size:20px;font-weight:700}
+.sub{margin:0 0 20px;color:#4f636e;font-size:13px}
+label{display:block;margin:0 0 14px;color:#4f636e;font-size:12.5px;font-weight:600}
+input{display:block;width:100%;margin-top:6px;height:40px;padding:0 12px;border:1px solid #d3dce2;border-radius:8px;font:inherit;color:#15262e;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus{border-color:#0b8a6e;box-shadow:0 0 0 3px rgba(11,138,110,.12)}
+input:disabled{background:#f1f4f6;color:#7d8f98}
+.code-row{display:flex;gap:8px;margin-top:6px}
+.code-row input{margin-top:0;flex:1}
+button{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 14px;border:1px solid #d3dce2;border-radius:8px;background:#fff;color:#15262e;font:inherit;font-size:13.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
+button:hover:not(:disabled){border-color:#0b8a6e;color:#0b8a6e;background:#fbfefd}
+button.primary{width:100%;background:#0b8a6e;border-color:#0b8a6e;color:#fff;margin-top:4px}
+button.primary:hover:not(:disabled){background:#08735b;border-color:#08735b;color:#fff}
+button:disabled{opacity:.5;cursor:not-allowed}
+#smsStatus{min-height:20px;margin:14px 0 0;font-size:13px;color:#4f636e;word-break:break-word}
+#smsStatus[data-tone="ok"]{color:#0b8a6e;font-weight:600}
+#smsStatus[data-tone="err"]{color:#c53b35;font-weight:500}
+.foot{margin-top:16px;padding-top:12px;border-top:1px solid #eef2f4;font-size:12px;color:#7d8f98}
+</style>
+<div class="card">
+ <h1>商汤小浣熊 · 短信登录</h1>
+ <p class="sub">独立登录页与管理会话严格隔离，仅用于本次添加账号。登录成功后管理面板会自动刷新并查询可用积分。</p>
+ <label>中国大陆手机号（+86）
+  <input id="phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="tel" placeholder="请输入 11 位手机号">
+ </label>
+ <label>短信验证码
+  <div class="code-row">
+   <input id="smsCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 位短信验证码">
+   <button id="sendCode" type="button" disabled>加载中…</button>
+  </div>
+ </label>
+ <button id="doLogin" type="button" class="primary">登录并保存账号</button>
+ <div id="captcha-element"></div>
+ <p id="smsStatus"></p>
+ <div class="foot">仅用于登录本人获授权的账号。点击「获取验证码」后将触发阿里云安全验证（正常浏览器环境通常无感通过，必要时弹出滑块/拼图）。</div>
+</div>
+<script>
+(function(){
+ const ticket=new URLSearchParams(location.search).get('t')||''
+ const phoneInput=document.getElementById('phone')
+ const smsCodeInput=document.getElementById('smsCode')
+ const sendBtn=document.getElementById('sendCode')
+ const loginBtn=document.getElementById('doLogin')
+ const statusEl=document.getElementById('smsStatus')
+ let captchaReady=false,sending=false,loggingIn=false,done=false,cooldown=0,cooldownTimer=null
+
+ function setStatus(text,tone){
+  statusEl.textContent=text||''
+  if(tone)statusEl.setAttribute('data-tone',tone)
+  else statusEl.removeAttribute('data-tone')
+ }
+ function cleanPhone(){
+  const digits=String(phoneInput.value||'').replace(/\D/g,'').slice(0,11)
+  if(phoneInput.value!==digits)phoneInput.value=digits
+  return digits
+ }
+ function syncSendBtn(){
+  if(done){sendBtn.disabled=true;sendBtn.textContent='已完成';return}
+  if(!captchaReady){sendBtn.disabled=true;sendBtn.textContent='加载中…';return}
+  if(cooldown>0){sendBtn.disabled=true;sendBtn.textContent=cooldown+'s 后重试';return}
+  sendBtn.textContent=sending?'发送中…':'获取验证码'
+  sendBtn.disabled=sending||!/^1\d{10}$/.test(cleanPhone())
+ }
+ function startCooldown(sec){
+  clearInterval(cooldownTimer)
+  cooldown=sec
+  syncSendBtn()
+  cooldownTimer=setInterval(()=>{
+   cooldown--
+   if(cooldown<=0){clearInterval(cooldownTimer);cooldown=0}
+   syncSendBtn()
+  },1000)
+ }
+ async function submitSmsSend(captchaParam){
+  const phone=cleanPhone()
+  if(!/^1\d{10}$/.test(phone)){setStatus('请输入有效的 11 位手机号','err');return}
+  if(!ticket){setStatus('登录会话无效，请返回管理面板重新发起','err');return}
+  sending=true;syncSendBtn();setStatus('正在发送短信验证码…')
+  try{
+   const r=await fetch('/sms-login/send',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ticket,phone,captcha_param:captchaParam||''})
+   })
+   let data={};try{data=await r.json()}catch{}
+   if(r.ok&&data.ok){
+    setStatus('验证码已发送，5 分钟内有效，请查收短信。','ok')
+    startCooldown(60)
+    smsCodeInput.focus()
+   }else{
+    setStatus(data.error?.message||data.message||'短信发送失败，请重试','err')
+   }
+  }catch{
+   setStatus('网络请求失败，请检查连接后重试','err')
+  }finally{
+   sending=false;syncSendBtn()
+  }
+ }
+ async function submitLogin(){
+  if(done||loggingIn)return
+  const code=String(smsCodeInput.value||'').replace(/\D/g,'').slice(0,6)
+  smsCodeInput.value=code
+  if(!/^\d{6}$/.test(code)){setStatus('请输入 6 位短信验证码','err');smsCodeInput.focus();return}
+  loggingIn=true;loginBtn.disabled=true;setStatus('正在登录并保存账号…')
+  try{
+   const r=await fetch('/sms-login/verify',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ticket,sms_code:code})
+   })
+   let data={};try{data=await r.json()}catch{}
+   if(r.ok&&data.ok){
+    done=true
+    phoneInput.disabled=smsCodeInput.disabled=loginBtn.disabled=true
+    syncSendBtn()
+    setStatus('登录成功（账号 '+(data.uid||'')+'），管理面板将自动刷新并查询可用积分，可以关闭此页面。','ok')
+    setTimeout(()=>{try{window.close()}catch{}},1500)
+   }else{
+    setStatus(data.error?.message||data.message||'验证码不正确或已过期，请重试','err')
+   }
+  }catch{
+   setStatus('网络请求失败，请重试','err')
+  }finally{
+   loggingIn=false
+   if(!done)loginBtn.disabled=false
+  }
+ }
+
+ phoneInput.addEventListener('input',syncSendBtn)
+ smsCodeInput.addEventListener('keydown',ev=>{if(ev.key==='Enter'){ev.preventDefault();submitLogin()}})
+ loginBtn.addEventListener('click',submitLogin)
+
+ function initCaptcha(){
+  if(typeof window.initAliyunCaptcha!=='function'){
+   setStatus('阿里云验证组件加载失败，请检查网络或返回管理面板改用浏览器登录。','err')
+   sendBtn.textContent='加载失败'
+   return
+  }
+  try{
+   window.initAliyunCaptcha({
+    SceneId:'1pkmy0x3',prefix:'hk1r5l',mode:'popup',element:'#captcha-element',button:'#sendCode',language:'cn',
+    slideStyle:{width:320,height:40},
+    captchaVerifyCallback(captchaParam){
+     if(!captchaParam)return {captchaResult:false,bizResult:false}
+     submitSmsSend(captchaParam)
+     return {captchaResult:true,bizResult:true}
+    },
+    onBizResultCallback(){return null},
+    getInstance(){
+     captchaReady=true
+     syncSendBtn()
+     return null
+    }
+   })
+  }catch{
+   setStatus('验证组件初始化失败，请检查网络或返回管理面板改用浏览器登录。','err')
+   sendBtn.textContent='加载失败'
+  }
+ }
+
+ if(!ticket){
+  setStatus('登录会话无效，请返回管理面板重新打开。','err')
+  phoneInput.disabled=smsCodeInput.disabled=loginBtn.disabled=true
+  return
+ }
+ const script=document.createElement('script')
+ script.src='https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js'
+ script.onload=initCaptcha
+ script.onerror=()=>{
+  setStatus('阿里云验证组件加载失败，请检查网络或返回管理面板改用浏览器登录。','err')
+  sendBtn.textContent='加载失败'
+ }
+ document.head.appendChild(script)
+ phoneInput.focus()
+})()
+</script>
+</html>

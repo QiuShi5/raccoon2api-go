@@ -322,3 +322,236 @@ func TestInteractiveSMS(t *testing.T) {
 	}
 	check(t, request(g, "/admin/accounts/sms/login", m), 400)
 }
+func TestBatchDeleteAndDeleteDisabled(t *testing.T) {
+	g := localAccounts(t)
+	for _, acc := range []obj{
+		{"uid": "two", "access_token": "tok-2"},
+		{"uid": "three", "access_token": "tok-3", "disabled": true},
+		{"uid": "four", "access_token": "tok-4", "disabled": true},
+		{"uid": "five", "access_token": "tok-5", "disabled": true},
+		{"uid": "six", "access_token": "tok-6"},
+	} {
+		check(t, request(g, "/admin/accounts/import", acc), 200)
+	}
+
+	// Unknown UID in batch delete rejects before deleting anything.
+	check(t, request(g, "/admin/accounts/delete", obj{"uids": []string{"two", "missing"}}), 400)
+	if g.accounts["two"] == nil {
+		t.Fatal("deleted account despite unknown uid in batch")
+	}
+
+	// Bind activity_uid to "three" (disabled) and mark "two" (enabled) busy.
+	check(t, request(g, "/admin/settings", obj{"activity_uid": "three"}), 200)
+	g.mu.Lock()
+	g.accounts["two"].busy = 1
+	g.mu.Unlock()
+
+	// Single delete of busy account still returns HTTP 400.
+	check(t, request(g, "/admin/accounts/delete", obj{"uid": "two"}), 400)
+
+	// Batch delete with one busy and one deletable deletes the deletable one and reports partial result.
+	res := decoded(t, request(g, "/admin/accounts/delete", obj{"uids": []string{"two", "six"}}))
+	if res["ok"] != false || str(res["deleted"]) != "1" || str(res["failed"]) != "1" || len(list(res["results"])) != 2 {
+		t.Fatalf("unexpected partial batch delete response: %v", res)
+	}
+	if g.accounts["six"] != nil || g.accounts["two"] == nil {
+		t.Fatal("partial batch delete mutated wrong accounts")
+	}
+	if _, err := os.Stat(g.path("six")); !os.IsNotExist(err) {
+		t.Fatal("deleted account file still exists")
+	}
+
+	// Clear busy flag and delete remaining selected accounts cleanly.
+	g.mu.Lock()
+	g.accounts["two"].busy = 0
+	g.mu.Unlock()
+	res = decoded(t, request(g, "/admin/accounts/delete", obj{"uids": []string{"two", "five"}}))
+	if res["ok"] != true || str(res["deleted"]) != "2" || str(res["failed"]) != "0" {
+		t.Fatalf("unexpected full batch delete response: %v", res)
+	}
+	if g.accounts["two"] != nil || g.accounts["five"] != nil {
+		t.Fatal("batch delete left accounts behind")
+	}
+
+	// One-click delete disabled: "four" deleted, "three" blocked by activity_uid, "one" (enabled) untouched.
+	res = decoded(t, request(g, "/admin/accounts/delete-disabled", obj{}))
+	if res["ok"] != false || str(res["deleted"]) != "1" || str(res["failed"]) != "1" {
+		t.Fatalf("unexpected delete-disabled partial response: %v", res)
+	}
+	if g.accounts["four"] != nil || g.accounts["three"] == nil || g.accounts["one"] == nil {
+		t.Fatal("delete-disabled mutated wrong accounts")
+	}
+
+	// Unbind activity_uid, then delete-disabled removes "three" cleanly and leaves "one".
+	check(t, request(g, "/admin/settings", obj{"activity_uid": ""}), 200)
+	res = decoded(t, request(g, "/admin/accounts/delete-disabled", obj{}))
+	if res["ok"] != true || str(res["deleted"]) != "1" || str(res["failed"]) != "0" {
+		t.Fatalf("unexpected delete-disabled response: %v", res)
+	}
+	if g.accounts["three"] != nil || g.accounts["one"] == nil {
+		t.Fatal("delete-disabled left disabled account or deleted enabled account")
+	}
+
+	// Calling delete-disabled when none are disabled is a clean no-op.
+	res = decoded(t, request(g, "/admin/accounts/delete-disabled", obj{}))
+	if res["ok"] != true || str(res["deleted"]) != "0" || str(res["failed"]) != "0" || len(list(res["results"])) != 0 {
+		t.Fatalf("unexpected empty delete-disabled response: %v", res)
+	}
+
+	// Verify persistence across reload.
+	next, err := newGateway(g.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.all()) != 1 || next.accounts["one"] == nil {
+		t.Fatalf("unexpected persisted accounts after deletion: %d", len(next.all()))
+	}
+}
+func TestCaptchaSandboxHeadersAndPostMessage(t *testing.T) {
+	g := localAccounts(t)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/captcha.html?embed=1", nil))
+	body := check(t, w, 200)
+	csp := w.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"sandbox allow-scripts", "frame-ancestors 'self'", "font-src data: https://*.alicdn.com https://*.aliyuncs.com"} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("captcha CSP missing %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "allow-same-origin") {
+		t.Fatalf("captcha CSP must not allow-same-origin: %s", csp)
+	}
+	if strings.Contains(body, "parent.postMessage({kind:'sms-captcha',param},location.origin)") {
+		t.Fatal("captcha.html still posts to opaque sandbox location.origin")
+	}
+	if !strings.Contains(body, "location.origin!=='null'") {
+		t.Fatal("captcha.html missing opaque-origin postMessage guard")
+	}
+	check(t, request(g, "/admin/settings", obj{"outbound_stopped": true}), 200)
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/captcha.html", nil))
+	check(t, w, 503)
+}
+func TestIsolatedSMSLoginPage(t *testing.T) {
+	var calls atomic.Int32
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		var m obj
+		_ = decode(b, &m)
+		switch r.URL.Path {
+		case "/api/web/auth/v1/send_sms":
+			if m["captcha_param"] != "aliyun-cap" || m["nation_code"] != "86" {
+				t.Errorf("unexpected send_sms payload: %v", m)
+			}
+			fmt.Fprint(w, `{"code":0}`)
+		case "/api/web/auth/v1/login_with_sms":
+			if m["sms_code"] != "123456" {
+				t.Errorf("unexpected sms_code: %v", m)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"uid":"sms-page-user","access_token":"sp-at","refresh_token":"sp-rt"}}`)
+		default:
+			t.Errorf("unexpected upstream path: %s", r.URL.Path)
+		}
+	})
+
+	// Starting an isolated SMS page requires admin auth.
+	unauth := httptest.NewRecorder()
+	g.ServeHTTP(unauth, httptest.NewRequest("POST", "/admin/accounts/sms/page/start", strings.NewReader(`{}`)))
+	check(t, unauth, 401)
+
+	start := decoded(t, request(g, "/admin/accounts/sms/page/start", obj{}))
+	id := str(start["session_id"])
+	if len(id) != 64 || str(start["login_url"]) != "/sms-login?t="+id {
+		t.Fatalf("unexpected start response: %v", start)
+	}
+
+	// Missing or invalid ticket returns 400 and does not load captcha script.
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/sms-login?t=invalid", nil))
+	if body := check(t, w, 400); strings.Contains(body, "AliyunCaptcha.js") {
+		t.Fatal("invalid ticket served captcha script")
+	}
+
+	// Malformed Host header is rejected before building CSP.
+	badHost := httptest.NewRequest("GET", "/sms-login?t="+id, nil)
+	badHost.Host = "evil.com; script-src *"
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, badHost)
+	check(t, w, 400)
+
+	// Valid ticket serves standalone page with strict path-scoped connect-src CSP isolating /admin/*.
+	req := httptest.NewRequest("GET", "/sms-login?t="+id, nil)
+	req.Host = "192.168.1.10:8788"
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, req)
+	page := check(t, w, 200)
+	if !strings.Contains(page, "initAliyunCaptcha") || w.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" || w.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatal("missing standalone SMS page or isolation headers")
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"connect-src http://192.168.1.10:8788/sms-login/ https://192.168.1.10:8788/sms-login/",
+		"form-action 'none'",
+		"frame-src 'none'",
+		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Fatalf("sms-login CSP missing %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "connect-src 'self'") || strings.Contains(csp, "/admin") {
+		t.Fatalf("sms-login CSP must not allow /admin access: %s", csp)
+	}
+
+	postPublic := func(path string, body obj) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, bytes.NewReader(encode(body)))
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Reject bad ticket or missing captcha_param without calling upstream.
+	check(t, postPublic("/sms-login/send", obj{"ticket": "wrong", "phone": "13800138000", "captcha_param": "aliyun-cap"}), 400)
+	check(t, postPublic("/sms-login/send", obj{"ticket": id, "phone": "13800138000", "captcha_param": ""}), 400)
+	if calls.Load() != 0 {
+		t.Fatalf("unexpected upstream calls: %d", calls.Load())
+	}
+
+	// Send SMS succeeds, updates poll state to "sent", and throttles duplicate send within 60s.
+	check(t, postPublic("/sms-login/send", obj{"ticket": id, "phone": "13800138000", "captcha_param": "aliyun-cap"}), 200)
+	poll := decoded(t, request(g, "/admin/accounts/sms/page/poll", obj{"session_id": id}))
+	if poll["status"] != "sent" {
+		t.Fatalf("expected poll status sent, got %v", poll)
+	}
+	check(t, postPublic("/sms-login/send", obj{"ticket": id, "phone": "13800138000", "captcha_param": "aliyun-cap"}), 400)
+
+	// Verify SMS code logs in, saves account, and completes session without leaking tokens.
+	res := decoded(t, postPublic("/sms-login/verify", obj{"ticket": id, "sms_code": "123456"}))
+	if res["status"] != "complete" || res["uid"] != "sms-page-user" || strings.Contains(string(encode(res)), "sp-at") {
+		t.Fatalf("unexpected verify response: %v", res)
+	}
+	if g.accounts["sms-page-user"] == nil || g.accounts["sms-page-user"].Access != "sp-at" || calls.Load() != 2 {
+		t.Fatal("account not saved from isolated SMS login")
+	}
+
+	// Admin poll observes completion and cleans up the ticket.
+	poll = decoded(t, request(g, "/admin/accounts/sms/page/poll", obj{"session_id": id}))
+	if poll["status"] != "complete" || poll["uid"] != "sms-page-user" {
+		t.Fatalf("expected complete poll, got %v", poll)
+	}
+	check(t, request(g, "/admin/accounts/sms/page/poll", obj{"session_id": id}), 400)
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/sms-login?t="+id, nil))
+	check(t, w, 400)
+
+	// Outbound stop blocks starting and accessing the isolated SMS page.
+	check(t, request(g, "/admin/settings", obj{"outbound_stopped": true}), 200)
+	check(t, request(g, "/admin/accounts/sms/page/start", obj{}), 503)
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/sms-login?t="+id, nil))
+	check(t, w, 503)
+	check(t, postPublic("/sms-login/send", obj{"ticket": id, "phone": "13800138000", "captcha_param": "x"}), 503)
+	check(t, postPublic("/sms-login/verify", obj{"ticket": id, "sms_code": "123456"}), 503)
+}

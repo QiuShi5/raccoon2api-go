@@ -15,4 +15,7 @@ var (
 
 	//go:embed captcha.html
 	CaptchaPage []byte
+
+	//go:embed sms_login.html
+	SMSLoginPage []byte
 )

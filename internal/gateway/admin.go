@@ -297,7 +297,10 @@ func (g *gateway) change(action string, a *account, m obj) error {
 		d.Until = 0
 		d.Failures = 0
 		d.Reason = ""
-	case "delete":
+	case "delete", "delete-disabled":
+		if action == "delete-disabled" && !a.Disabled {
+			return errors.New("账号已启用，已跳过删除")
+		}
 		if g.cfg.Config.ActivityUID == a.UID {
 			return errors.New("请先关闭该账号的活动自动检查")
 		}
@@ -423,8 +426,12 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 		return g.state(), nil
 	case "accounts/qr/start", "accounts/qr/poll", "accounts/sms/send", "accounts/sms/login":
 		return g.interactive(ctx, path, m)
+	case "accounts/sms/page/start", "accounts/sms/page/poll":
+		return g.smsPageAdmin(path, m)
 	case "accounts/oauth/start", "accounts/oauth/poll", "accounts/oauth/callback", "accounts/oauth/cancel":
 		return g.authorization(ctx, path, m)
+	case "accounts/delete-disabled":
+		return g.deleteDisabled()
 	case "models/refresh":
 		v, p := g.models(ctx, true)
 		if p != nil {
@@ -463,9 +470,36 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	}
 	return g.runSelected(ctx, action, m, selected)
 }
+func (g *gateway) deleteDisabled() (obj, error) {
+	var targets []*account
+	for _, a := range g.all() {
+		g.mu.Lock()
+		disabled := g.accounts[a.UID] == a && a.Disabled
+		g.mu.Unlock()
+		if disabled {
+			targets = append(targets, a)
+		}
+	}
+	rows := make([]obj, 0, len(targets))
+	deleted, failed := 0, 0
+	for _, a := range targets {
+		row := obj{"uid": a.UID, "ok": true}
+		if err := g.change("delete-disabled", a, nil); err != nil {
+			row["ok"] = false
+			row["error"] = err.Error()
+			failed++
+		} else {
+			deleted++
+		}
+		rows = append(rows, row)
+	}
+	return obj{"ok": failed == 0, "deleted": deleted, "failed": failed, "results": rows}, nil
+}
 func (g *gateway) runSelected(ctx context.Context, action string, m obj, selected []*account) (obj, error) {
 	rows := []obj{}
 	success := true
+	deleted, failed := 0, 0
+	batchDelete := action == "delete" && len(selected) > 1
 	for _, a := range selected {
 		row := obj{"uid": a.UID, "ok": true}
 		var p *problem
@@ -485,7 +519,18 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 			row["data"], p = g.checkin(ctx, a)
 		default:
 			if err := g.change(action, a, m); err != nil {
+				if batchDelete {
+					row["ok"] = false
+					row["error"] = err.Error()
+					success = false
+					failed++
+					rows = append(rows, row)
+					continue
+				}
 				return nil, err
+			}
+			if action == "delete" {
+				deleted++
 			}
 		}
 		if p != nil {
@@ -505,6 +550,10 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 		rows = append(rows, row)
 	}
 	out := obj{"ok": success, "results": rows}
+	if action == "delete" {
+		out["deleted"] = deleted
+		out["failed"] = failed
+	}
 	if len(rows) == 1 {
 		maps.Copy(out, rows[0])
 	}

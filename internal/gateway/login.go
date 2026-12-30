@@ -469,3 +469,161 @@ func (g *gateway) interactive(ctx context.Context, path string, m obj) (obj, err
 	}
 	return obj{"ok": true, "status": status, "uid": uid}, nil
 }
+
+func (g *gateway) smsPageAdmin(path string, m obj) (obj, error) {
+	if strings.HasSuffix(path, "/start") {
+		if g.config().Stop {
+			return nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
+		}
+		s := &login{kind: "sms_page", slot: str(m["slot_id"]), status: "pending", expires: time.Now().Add(10 * time.Minute)}
+		if _, err := g.loginRoute(s); err != nil {
+			return nil, err
+		}
+		id := nonce(32)
+		g.mu.Lock()
+		g.gcLoginLocked()
+		g.oauth[id] = s
+		g.mu.Unlock()
+		return obj{"ok": true, "session_id": id, "login_url": "/sms-login?t=" + id, "expires_in": 600}, nil
+	}
+	id := str(m["session_id"])
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gcLoginLocked()
+	s := g.oauth[id]
+	if s == nil || s.kind != "sms_page" {
+		return nil, errors.New("登录已过期，请重试")
+	}
+	out := obj{"ok": true, "status": s.status, "uid": s.uid}
+	if s.status == "complete" {
+		delete(g.oauth, id)
+	}
+	return out, nil
+}
+
+func (g *gateway) hasActiveSMSPage(ticket string) bool {
+	if ticket == "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gcLoginLocked()
+	s := g.oauth[ticket]
+	return s != nil && s.kind == "sms_page" && s.status != "complete"
+}
+
+func (g *gateway) smsPageSend(ctx context.Context, m obj) (obj, error) {
+	if g.config().Stop {
+		return nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
+	}
+	id := str(m["ticket"])
+	phone := str(m["phone"])
+	captcha := str(m["captcha_param"])
+	if !mobile.MatchString(phone) || captcha == "" || len(captcha) > 65536 {
+		return nil, errors.New("请填写 11 位手机号并完成安全验证")
+	}
+	g.mu.Lock()
+	g.gcLoginLocked()
+	s := g.oauth[id]
+	if s == nil || s.kind != "sms_page" || s.status == "complete" {
+		g.mu.Unlock()
+		return nil, errors.New("登录会话已过期或已完成，请返回管理面板重新发起")
+	}
+	if s.status == "working" {
+		g.mu.Unlock()
+		return nil, errors.New("正在处理请求，请稍候")
+	}
+	key := digest(phone)
+	if _, ok := g.smsSent[key]; ok {
+		g.mu.Unlock()
+		return nil, errors.New("请等待 60 秒再发送")
+	}
+	g.smsSent[key] = time.Now()
+	s.status = "working"
+	g.mu.Unlock()
+
+	rt, err := g.loginRoute(s)
+	if err == nil {
+		_, p := g.jsonCall(ctx, rt, g.auth+"/send_sms", obj{"phone": phoneField(phone), "nation_code": "86", "captcha_param": captcha})
+		if p != nil {
+			if p.Status == 429 || p.Local {
+				err = p
+			} else {
+				err = errors.New("短信发送失败，请稍后重试")
+			}
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		if s.phone != "" {
+			s.status = "sent"
+		} else {
+			s.status = "pending"
+		}
+		return nil, err
+	}
+	s.phone = phone
+	s.status = "sent"
+	return obj{"ok": true}, nil
+}
+
+func (g *gateway) smsPageVerify(ctx context.Context, m obj) (obj, error) {
+	if g.config().Stop {
+		return nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
+	}
+	id := str(m["ticket"])
+	code := str(m["sms_code"])
+	if !smsCode.MatchString(code) {
+		return nil, errors.New("请填写 6 位验证码")
+	}
+	g.mu.Lock()
+	g.gcLoginLocked()
+	s := g.oauth[id]
+	if s == nil || s.kind != "sms_page" || s.status == "complete" {
+		g.mu.Unlock()
+		return nil, errors.New("登录会话已过期或已完成，请返回管理面板重新发起")
+	}
+	if s.phone == "" {
+		g.mu.Unlock()
+		return nil, errors.New("请先获取短信验证码")
+	}
+	if s.status == "working" {
+		g.mu.Unlock()
+		return nil, errors.New("正在登录，请稍候")
+	}
+	s.status = "working"
+	s.attempts++
+	phone := s.phone
+	g.mu.Unlock()
+
+	rt, err := g.loginRoute(s)
+	var data obj
+	if err == nil {
+		var p *problem
+		data, p = g.jsonCall(ctx, rt, g.auth+"/login_with_sms", obj{"phone": phoneField(phone), "nation_code": "86", "sms_code": code})
+		if p != nil {
+			if p.Status == 429 || p.Local {
+				err = p
+			} else {
+				err = errors.New("短信登录失败，请核对验证码或重新发送")
+			}
+		}
+	}
+	uid := ""
+	if err == nil {
+		uid, err = g.saveLogin(ctx, rt, data)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		s.status = "sent"
+		if s.attempts >= 5 {
+			delete(g.oauth, id)
+		}
+		return nil, err
+	}
+	s.uid = uid
+	s.status = "complete"
+	return obj{"ok": true, "status": "complete", "uid": uid}, nil
+}

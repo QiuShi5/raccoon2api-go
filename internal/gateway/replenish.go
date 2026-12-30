@@ -623,6 +623,15 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 	if err != nil {
 		return "", "", err
 	}
+	if savedUID != "" && !g.config().Stop {
+		g.mu.Lock()
+		a := g.accounts[savedUID]
+		g.mu.Unlock()
+		if a != nil {
+			onPhase("正在查询账号 " + savedUID + " 可用积分…")
+			_, _ = g.balance(ctx, a)
+		}
+	}
 	return savedUID, usedMasked, nil
 }
 

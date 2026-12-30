@@ -245,6 +245,10 @@ func TestFeihuReplenishFlowAndPhoneSwitch(t *testing.T) {
 			fmt.Fprint(w, `{"code":0,"data":{"id":"feihu-user-1","name":"自动补号"}}`)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/balance") {
+			fmt.Fprint(w, `{"code":0,"data":{"available_points":250}}`)
+			return
+		}
 		http.NotFound(w, r)
 	})
 
@@ -292,6 +296,9 @@ func TestFeihuReplenishFlowAndPhoneSwitch(t *testing.T) {
 
 	if g.accounts["feihu-user-1"] == nil || g.accounts["feihu-user-1"].Access != "feihu-at" {
 		t.Fatal("account was not saved after SMS login")
+	}
+	if number(g.accounts["feihu-user-1"].Balance["available_points"]) != 250 || g.accounts["feihu-user-1"].CreditAt == 0 {
+		t.Fatalf("expected balance queried after replenish, got %+v credit_at=%d", g.accounts["feihu-user-1"].Balance, g.accounts["feihu-user-1"].CreditAt)
 	}
 	// FH-1 failed daily limit -> released. FH-2 succeeded -> released at end too.
 	if len(releasedOrders) != 2 || releasedOrders[0] != "FH-1" || releasedOrders[1] != "FH-2" {

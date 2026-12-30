@@ -160,6 +160,8 @@ dialog::backdrop{background:rgba(12,30,38,.45);backdrop-filter:blur(2px)}
 .method{padding:0 0 8px}
 .method p{color:var(--text-2);font-size:13px}
 .method iframe{width:100%;height:300px;border:1px solid var(--border);border-radius:8px;margin:10px 0;background:#fff}
+.method iframe.sms-captcha-frame{height:58px;border:0;border-radius:8px;margin:6px 0 8px;background:transparent;transition:height .18s ease}
+.method iframe.sms-captcha-frame.expanded{height:380px;border:1px solid var(--border);background:#fff}
 .method svg{display:block;margin:14px auto;padding:12px;border:1px solid var(--border);border-radius:12px;background:#fff}
 .method .bar{margin:12px 0}
 .summary{padding:12px 14px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;margin:14px 0;max-height:220px;overflow:auto;font:12.5px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -335,6 +337,7 @@ $('close').append(icon('close'))
 $('reload').append(icon('refresh'))
 
 let state,tab=0,timer,settingsDirty=false,setMode='form'
+const creditPending=new Set()
 let accountFilter={q:'',status:'all'},modelFilter={q:'',vis:'all'},usageFilter={q:'',status:'all',limit:200}
 
 function notice(msg,type='ok'){
@@ -444,8 +447,28 @@ function fmtDur(s){
  if(s<3600)return Math.floor(s/60)+'m'+(s%60?s%60+'s':'')
  return Math.floor(s/3600)+'h'+(Math.floor(s%3600/60)?Math.floor(s%3600/60)+'m':'')
 }
+async function copyToClipboard(text){
+ const value=String(text??'')
+ if(window.isSecureContext&&navigator.clipboard?.writeText){
+  try{await navigator.clipboard.writeText(value);return}catch{}
+ }
+ const host=$('modal')?.open?$('modal'):document.body
+ const ta=document.createElement('textarea')
+ ta.value=value
+ ta.setAttribute('readonly','')
+ ta.style.cssText='position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0'
+ host.append(ta)
+ try{
+  ta.focus({preventScroll:true})
+  ta.select()
+  ta.setSelectionRange(0,value.length)
+  if(!document.execCommand('copy'))throw Error('浏览器限制自动复制，请手动复制')
+ }finally{
+  ta.remove()
+ }
+}
 function copyText(text,label){
- return navigator.clipboard.writeText(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
+ return copyToClipboard(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
 }
 
 function limitField(container,title,value,min){
@@ -1211,6 +1234,7 @@ async function renderActivity(v){
  v.append(status)
 }
 function balanceText(x){
+ if(creditPending.has(x.uid))return badge('查询中…','amber')
  if(x.balance?.available_points==null)return '未查询'
  const stale=!x.credit_at||Date.now()/1000-x.credit_at>3600
  const b=node('span',Number(x.balance.available_points).toLocaleString()+(stale?' · 过期':''))
@@ -1263,8 +1287,9 @@ async function render(){
   let visibleRows=[]
   const updateBatch=()=>{
    batchCount.textContent='已选 '+chosen.size+' 项'
-   selAll.checked=chosen.size>0&&chosen.size===visibleRows.length
-   selAll.indeterminate=chosen.size>0&&chosen.size<visibleRows.length
+   const visibleChosen=visibleRows.filter(x=>chosen.has(x.uid)).length
+   selAll.checked=visibleRows.length>0&&visibleChosen===visibleRows.length
+   selAll.indeterminate=visibleChosen>0&&visibleChosen<visibleRows.length
   }
   const batchAct=(label,enabled)=>btn(label,async()=>{
    if(!chosen.size)throw Error('请先勾选需要操作的账号')
@@ -1272,7 +1297,28 @@ async function render(){
    await load()
    if(!x.ok)inspect('批量操作结果',x);else notice('已'+(enabled?'启用':'停用')+' '+chosen.size+' 个账号')
   },'sm')
-  batchBar.append(selAll,batchCount,btn('建任务',()=>newJob([...chosen]),'sm'),batchAct('批量启用',true),batchAct('批量停用',false))
+  const batchDel=btn('批量删除',async()=>{
+   const ids=[...chosen]
+   if(!ids.length)throw Error('请先勾选需要删除的账号')
+   if(!confirm('确认删除已选的 '+ids.length+' 个账号？此操作不可撤销。'))return
+   const x=await api('accounts/delete',{uids:ids})
+   await load()
+   if(!x.ok)inspect('批量删除结果',x)
+   else notice('已删除 '+(x.deleted??ids.length)+' 个账号')
+  },'sm danger')
+  const disabledCount=a.filter(x=>x.disabled).length
+  const delDisabled=btn(disabledCount?'删除停用账号 ('+disabledCount+')':'删除停用账号',async()=>{
+   if(!disabledCount)throw Error('当前没有已停用的账号')
+   if(!confirm('确认一键删除全部 '+disabledCount+' 个已停用账号？此操作不可撤销。'))return
+   const x=await api('accounts/delete-disabled',{})
+   await load()
+   if(!x.ok)inspect('删除停用账号结果',x)
+   else if(!x.deleted)notice('当前没有已停用的账号')
+   else notice('已删除 '+x.deleted+' 个停用账号')
+  },'sm danger')
+  delDisabled.disabled=!disabledCount
+  if(!disabledCount)delDisabled.title='当前没有已停用的账号'
+  batchBar.append(selAll,batchCount,btn('建任务',()=>newJob([...chosen]),'sm'),batchAct('批量启用',true),batchAct('批量停用',false),batchDel,delDisabled)
   head.append(batchBar)
 
   const tb=node('div',null,'toolbar')
@@ -1308,7 +1354,13 @@ async function render(){
     ops.append(
      btn('管理',()=>edit(x),'sm'),
      btn('积分',()=>showBills(x),'sm'),
-     btn(x.disabled?'启用':'停用',()=>change('accounts/'+(x.disabled?'enable':'disable'),{uid:x.uid}),x.disabled?'sm':'sm danger')
+     btn(x.disabled?'启用':'停用',()=>change('accounts/'+(x.disabled?'enable':'disable'),{uid:x.uid}),'sm'),
+     btn('删除',async()=>{
+      if(!confirm('确认删除账号 '+(x.nickname||x.uid)+'（'+x.uid+'）？此操作不可撤销。'))return
+      await api('accounts/delete',{uid:x.uid})
+      await load()
+      notice('已删除账号 '+(x.nickname||x.uid))
+     },'sm danger')
     )
     return [cb,nameCell,accountStatus(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })

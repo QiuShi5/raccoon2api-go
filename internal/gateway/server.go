@@ -8,12 +8,23 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"raccoon2api-go/web"
 )
+
+var validCSPHost = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
+
+func smsLoginCSP(host string) (string, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" || !validCSPHost.MatchString(host) {
+		return "", false
+	}
+	return "default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; font-src data: https://*.alicdn.com https://*.aliyuncs.com; img-src data: blob: https://*.alicdn.com https://*.aliyuncs.com; connect-src http://" + host + "/sms-login/ https://" + host + "/sms-login/ https://*.alicdn.com https://*.aliyuncs.com; form-action 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'", true
+}
 
 func base(k, d string) string {
 	if s := strings.TrimSpace(os.Getenv(k)); s != "" {
@@ -200,9 +211,55 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// The verification widget must never execute in the admin document.
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com; img-src data: blob: https://*.alicdn.com https://*.aliyuncs.com; connect-src https://*.alicdn.com https://*.aliyuncs.com; frame-ancestors 'self'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; font-src data: https://*.alicdn.com https://*.aliyuncs.com; img-src data: blob: https://*.alicdn.com https://*.aliyuncs.com; connect-src https://*.alicdn.com https://*.aliyuncs.com; frame-ancestors 'self'; base-uri 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(web.CaptchaPage)
+		return
+	case path == "/sms-login" && r.Method == "GET":
+		if g.config().Stop {
+			http.Error(w, "Outbound stopped", 503)
+			return
+		}
+		csp, ok := smsLoginCSP(r.Host)
+		if !ok {
+			http.Error(w, "Invalid Host header", 400)
+			return
+		}
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if !g.hasActiveSMSPage(r.URL.Query().Get("t")) {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录会话已过期</title><body style="font:14px/1.6 system-ui,-apple-system,sans-serif;padding:48px 20px;text-align:center;color:#15262e;background:#f5f7f9"><div style="max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5eaee;border-radius:14px;padding:28px 24px"><h2 style="margin:0 0 8px;font-size:18px">登录会话已过期或无效</h2><p style="margin:0;color:#4f636e">请返回管理面板重新打开独立短信登录页。</p></div></body></html>`))
+			return
+		}
+		w.Header().Set("Content-Security-Policy", csp)
+		_, _ = w.Write(web.SMSLoginPage)
+		return
+	case (path == "/sms-login/send" || path == "/sms-login/verify") && r.Method == "POST":
+		m, p := readObj(w, r, 1<<20)
+		if p != nil {
+			writeProblem(w, p, false)
+			return
+		}
+		var (
+			v   obj
+			err error
+		)
+		if path == "/sms-login/send" {
+			v, err = g.smsPageSend(r.Context(), m)
+		} else {
+			v, err = g.smsPageVerify(r.Context(), m)
+		}
+		if err != nil {
+			if prob, ok := err.(*problem); ok {
+				writeProblem(w, prob, false)
+			} else {
+				writeProblem(w, fail(400, "sms_login", err.Error()), false)
+			}
+			return
+		}
+		writeJSON(w, 200, v)
 		return
 	case path == "/health" && r.Method == "GET":
 		writeJSON(w, 200, obj{"ok": true, "enabled": g.config().Enabled, "outbound_stopped": g.config().Stop})
