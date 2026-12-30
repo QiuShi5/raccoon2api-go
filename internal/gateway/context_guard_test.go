@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestProactiveContextCompactionGuard(t *testing.T) {
@@ -71,7 +72,7 @@ func TestProactiveContextCompactionGuard(t *testing.T) {
 		t.Fatalf("proactive guard must not penalize account: %+v", a.Account)
 	}
 
-	// Turn 3a (compaction request without tools): allowed through so compaction never deadlocks!
+	// Turn 3a (explicit compaction request without tools): allowed through.
 	w3a := recordRequest(g, reqWithSession("/v1/responses", obj{
 		"model": "sn-kimi-k3-2-flash",
 		"input": []any{
@@ -110,6 +111,92 @@ func TestProactiveContextCompactionGuard(t *testing.T) {
 		t.Fatalf("expected compacted conversation to succeed, posts=%d", chatPosts.Load())
 	}
 	_ = do
+}
+
+func TestCompactionGuardRequiresExplicitCompactionSignal(t *testing.T) {
+	ordinary := obj{
+		"messages": []any{obj{"role": "user", "content": "Please answer this question."}},
+	}
+	if isCompactionRequest(ordinary) {
+		t.Fatal("ordinary tool-less request must remain subject to the context guard")
+	}
+	ordinary["tools"] = []any{obj{"type": "function", "name": "lookup"}}
+	ordinary["tool_choice"] = "none"
+	if isCompactionRequest(ordinary) {
+		t.Fatal("tool_choice=none must not by itself bypass the context guard")
+	}
+	compaction := obj{
+		"messages": []any{obj{"role": "user", "content": "Please summarize the conversation so far."}},
+	}
+	if !isCompactionRequest(compaction) {
+		t.Fatal("explicit compaction prompt should bypass the guard")
+	}
+}
+
+func TestContextUsageEvictsOldestActiveEntry(t *testing.T) {
+	g := &gateway{sessionUsage: map[string]sessionContextUsage{}}
+	now := time.Now()
+	for i := 0; i < contextUsageMaxEntries; i++ {
+		g.sessionUsage[fmt.Sprintf("session-%d", i)] = sessionContextUsage{
+			totalTokens: i + 1,
+			estTokens:   i + 1,
+			textBytes:   100,
+			at:          now.Add(-time.Duration(i%100+1) * time.Second),
+		}
+	}
+	g.recordSessionTokens("new-session", "model", obj{"prompt_tokens": 100, "completion_tokens": 1}, 100, 100)
+	if _, ok := g.sessionUsage["new-session\x00model"]; !ok {
+		t.Fatal("new context usage entry was dropped at capacity")
+	}
+	if len(g.sessionUsage) != contextUsageMaxEntries {
+		t.Fatalf("context usage size = %d, want %d", len(g.sessionUsage), contextUsageMaxEntries)
+	}
+}
+
+func TestContextUsageSeparatesConversationLineage(t *testing.T) {
+	g := &gateway{sessionUsage: map[string]sessionContextUsage{
+		contextUsageKey("session", "model", "first-conversation"): {
+			totalTokens: 10000,
+			estTokens:   9000,
+			textBytes:   1000,
+			at:          time.Now(),
+		},
+	}}
+	got := g.observedSessionTokens("session", "model", 1000, 1000, "second-conversation")
+	if got != 1000 {
+		t.Fatalf("different conversation lineage reused %d tokens", got)
+	}
+}
+
+func TestContextUsageSeparatesClientScopes(t *testing.T) {
+	var posts atomic.Int32
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			fmt.Fprint(w, `{"code":0,"data":{"categories":[{"models":[{"model_name":"sn-kimi-k3-2-flash","context_window":512000,"max_tokens":100000}]}]}}`)
+			return
+		}
+		if posts.Add(1) == 1 {
+			fmt.Fprint(w, `{"id":"c1","model":"sn-kimi-k3-2-flash","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":410000,"completion_tokens":80}}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"c2","model":"sn-kimi-k3-2-flash","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1200,"completion_tokens":50}}`)
+	})
+	tool := obj{"type": "function", "name": "lookup"}
+	makeReq := func(ua string) *http.Request {
+		r := httptestRequest("/v1/responses", obj{
+			"model": "sn-kimi-k3-2-flash",
+			"input": []any{obj{"role": "user", "content": strings.Repeat("hello world ", 80)}},
+			"tools": []any{tool},
+		})
+		r.Header.Set("X-Session-ID", "shared-session")
+		r.Header.Set("User-Agent", ua)
+		return r
+	}
+	check(t, recordRequest(g, makeReq("client-a")), 200)
+	check(t, recordRequest(g, makeReq("client-b")), 200)
+	if posts.Load() != 2 {
+		t.Fatalf("different client scopes should not reuse context usage, posts=%d", posts.Load())
+	}
 }
 
 func TestContextSoftLimitTokensAndImageEstimation(t *testing.T) {

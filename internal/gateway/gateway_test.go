@@ -344,12 +344,15 @@ func TestStreamAbort(t *testing.T) {
 		g.cfg.Config.Deadline = 1
 		path, term := "/v1/chat/completions", "[DONE]"
 		if anth {
-			path, term = "/v1/messages", "event: message_stop"
+			path, term = "/v1/messages", "event: error"
 		}
 		start := time.Now()
 		out := check(t, request(g, path, strings.Replace(sample, "{", `{"stream":true,`, 1)), 200)
 		if time.Since(start) > 2500*time.Millisecond || !strings.Contains(out, "timeout") || strings.Count(out, term) != 1 {
 			t.Fatalf("bad stream deadline %s", out)
+		}
+		if anth && strings.Contains(out, "event: message_stop") {
+			t.Fatalf("failed Anthropic stream must not emit message_stop: %s", out)
 		}
 	}
 }

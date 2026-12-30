@@ -61,6 +61,7 @@ set +a
 ```
 
 - `deploy/create-env.sh` 以 `0600` 权限创建 `.env`（`umask 077` + 拒绝覆盖已有文件）。
+- 仓库只提供 `.env.example`，不会提交真实 `.env`。从公开仓库历史中出现过的密钥应立即轮换。
 - `RACCOON_ADMIN_PASSWORD` 和 `RACCOON_API_KEY` 均必填且**不能相同**；已有环境变量时可跳过生成脚本。
 - 从源码构建时，执行 `make linux` 后直接运行 `./dist/raccoon2api-go-linux-amd64`。
 - 默认监听 `127.0.0.1:8788`，远程管理建议使用 SSH 端口转发（见 [反向代理与远程管理](#反向代理与远程管理)）。

@@ -125,24 +125,19 @@ func runningInContainer() bool {
 	return false
 }
 
-func hasNoNewPrivs() bool {
-	b, err := os.ReadFile("/proc/self/status")
-	if err != nil {
+func needsNoSandboxFor(osName string, euid int, container, noNewPrivs, explicit bool) bool {
+	// NoNewPrivs is a caller security policy. It must not silently turn off
+	// Chromium's renderer sandbox. An explicit opt-in remains available when a
+	// deployment cannot start Chromium with its sandbox enabled.
+	_ = noNewPrivs
+	if osName == "windows" || osName == "darwin" {
 		return false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "NoNewPrivs:") && strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1" {
-			return true
-		}
-	}
-	return false
+	return explicit || euid == 0 || container
 }
 
 func needsNoSandbox() bool {
-	if goos() == "windows" || goos() == "darwin" {
-		return false
-	}
-	return os.Getenv("RACCOON_CHROMIUM_NO_SANDBOX") == "1" || os.Geteuid() == 0 || runningInContainer() || hasNoNewPrivs()
+	return needsNoSandboxFor(goos(), os.Geteuid(), runningInContainer(), false, os.Getenv("RACCOON_CHROMIUM_NO_SANDBOX") == "1")
 }
 
 type cappedBuffer struct {

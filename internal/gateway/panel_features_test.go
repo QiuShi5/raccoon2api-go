@@ -289,3 +289,97 @@ func TestFeihuReplenishIntervalThrottlesAutoRun(t *testing.T) {
 		t.Fatalf("expected future next_auto_at, got %+v", pub["status"])
 	}
 }
+
+func TestMaintenanceScheduleConfigAndAPI(t *testing.T) {
+	for _, k := range []string{"RACCOON_CREDITS_INTERVAL", "RACCOON_KEEPALIVE_INTERVAL", "RACCOON_CHECKIN_INTERVAL", "RACCOON_CHECKIN_RETRY_MINUTES", "RACCOON_CHECKIN_MAX_ATTEMPTS"} {
+		t.Setenv(k, "")
+	}
+	var catalogCalls int
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			catalogCalls++
+			models(w)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	initial := decoded(t, request(g, "/admin/jobs", nil))
+	sch := object(initial["schedule"])
+	if int(number(sch["credits_interval_seconds"])) != 3600 ||
+		int(number(sch["models_ttl_seconds"])) != 600 ||
+		int(number(sch["models_refresh_interval_seconds"])) != 0 ||
+		int(number(sch["keepalive_interval_seconds"])) != 300 ||
+		int(number(sch["checkin_interval_seconds"])) != 60 ||
+		int(number(sch["checkin_retry_minutes"])) != 30 ||
+		int(number(sch["checkin_max_attempts"])) != 5 {
+		t.Fatalf("unexpected default schedule: %+v", sch)
+	}
+
+	// Out-of-range schedule settings must be rejected.
+	for _, bad := range []obj{
+		{"credits_interval_seconds": 10},
+		{"models_refresh_interval_seconds": 30},
+		{"keepalive_interval_seconds": 5},
+		{"checkin_interval_seconds": 5},
+		{"checkin_retry_minutes": 2000},
+		{"checkin_max_attempts": 25},
+	} {
+		check(t, request(g, "/admin/settings", obj{"raccoon": bad}), 400)
+	}
+
+	// Save custom maintenance schedule settings.
+	check(t, request(g, "/admin/settings", obj{"raccoon": obj{
+		"credits_auto_claim":              true,
+		"credits_interval_seconds":        1800,
+		"models_ttl_seconds":              1800,
+		"models_refresh_interval_seconds": 900,
+		"keepalive_interval_seconds":      600,
+		"refresh_skew_seconds":            240,
+		"checkin_interval_seconds":        120,
+		"checkin_retry_minutes":           15,
+		"checkin_max_attempts":            8,
+	}}), 200)
+
+	updated := decoded(t, request(g, "/admin/jobs", nil))
+	sch = object(updated["schedule"])
+	if sch["credits_auto_claim"] != true ||
+		int(number(sch["credits_interval_seconds"])) != 1800 ||
+		int(number(sch["models_ttl_seconds"])) != 1800 ||
+		int(number(sch["models_refresh_interval_seconds"])) != 900 ||
+		int(number(sch["keepalive_interval_seconds"])) != 600 ||
+		int(number(sch["refresh_skew_seconds"])) != 240 ||
+		int(number(sch["checkin_interval_seconds"])) != 120 ||
+		int(number(sch["checkin_retry_minutes"])) != 15 ||
+		int(number(sch["checkin_max_attempts"])) != 8 {
+		t.Fatalf("unexpected updated schedule: %+v", sch)
+	}
+
+	// Checkin policy honors persisted config values.
+	g.mu.Lock()
+	gap, maxTries := g.checkinPolicyLocked()
+	g.mu.Unlock()
+	if gap != 15*time.Minute || maxTries != 8 {
+		t.Fatalf("unexpected checkin policy: gap=%v maxTries=%d", gap, maxTries)
+	}
+
+	// Background models refresh runs when models_refresh_interval_seconds > 0.
+	g.maintain(context.Background(), maintenance{account: g.accounts["one"], name: "models"})
+	if catalogCalls != 1 {
+		t.Fatalf("expected 1 background catalog refresh, got %d", catalogCalls)
+	}
+
+	// Schedule persists across gateway restart.
+	restarted, err := newGateway(g.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.config().CreditsInterval != 1800 ||
+		restarted.config().ModelsRefreshInterval != 900 ||
+		restarted.config().KeepaliveInterval != 600 ||
+		restarted.config().CheckinInterval != 120 ||
+		restarted.config().CheckinRetryMinutes != 15 ||
+		restarted.config().CheckinMaxAttempts != 8 {
+		t.Fatalf("maintenance schedule did not persist: %+v", restarted.config())
+	}
+}

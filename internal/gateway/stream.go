@@ -159,7 +159,12 @@ func (s *streamOutput) finish(res *result) {
 			object(payload["error"])["type"] = "api_error"
 		}
 		if s.writeLocked([]byte(prefix + string(encode(payload)) + "\n\n")) {
-			s.writeLocked(s.done())
+			// Anthropic clients treat message_stop as a successful terminal
+			// event. An error stream must end at the error event so callers do
+			// not mistake a failed generation for a completed message.
+			if !s.anth {
+				s.writeLocked(s.done())
+			}
 		}
 	}
 }

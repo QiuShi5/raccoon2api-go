@@ -104,6 +104,41 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 	}
 }
 
+func TestAnthropicToolResultImagePreserved(t *testing.T) {
+	payload := obj{
+		"messages": []any{obj{
+			"role": "user",
+			"content": []any{obj{
+				"type":        "tool_result",
+				"tool_use_id": "tool-1",
+				"content": []any{
+					obj{"type": "text", "text": "screenshot follows"},
+					obj{"type": "image", "source": obj{"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+				},
+			}},
+		}},
+	}
+	converted, p := anthToOpenAI(payload)
+	if p != nil {
+		t.Fatalf("conversion failed: %v", p)
+	}
+	msgs := list(converted["messages"])
+	if len(msgs) != 1 {
+		t.Fatalf("converted messages = %d, want 1", len(msgs))
+	}
+	tool := object(msgs[0])
+	parts := list(tool["content"])
+	if len(parts) != 2 {
+		t.Fatalf("tool result content = %#v, want text and image parts", tool["content"])
+	}
+	if str(object(parts[0])["text"]) != "screenshot follows" {
+		t.Fatalf("tool result text = %#v", parts[0])
+	}
+	if str(object(object(parts[1])["image_url"])["url"]) != "data:image/png;base64,AAAA" {
+		t.Fatalf("tool result image = %#v", parts[1])
+	}
+}
+
 func TestAnthropicStopSequencesPreserveWhitespace(t *testing.T) {
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == catalogPath {

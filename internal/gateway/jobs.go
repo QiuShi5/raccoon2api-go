@@ -38,12 +38,12 @@ func (j *adminJob) view() adminJob {
 func (g *gateway) listJobs() obj {
 	c := &g.jobs
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	jobs := []adminJob{}
 	for i := len(c.history) - 1; i >= 0; i-- {
 		jobs = append(jobs, c.history[i].view())
 	}
-	return obj{"ok": true, "jobs": jobs}
+	c.mu.Unlock()
+	return obj{"ok": true, "jobs": jobs, "schedule": g.maintenanceSchedule()}
 }
 func (g *gateway) startJob(m obj) (obj, error) {
 	action := str(m["action"])

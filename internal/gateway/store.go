@@ -116,7 +116,13 @@ type Config struct {
 	Hourly                 int               `json:"hourly_limit"`
 	Busy                   int               `json:"busy_wait_seconds"`
 	TTL                    int               `json:"models_ttl_seconds"`
+	ModelsRefreshInterval  int               `json:"models_refresh_interval_seconds"`
 	Skew                   int               `json:"refresh_skew_seconds"`
+	KeepaliveInterval      int               `json:"keepalive_interval_seconds"`
+	CreditsInterval        int               `json:"credits_interval_seconds"`
+	CheckinInterval        int               `json:"checkin_interval_seconds"`
+	CheckinRetryMinutes    int               `json:"checkin_retry_minutes"`
+	CheckinMaxAttempts     int               `json:"checkin_max_attempts"`
 	Timeout                int               `json:"timeout_seconds"`
 	StreamTimeout          int               `json:"stream_timeout_seconds"`
 	BodyTimeout            int               `json:"body_timeout_seconds"`
@@ -185,6 +191,14 @@ func (s Settings) validate() error {
 	}
 	if c.LogMaxEntries < 100 || c.LogMaxEntries > 100000 {
 		return errors.New("log_max_entries must be an integer from 100 to 100000")
+	}
+	if (c.CreditsInterval != 0 && (c.CreditsInterval < 60 || c.CreditsInterval > 86400)) ||
+		(c.ModelsRefreshInterval != 0 && (c.ModelsRefreshInterval < 60 || c.ModelsRefreshInterval > 86400)) ||
+		(c.KeepaliveInterval != 0 && (c.KeepaliveInterval < 15 || c.KeepaliveInterval > 86400)) ||
+		(c.CheckinInterval != 0 && (c.CheckinInterval < 15 || c.CheckinInterval > 86400)) ||
+		(c.CheckinRetryMinutes != 0 && (c.CheckinRetryMinutes < 1 || c.CheckinRetryMinutes > 1440)) ||
+		(c.CheckinMaxAttempts != 0 && (c.CheckinMaxAttempts < 1 || c.CheckinMaxAttempts > 20)) {
+		return errors.New("invalid maintenance schedule settings")
 	}
 	for _, id := range c.DisabledModels {
 		if strings.TrimSpace(id) == "" {
@@ -334,6 +348,7 @@ type gateway struct {
 	convOnce                                               sync.Once
 	convs                                                  *convTracker
 	checkinTrack                                           map[string]checkinRecord
+	maintLast                                              map[string]time.Time
 }
 
 func newGateway(dir string) (*gateway, error) {

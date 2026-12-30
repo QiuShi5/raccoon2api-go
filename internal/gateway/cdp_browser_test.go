@@ -96,3 +96,15 @@ func TestBrowserHelpers(t *testing.T) {
 		t.Fatalf("unexpected stderr summary: %q", got)
 	}
 }
+
+func TestNeedsNoSandboxDoesNotInferFromNoNewPrivs(t *testing.T) {
+	if needsNoSandboxFor("linux", 1000, false, true, false) {
+		t.Fatal("NoNewPrivs alone must not disable Chromium's sandbox")
+	}
+	if !needsNoSandboxFor("linux", 0, false, false, false) {
+		t.Fatal("root Chromium must still use the no-sandbox compatibility flag")
+	}
+	if !needsNoSandboxFor("linux", 1000, true, false, false) {
+		t.Fatal("container Chromium must still use the no-sandbox compatibility flag")
+	}
+}

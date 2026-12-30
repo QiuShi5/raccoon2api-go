@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,6 +24,7 @@ const (
 var compactionPromptMarkers = []string{
 	"create a detailed summary of the conversation",
 	"summarize the conversation so far",
+	"summarize our conversation",
 	"provide a summary of the conversation",
 	"compact the conversation",
 	"conversation compaction",
@@ -109,25 +111,13 @@ func estimateChatTokens(data obj) (tokens, textBytes int) {
 	return max(1, tokens), textBytes
 }
 
-func hasTools(data obj) bool {
-	switch t := data["tools"].(type) {
-	case []any:
-		return len(t) > 0
-	case []obj:
-		return len(t) > 0
-	default:
-		return false
-	}
-}
-
 // isCompactionRequest detects summarization/compaction calls so proactive context
 // guards never deadlock a client attempting to compact its conversation history.
 func isCompactionRequest(data obj) bool {
-	if !hasTools(data) {
-		return true
-	}
-	if strings.EqualFold(str(data["tool_choice"]), "none") {
-		return true
+	for _, key := range []string{"compact_context", "context_compaction", "summarize_context"} {
+		if b, ok := data[key].(bool); ok && b {
+			return true
+		}
 	}
 	msgs := list(data["messages"])
 	checkText := func(raw string) bool {
@@ -159,6 +149,64 @@ func isCompactionRequest(data obj) bool {
 	return false
 }
 
+// contextConversationLineage identifies the beginning of a conversation so
+// reusing a transport session ID for a separate conversation cannot inherit
+// the previous conversation's token total.
+func contextConversationLineage(data obj) string {
+	msgs := list(data["messages"])
+	for _, raw := range msgs {
+		m := object(raw)
+		if m == nil || !strings.EqualFold(str(m["role"]), "user") {
+			continue
+		}
+		content := strings.TrimSpace(anthTextOf(m["content"]))
+		if content != "" {
+			return digest("user\x00" + content)
+		}
+	}
+	for _, raw := range msgs {
+		m := object(raw)
+		if m == nil || !strings.EqualFold(str(m["role"]), "system") {
+			continue
+		}
+		content := strings.TrimSpace(anthTextOf(m["content"]))
+		if content != "" {
+			return digest("system\x00" + content)
+		}
+	}
+	return ""
+}
+
+func contextUsageKey(session, model string, parts ...string) string {
+	lineage, scope := "", ""
+	if len(parts) > 0 {
+		lineage = parts[0]
+	}
+	if len(parts) > 1 {
+		scope = parts[1]
+	}
+	key := session + "\x00" + strings.ToLower(model)
+	if lineage != "" {
+		key += "\x00" + lineage
+	}
+	if scope != "" {
+		key += "\x00" + scope
+	}
+	return key
+}
+
+func contextClientScope(r *http.Request) string {
+	for _, header := range []string{"X-Raccoon-Client-ID", "X-Client-ID"} {
+		if value := safeSessionCandidate(r.Header.Get(header)); value != "" {
+			return digest("header\x00" + value)
+		}
+	}
+	if value := safeSessionCandidate(r.UserAgent()); value != "" {
+		return digest("user-agent\x00" + value)
+	}
+	return ""
+}
+
 func (g *gateway) modelContextWindow(a *account, model string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -172,11 +220,11 @@ func (g *gateway) modelContextWindow(a *account, model string) int {
 	return int(number(m["context_window"]))
 }
 
-func (g *gateway) observedSessionTokens(session, model string, estTokens, textBytes int) int {
+func (g *gateway) observedSessionTokens(session, model string, estTokens, textBytes int, contextParts ...string) int {
 	if session == "" {
 		return estTokens
 	}
-	key := session + "\x00" + strings.ToLower(model)
+	key := contextUsageKey(session, model, contextParts...)
 	g.mu.Lock()
 	prev, ok := g.sessionUsage[key]
 	g.mu.Unlock()
@@ -192,7 +240,7 @@ func (g *gateway) observedSessionTokens(session, model string, estTokens, textBy
 	return max(estTokens, prev.totalTokens+delta)
 }
 
-func (g *gateway) recordSessionTokens(session, model string, usage obj, estTokens, textBytes int) {
+func (g *gateway) recordSessionTokens(session, model string, usage obj, estTokens, textBytes int, contextParts ...string) {
 	if session == "" || usage == nil {
 		return
 	}
@@ -203,7 +251,7 @@ func (g *gateway) recordSessionTokens(session, model string, usage obj, estToken
 	}
 	out := int(number(first(u, "completion_tokens", "output_tokens")))
 	total := in + max(0, out)
-	key := session + "\x00" + strings.ToLower(model)
+	key := contextUsageKey(session, model, contextParts...)
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -217,13 +265,23 @@ func (g *gateway) recordSessionTokens(session, model string, usage obj, estToken
 			}
 		}
 	}
-	if len(g.sessionUsage) < contextUsageMaxEntries {
-		g.sessionUsage[key] = sessionContextUsage{
-			totalTokens: total,
-			estTokens:   estTokens,
-			textBytes:   textBytes,
-			at:          now,
+	if _, exists := g.sessionUsage[key]; !exists && len(g.sessionUsage) >= contextUsageMaxEntries {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, v := range g.sessionUsage {
+			if oldestKey == "" || v.at.Before(oldestAt) {
+				oldestKey, oldestAt = k, v.at
+			}
 		}
+		if oldestKey != "" {
+			delete(g.sessionUsage, oldestKey)
+		}
+	}
+	g.sessionUsage[key] = sessionContextUsage{
+		totalTokens: total,
+		estTokens:   estTokens,
+		textBytes:   textBytes,
+		at:          now,
 	}
 }
 
@@ -239,7 +297,11 @@ func (g *gateway) checkContextSoftLimit(a *account, x *call, model string, c Con
 	if isCompactionRequest(x.data) {
 		return estTokens, textBytes, nil
 	}
-	effective := g.observedSessionTokens(x.session, model, estTokens, textBytes)
+	lineage := x.contextLineage
+	if lineage == "" {
+		lineage = contextConversationLineage(x.data)
+	}
+	effective := g.observedSessionTokens(x.session, model, estTokens, textBytes, lineage, x.contextScope)
 	if effective > limit {
 		return estTokens, textBytes, localFailure(400, "context_length_exceeded",
 			fmt.Sprintf("prompt is too long: %d tokens > %d maximum context length", effective, limit))

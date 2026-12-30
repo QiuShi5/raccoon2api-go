@@ -73,15 +73,42 @@ type checkinRecord struct {
 	done  bool
 }
 
-func checkinPolicy() (gap time.Duration, maxTries int) {
-	gap = time.Duration(envInt("RACCOON_CHECKIN_RETRY_MINUTES", 30)) * time.Minute
-	maxTries = min(max(envInt("RACCOON_CHECKIN_MAX_ATTEMPTS", 5), 1), 20)
-	return gap, maxTries
+func (g *gateway) effectiveCreditsInterval(c Config) int {
+	if c.CreditsInterval > 0 {
+		return c.CreditsInterval
+	}
+	return envInt("RACCOON_CREDITS_INTERVAL", 3600)
+}
+
+func (g *gateway) effectiveKeepaliveInterval(c Config) int {
+	if c.KeepaliveInterval > 0 {
+		return c.KeepaliveInterval
+	}
+	return min(envInt("RACCOON_KEEPALIVE_INTERVAL", 1800), max(15, min(c.Skew, 300)))
+}
+
+func (g *gateway) effectiveCheckinInterval(c Config) int {
+	if c.CheckinInterval > 0 {
+		return c.CheckinInterval
+	}
+	return max(envInt("RACCOON_CHECKIN_INTERVAL", 60), 15)
+}
+
+func (g *gateway) checkinPolicyLocked() (gap time.Duration, maxTries int) {
+	retryMin := g.cfg.Config.CheckinRetryMinutes
+	if retryMin <= 0 {
+		retryMin = envInt("RACCOON_CHECKIN_RETRY_MINUTES", 30)
+	}
+	maxTries = g.cfg.Config.CheckinMaxAttempts
+	if maxTries <= 0 {
+		maxTries = envInt("RACCOON_CHECKIN_MAX_ATTEMPTS", 5)
+	}
+	return time.Duration(retryMin) * time.Minute, min(max(maxTries, 1), 20)
 }
 
 // Caller holds g.mu. Per-account daily idempotence for automatic check-ins.
 func (g *gateway) checkinDueLocked(uid string, now time.Time) bool {
-	gap, maxTries := checkinPolicy()
+	gap, maxTries := g.checkinPolicyLocked()
 	day := now.In(beijing).Format(time.DateOnly)
 	st, ok := g.checkinTrack[uid]
 	if !ok || st.day != day {
@@ -91,6 +118,77 @@ func (g *gateway) checkinDueLocked(uid string, now time.Time) bool {
 		return false
 	}
 	return st.last.IsZero() || now.Sub(st.last) >= gap
+}
+
+func (g *gateway) maintenanceSchedule() obj {
+	g.mu.Lock()
+	c := g.cfg.Config
+	gap, maxTries := g.checkinPolicyLocked()
+	last := map[string]int64{}
+	for k, t := range g.maintLast {
+		if !t.IsZero() {
+			last[k] = t.Unix()
+		}
+	}
+	g.mu.Unlock()
+	creditsInt := g.effectiveCreditsInterval(c)
+	keepaliveInt := g.effectiveKeepaliveInterval(c)
+	checkinInt := g.effectiveCheckinInterval(c)
+	active := c.Enabled && !c.Stop
+	nextAt := func(name string, interval int, enabled bool) int64 {
+		if !enabled || interval <= 0 {
+			return 0
+		}
+		if t := last[name]; t > 0 {
+			return t + int64(interval)
+		}
+		return 0
+	}
+	return obj{
+		"credits_auto_claim":              c.AutoClaim,
+		"credits_interval_seconds":        creditsInt,
+		"credits_interval_custom":         c.CreditsInterval,
+		"models_ttl_seconds":              c.TTL,
+		"models_refresh_interval_seconds": c.ModelsRefreshInterval,
+		"refresh_skew_seconds":            c.Skew,
+		"keepalive_interval_seconds":      keepaliveInt,
+		"keepalive_interval_custom":       c.KeepaliveInterval,
+		"checkin_interval_seconds":        checkinInt,
+		"checkin_interval_custom":         c.CheckinInterval,
+		"checkin_retry_minutes":           int(gap / time.Minute),
+		"checkin_max_attempts":            maxTries,
+		"tasks": obj{
+			"credits": obj{
+				"enabled":          active && c.AutoClaim,
+				"interval_seconds": creditsInt,
+				"last_run_at":      last["credits"],
+				"next_run_at":      nextAt("credits", creditsInt, active && c.AutoClaim),
+			},
+			"models": obj{
+				"enabled":          active && c.ModelsRefreshInterval > 0,
+				"ttl_seconds":      c.TTL,
+				"interval_seconds": c.ModelsRefreshInterval,
+				"last_run_at":      last["models"],
+				"next_run_at":      nextAt("models", c.ModelsRefreshInterval, active && c.ModelsRefreshInterval > 0),
+			},
+			"keepalive": obj{
+				"enabled":          active,
+				"skew_seconds":     c.Skew,
+				"interval_seconds": keepaliveInt,
+				"last_run_at":      last["keepalive"],
+				"next_run_at":      nextAt("keepalive", keepaliveInt, active),
+			},
+			"checkin": obj{
+				"enabled":          active && c.AutoClaim,
+				"interval_seconds": checkinInt,
+				"retry_minutes":    int(gap / time.Minute),
+				"max_attempts":     maxTries,
+				"start_hour_cst":   8,
+				"last_run_at":      last["checkin"],
+				"next_run_at":      nextAt("checkin", checkinInt, active && c.AutoClaim),
+			},
+		},
+	}
 }
 
 func (g *gateway) recordAutoCheckin(uid string, at time.Time, status string) {
@@ -163,6 +261,10 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 	switch job.name {
 	case "keepalive":
 		p = g.token(ctx, a, "")
+	case "models":
+		if c.ModelsRefreshInterval > 0 {
+			_, p = g.catalog(ctx, a, true)
+		}
 	case "credits":
 		if c.AutoClaim {
 			_, p = g.balance(ctx, a)
@@ -193,7 +295,7 @@ func (g *gateway) scheduler(ctx context.Context) {
 			}
 		}
 	}()
-	next := map[string]time.Time{}
+	lastRun := map[string]time.Time{}
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -202,22 +304,30 @@ func (g *gateway) scheduler(ctx context.Context) {
 		c := g.cfg.Config
 		g.mu.Unlock()
 		if c.Enabled && !c.Stop {
-			for _, name := range []string{"keepalive", "credits", "checkin"} {
-				interval := min(envInt("RACCOON_KEEPALIVE_INTERVAL", 1800), max(15, min(c.Skew, 300)))
-				if name != "keepalive" && !c.AutoClaim {
-					continue
-				}
-				if name == "credits" {
-					interval = envInt("RACCOON_CREDITS_INTERVAL", 3600)
-				}
-				if name == "checkin" {
-					if time.Now().In(beijing).Hour() < 8 {
+			now := time.Now()
+			for _, name := range []string{"keepalive", "models", "credits", "checkin"} {
+				var interval int
+				switch name {
+				case "keepalive":
+					interval = g.effectiveKeepaliveInterval(c)
+				case "models":
+					if c.ModelsRefreshInterval <= 0 {
 						continue
 					}
-					// Scan cadence; per-account retry spacing is governed by checkinPolicy.
-					interval = max(envInt("RACCOON_CHECKIN_INTERVAL", 60), 15)
+					interval = c.ModelsRefreshInterval
+				case "credits":
+					if !c.AutoClaim {
+						continue
+					}
+					interval = g.effectiveCreditsInterval(c)
+				case "checkin":
+					if !c.AutoClaim || now.In(beijing).Hour() < 8 {
+						continue
+					}
+					// Scan cadence; per-account retry spacing is governed by checkinPolicyLocked.
+					interval = g.effectiveCheckinInterval(c)
 				}
-				if next[name].After(time.Now()) {
+				if !lastRun[name].IsZero() && now.Sub(lastRun[name]) < seconds(interval) {
 					continue
 				}
 				accts := g.all()
@@ -239,7 +349,14 @@ func (g *gateway) scheduler(ctx context.Context) {
 						return
 					}
 				}
-				next[name] = time.Now().Add(seconds(interval))
+				doneAt := time.Now()
+				lastRun[name] = doneAt
+				g.mu.Lock()
+				if g.maintLast == nil {
+					g.maintLast = map[string]time.Time{}
+				}
+				g.maintLast[name] = doneAt
+				g.mu.Unlock()
 			}
 		}
 		select {

@@ -349,7 +349,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Session-ID, X-Conversation-ID, X-Claude-Code-Session-ID, OpenAI-Session-ID")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Session-ID, X-Conversation-ID, X-Claude-Code-Session-ID, OpenAI-Session-ID, X-Client-ID, X-Raccoon-Client-ID")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, Retry-After")
 	if r.Method == "OPTIONS" {

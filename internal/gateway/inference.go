@@ -17,6 +17,8 @@ type call struct {
 	aliasRule, aliasType                                       string
 	response                                                   *responseState
 	path, kind, model, ct, session, sessionSource, clientModel string
+	contextLineage                                             string
+	contextScope                                               string
 	data                                                       obj
 	raw                                                        []byte
 	stream, anth, image                                        bool
@@ -324,6 +326,10 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		tr.sessionSource = x.sessionSource
 		tr.sessionReused = g.observeSession(x.session)
 	}
+	if !x.image {
+		x.contextLineage = contextConversationLineage(x.data)
+		x.contextScope = contextClientScope(r)
+	}
 	ctx := context.WithValue(r.Context(), traceKey{}, tr)
 	if !x.image && c.Deadline > 0 {
 		var cancel context.CancelFunc
@@ -369,7 +375,7 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 			if estTokens == 0 {
 				estTokens, textBytes = estimateChatTokens(x.data)
 			}
-			g.recordSessionTokens(x.session, model, res.usage, estTokens, textBytes)
+			g.recordSessionTokens(x.session, model, res.usage, estTokens, textBytes, x.contextLineage, x.contextScope)
 		}
 		if x.imageCharge > 0 {
 			g.settleImage(a, x, res.p)

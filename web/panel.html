@@ -602,7 +602,7 @@ function slot(i){
 const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},disabled_models:[],log_max_entries:5000,
  global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,global_hourly_limit:0,
- models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
+ models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
  json_stream_fallback:false,chat_failover:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
@@ -1262,15 +1262,138 @@ function newJob(uids){
 }
 async function renderJobs(v){
  const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
- v.append(pageHeader('任务中心','在账号池勾选目标账号后提交任务。任务按顺序执行，保留本次启动以来最近 32 条记录。',[
-  btn('刷新',render),btn('为全部启用账号建任务',()=>newJob(all),'primary')
+ v.append(pageHeader('任务中心','查看和修改后台定时维护频率，或在账号池勾选账号提交批量任务。手动任务按顺序执行，保留本次启动以来最近 32 条记录。',[
+  btn('刷新',()=>render().catch(handle),'sm'),btn('为全部启用账号建任务',()=>newJob(all),'primary')
  ]))
- const {card}=cardShell('最近任务','clock'),host=node('div')
+
+ const firstData=await api('jobs')
+ if(tab!=='jobs')return
+ const sch=firstData.schedule||{},tasks=sch.tasks||{},cfg=state.raccoon||{}
+
+ // 1. Scheduled maintenance status table
+ const {card:schedCard}=cardShell('定时维护任务总览','clock','修改下方频率保存后立即生效（调度器每 15 秒评估一次，无需重启服务）。')
+ const runNow=(action,label)=>btn('立即执行',async()=>{
+  if(!all.length)throw Error('当前没有已启用的账号')
+  await api('jobs/start',{action,uids:all})
+  notice('已提交「'+label+'」批量任务（'+all.length+' 个启用账号）')
+  await render()
+ },'sm')
+ const fmtCadence=sec=>sec>=3600?`${sec} 秒 (${Number((sec/3600).toFixed(2))} 小时)`:sec>=60?`${sec} 秒 (${Number((sec/60).toFixed(1))} 分钟)`:`${sec} 秒`
+ const schedRows=[
+  [
+   node('span','刷新余额','strong'),
+   tasks.credits?.enabled?badge('自动运行','green'):badge(cfg.credits_auto_claim?'已暂停':'未开启','gray'),
+   `每 ${fmtCadence(sch.credits_interval_seconds||3600)}`,
+   '需开启「自动检查积分与每日签到」',
+   tasks.credits?.last_run_at?fmtTime(tasks.credits.last_run_at):'本次启动尚未触发',
+   tasks.credits?.next_run_at?fmtTime(tasks.credits.next_run_at):(tasks.credits?.enabled?'即将触发':'—'),
+   runNow('credits/refresh','刷新余额')
+  ],
+  [
+   node('span','刷新目录','strong'),
+   tasks.models?.enabled?badge('定时 + 缓存','green'):badge('按需懒加载','amber'),
+   `缓存 TTL ${fmtCadence(sch.models_ttl_seconds||600)}`+(sch.models_refresh_interval_seconds?` · 后台每 ${fmtCadence(sch.models_refresh_interval_seconds)}`:' · 不后台轮询'),
+   '过期后收到请求自动刷新；设置后台间隔后定时主动刷新',
+   tasks.models?.last_run_at?fmtTime(tasks.models.last_run_at):(sch.models_refresh_interval_seconds?'本次启动尚未触发':'按需触发'),
+   tasks.models?.next_run_at?fmtTime(tasks.models.next_run_at):(tasks.models?.enabled?'即将触发':'—'),
+   runNow('test','刷新目录')
+  ],
+  [
+   node('span','检查续期','strong'),
+   tasks.keepalive?.enabled?badge('自动运行','green'):badge('已暂停','gray'),
+   `每 ${fmtCadence(sch.keepalive_interval_seconds||300)} 扫描 · 提前 ${sch.refresh_skew_seconds??300} 秒刷新`,
+   '仅当令牌距离过期 ≤ 提前窗口时才实际调用 /refresh',
+   tasks.keepalive?.last_run_at?fmtTime(tasks.keepalive.last_run_at):'本次启动尚未触发',
+   tasks.keepalive?.next_run_at?fmtTime(tasks.keepalive.next_run_at):(tasks.keepalive?.enabled?'即将触发':'—'),
+   runNow('keepalive','检查续期')
+  ],
+  [
+   node('span','核对每日积分','strong'),
+   tasks.checkin?.enabled?badge('自动运行','green'):badge(cfg.credits_auto_claim?'已暂停':'未开启','gray'),
+   `08:00 后每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
+   '需开启「自动检查积分」，单账号当日确认后停止',
+   tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
+   tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'08:00 后触发':'—'),
+   runNow('checkin','核对每日积分')
+  ]
+ ]
+ schedCard.append(buildTable(['维护项','运行状态','当前频率 / 策略','触发说明','上次执行','下次预计','操作'],schedRows))
+ v.append(schedCard)
+
+ // 2. Editable schedule settings form (stable DOM, never overwritten by job table polling)
+ const {card:cfgCard}=cardShell('定时任务频率配置','sliders','数值设为 0 表示使用环境变量或系统默认值；保存后持久化到 settings.json 并立即生效。')
+ const autoWrap=node('label',null,'inline-check mb10')
+ const autoCb=node('input');autoCb.type='checkbox';autoCb.checked=!!cfg.credits_auto_claim
+ autoWrap.append(autoCb,document.createTextNode('开启自动检查积分与每日签到（控制「刷新余额」和「核对每日积分」后台定时任务）'))
+ cfgCard.append(autoWrap)
+
+ const sgrid=node('div',null,'grid-2')
+ const numField=(label,val,min,max,ph)=>{
+  const inp=field(sgrid,label,val??0)
+  inp.type='number';inp.min=min;inp.max=max;inp.step=1
+  if(ph)inp.placeholder=ph
+  return inp
+ }
+ const fCredits=numField('刷新余额间隔（秒，60–86400；0 用默认 3600）',cfg.credits_interval_seconds??0,0,86400,'当前生效: '+(sch.credits_interval_seconds||3600))
+ const fModelsTTL=numField('模型目录缓存 TTL（秒，≥1，默认 600，建议 1800–3600）',cfg.models_ttl_seconds??600,1,31536000)
+ const fModelsInt=numField('刷新目录后台定时（秒，0 为仅按需懒加载，60–86400 开启后台定时）',cfg.models_refresh_interval_seconds??0,0,86400)
+ const fKeepaliveInt=numField('检查续期扫描间隔（秒，15–86400；0 为自动按提前窗口计算）',cfg.keepalive_interval_seconds??0,0,86400,'当前生效: '+(sch.keepalive_interval_seconds||300))
+ const fSkew=numField('令牌提前刷新窗口（秒，距离过期 ≤ 此值时调用 /refresh，默认 300）',cfg.refresh_skew_seconds??300,0,31536000)
+ const fCheckinInt=numField('核对每日积分扫描间隔（秒，15–86400；0 用默认 60）',cfg.checkin_interval_seconds??0,0,86400,'当前生效: '+(sch.checkin_interval_seconds||60))
+ const fCheckinRetry=numField('每日积分失败重试间隔（分钟，1–1440；0 用默认 30）',cfg.checkin_retry_minutes??0,0,1440,'当前生效: '+(sch.checkin_retry_minutes||30))
+ const fCheckinMax=numField('每日积分单日最多尝试次数（1–20；0 用默认 5）',cfg.checkin_max_attempts??0,0,20,'当前生效: '+(sch.checkin_max_attempts||5))
+ cfgCard.append(sgrid)
+
+ const checkRange=(inp,name,minNZ,maxV,allowZero)=>{
+  const n=Number(inp.value)
+  if(!Number.isInteger(n)||n<0||n>maxV||(!allowZero&&n<minNZ)||(allowZero&&n!==0&&n<minNZ)){
+   inp.focus()
+   throw Error(name+(allowZero?`需为 0 或 ${minNZ}–${maxV}`:`需为 ${minNZ}–${maxV}`))
+  }
+  return n
+ }
+ const sbar=node('div',null,'bar')
+ sbar.append(
+  btn('保存定时配置',async()=>{
+   const raccoon={
+    credits_auto_claim:autoCb.checked,
+    credits_interval_seconds:checkRange(fCredits,'刷新余额间隔',60,86400,true),
+    models_ttl_seconds:checkRange(fModelsTTL,'模型目录缓存 TTL',1,31536000,false),
+    models_refresh_interval_seconds:checkRange(fModelsInt,'刷新目录后台定时',60,86400,true),
+    keepalive_interval_seconds:checkRange(fKeepaliveInt,'检查续期扫描间隔',15,86400,true),
+    refresh_skew_seconds:checkRange(fSkew,'令牌提前刷新窗口',0,31536000,true),
+    checkin_interval_seconds:checkRange(fCheckinInt,'核对每日积分扫描间隔',15,86400,true),
+    checkin_retry_minutes:checkRange(fCheckinRetry,'每日积分失败重试间隔',1,1440,true),
+    checkin_max_attempts:checkRange(fCheckinMax,'每日积分单日最多尝试次数',1,20,true)
+   }
+   await api('settings',{raccoon})
+   await load()
+   notice('定时维护任务配置已保存并立即生效')
+  },'primary'),
+  btn('恢复默认参数',async()=>{
+   if(!confirm('确认将定时任务间隔恢复为内置默认（不会更改「自动检查积分」开关）？'))return
+   await api('settings',{raccoon:{
+    credits_interval_seconds:0,
+    models_ttl_seconds:600,
+    models_refresh_interval_seconds:0,
+    keepalive_interval_seconds:0,
+    refresh_skew_seconds:300,
+    checkin_interval_seconds:0,
+    checkin_retry_minutes:0,
+    checkin_max_attempts:0
+   }})
+   await load()
+   notice('已恢复默认定时参数')
+  },'sm')
+ )
+ cfgCard.append(sbar)
+ v.append(cfgCard)
+
+ // 3. Manual / batch job queue history
+ const {card}=cardShell('最近手动 / 批量任务','activity'),host=node('div')
  card.append(host);v.append(card)
- const poll=async()=>{
-  const data=await api('jobs')
-  if(tab!=='jobs'||!host.isConnected)return
-  const rows=data.jobs.map(j=>{
+ const paintJobs=data=>{
+  const rows=(data.jobs||[]).map(j=>{
    const ops=node('div',null,'row-actions')
    ops.append(btn('详情',()=>inspect(jobNames[j.action],j),'sm'))
    if(!j.finished_at)ops.append(btn('取消',async()=>{await api('jobs/cancel',{id:j.id});await render()},'sm danger'))
@@ -1278,9 +1401,14 @@ async function renderJobs(v){
    return [new Date(j.created_at*1000).toLocaleString(),jobNames[j.action],badge(jobLabels[j.state],j.state==='failed'?'red':j.state==='completed'?'green':'gray'),done+' / '+j.total,failed,j.total-done,ops]
   })
   host.replaceChildren(buildTable(['创建时间','任务','状态','已处理','失败','未执行','操作'],rows,'还没有维护任务。'))
-  if(data.jobs.some(j=>!j.finished_at))jobsTimer=setTimeout(()=>poll().catch(handle),1800)
+  if((data.jobs||[]).some(j=>!j.finished_at))jobsTimer=setTimeout(()=>poll().catch(handle),1800)
  }
- await poll()
+ const poll=async()=>{
+  const data=await api('jobs')
+  if(tab!=='jobs'||!host.isConnected)return
+  paintJobs(data)
+ }
+ paintJobs(firstData)
 }
 async function renderActivity(v){
  const x=await api('activity');if(tab!=='activity')return

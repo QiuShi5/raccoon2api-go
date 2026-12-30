@@ -104,6 +104,16 @@ func anthBlocksContent(blocks []any) any {
 	return out
 }
 
+func anthToolResultContent(content any) any {
+	if _, ok := content.(string); ok {
+		return content
+	}
+	if blocks := list(content); blocks != nil {
+		return anthBlocksContent(blocks)
+	}
+	return anthTextOf(content)
+}
+
 func anthToOpenAI(payload obj) (obj, *problem) {
 	messages := []any{}
 	if sys := strings.TrimSpace(anthTextOf(payload["system"])); sys != "" {
@@ -158,7 +168,7 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 				})
 			case "tool_result":
 				toolResults = append(toolResults, obj{
-					"role": "tool", "tool_call_id": str(b["tool_use_id"]), "content": anthTextOf(b["content"]),
+					"role": "tool", "tool_call_id": str(b["tool_use_id"]), "content": anthToolResultContent(b["content"]),
 				})
 			}
 		}
