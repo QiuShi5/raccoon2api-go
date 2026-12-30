@@ -208,8 +208,32 @@ func catalogEntry(id string, c Config, catalog map[string]obj) obj {
 	return obj{"id": id, "object": "model", "owned_by": "raccoon", "alias_of": actual}
 }
 
+func isModelDisabled(disabled []string, ids ...string) bool {
+	if len(disabled) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		baseID := strings.TrimSuffix(id, "-p")
+		for _, b := range disabled {
+			b = strings.TrimSpace(b)
+			if b == "" {
+				continue
+			}
+			if strings.EqualFold(b, id) || strings.EqualFold(strings.TrimSuffix(b, "-p"), baseID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	c := g.config()
+	_, isAdmin := ctx.Value(catalogViewKey{}).(obj)
 	catalog, p := g.mergedCatalog(ctx, force, c)
 	if p != nil {
 		return nil, p
@@ -234,7 +258,16 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	}
 	out := []obj{}
 	for _, id := range slices.Sorted(maps.Keys(all)) {
-		out = append(out, all[id])
+		entry := all[id]
+		disabled := isModelDisabled(c.DisabledModels, str(entry["id"]), str(entry["alias_of"]))
+		if disabled && !isAdmin {
+			continue
+		}
+		if isAdmin {
+			entry = maps.Clone(entry)
+			entry["disabled"] = disabled
+		}
+		out = append(out, entry)
 	}
 	return out, nil
 }
@@ -245,6 +278,9 @@ func (g *gateway) model(ctx context.Context, requested string) (obj, *problem) {
 		return nil, fail(404, "model_not_found", "model not found")
 	}
 	c := g.config()
+	if isModelDisabled(c.DisabledModels, requested) {
+		return nil, fail(404, "model_not_found", "model not found")
+	}
 	catalog, p := g.mergedCatalog(ctx, false, c)
 	if p != nil {
 		return nil, p
@@ -253,7 +289,7 @@ func (g *gateway) model(ctx context.Context, requested string) (obj, *problem) {
 	if c.Images && slices.Contains(images, strings.ToLower(requested)) {
 		m = obj{"owned_by": "raccoon", "is_image": true}
 	}
-	if m == nil {
+	if m == nil || isModelDisabled(c.DisabledModels, requested, str(m["id"]), str(m["alias_of"])) {
 		return nil, fail(404, "model_not_found", "model not found")
 	}
 	// Advertise both OpenAI and Anthropic fields without mutating the cache.
@@ -327,6 +363,9 @@ func (a *account) concurrencyLimit(c Config) int {
 func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *problem) {
 	id, session, image, units := x.model, x.session, x.image, x.count
 	cfg := g.config()
+	if isModelDisabled(cfg.DisabledModels, x.clientModel, id) {
+		return nil, "", fail(403, "model_disabled", "model disabled")
+	}
 	stop := time.Now().Add(seconds(cfg.Busy))
 	for {
 		busy, unknown, missing := false, false, false
@@ -380,6 +419,9 @@ func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *prob
 				if model == "" {
 					unknown = true
 					continue
+				}
+				if isModelDisabled(g.config().DisabledModels, x.clientModel, id, model) {
+					return nil, "", fail(403, "model_disabled", "model disabled")
 				}
 			}
 			g.mu.Lock()

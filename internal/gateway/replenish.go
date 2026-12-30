@@ -22,16 +22,17 @@ const replenishRoundTimeout = 15 * time.Minute
 
 // feihuConfig persists Feihu credentials, project and replenishment policy.
 type feihuConfig struct {
-	Enabled              bool     `json:"enabled"` // Feihu SMS client enabled
-	User                 string   `json:"user"`    // Feihu API username
-	Pass                 string   `json:"pass"`    // Feihu API password (stored locally in data dir)
-	ProjectID            int      `json:"project_id"`
-	Bases                []string `json:"bases"`
-	AutoReplenish        bool     `json:"auto_replenish"`         // Auto replenish when usable accounts < min_accounts
-	MinAccounts          int      `json:"min_accounts"`           // Minimum enabled, non-held accounts
-	MaxAttempts          int      `json:"max_attempts"`           // Attempts per round
-	RetryIntervalMinutes int      `json:"retry_interval_minutes"` // Cooldown after a failed round
-	ProxySlot            string   `json:"proxy_slot"`             // Preferred proxy ID ("" = auto pick from enabled pool, "-" = direct)
+	Enabled                  bool     `json:"enabled"` // Feihu SMS client enabled
+	User                     string   `json:"user"`    // Feihu API username
+	Pass                     string   `json:"pass"`    // Feihu API password (stored locally in data dir)
+	ProjectID                int      `json:"project_id"`
+	Bases                    []string `json:"bases"`
+	AutoReplenish            bool     `json:"auto_replenish"`             // Auto replenish when usable accounts < min_accounts
+	MinAccounts              int      `json:"min_accounts"`               // Minimum enabled, non-held accounts
+	MaxAttempts              int      `json:"max_attempts"`               // Attempts per round
+	RetryIntervalMinutes     int      `json:"retry_interval_minutes"`     // Cooldown after a failed round
+	ReplenishIntervalMinutes int      `json:"replenish_interval_minutes"` // Minimum interval after a successful round before next auto replenish
+	ProxySlot                string   `json:"proxy_slot"`                 // Preferred proxy ID ("" = auto pick from enabled pool, "-" = direct)
 }
 
 func defaultFeihuConfig() feihuConfig {
@@ -64,18 +65,20 @@ type replenishStatus struct {
 	LastResult  string              `json:"last_result"`
 	LastError   string              `json:"last_error"`
 	NextRetryAt int64               `json:"next_retry_at"`
+	NextAutoAt  int64               `json:"next_auto_at"`
 	LastUID     string              `json:"last_uid"`
 	Logs        []replenishLogEntry `json:"logs"`
 }
 
 type replenishState struct {
-	mu        sync.Mutex
-	cfg       feihuConfig
-	fc        *feihuClient
-	status    replenishStatus
-	cancel    context.CancelFunc
-	automatic bool
-	configErr error
+	mu            sync.Mutex
+	cfg           feihuConfig
+	fc            *feihuClient
+	status        replenishStatus
+	cancel        context.CancelFunc
+	automatic     bool
+	configErr     error
+	maxLogEntries int
 	// Overridable hooks for unit tests.
 	smsSendOverride  func(ctx context.Context, rt route, phone, captcha string) error
 	smsLoginOverride func(ctx context.Context, rt route, phone, code string) (string, error)
@@ -87,6 +90,20 @@ const (
 	replenishMaxSummaryEntries = 50
 )
 
+func (rs *replenishState) logCapLocked() int {
+	if rs.maxLogEntries >= 100 {
+		return rs.maxLogEntries
+	}
+	return replenishMaxLogEntries
+}
+
+func (rs *replenishState) summaryCapLocked() int {
+	if rs.maxLogEntries >= 100 {
+		return max(replenishMaxSummaryEntries, min(rs.maxLogEntries, 1000))
+	}
+	return replenishMaxSummaryEntries
+}
+
 // appendLogLocked prepends a live progress or summary log entry (caller holds rs.mu)
 // while keeping separate retention caps so verbose progress logs never evict round summaries.
 func (rs *replenishState) appendLogLocked(entry replenishLogEntry) {
@@ -97,16 +114,18 @@ func (rs *replenishState) appendLogLocked(entry replenishLogEntry) {
 		entry.Kind = "log"
 	}
 	rs.status.Logs = append([]replenishLogEntry{entry}, rs.status.Logs...)
+	maxLogs := rs.logCapLocked()
+	maxSummaries := rs.summaryCapLocked()
 	logs, summaries := 0, 0
 	kept := make([]replenishLogEntry, 0, len(rs.status.Logs))
 	for _, item := range rs.status.Logs {
 		if item.Kind == "summary" || item.Kind == "" {
-			if summaries >= replenishMaxSummaryEntries {
+			if summaries >= maxSummaries {
 				continue
 			}
 			summaries++
 		} else {
-			if logs >= replenishMaxLogEntries {
+			if logs >= maxLogs {
 				continue
 			}
 			logs++
@@ -116,9 +135,44 @@ func (rs *replenishState) appendLogLocked(entry replenishLogEntry) {
 	rs.status.Logs = kept
 }
 
+func (g *gateway) clearFeihuLogs() {
+	rs := g.feihuState()
+	rs.mu.Lock()
+	rs.status.Logs = nil
+	rs.mu.Unlock()
+}
+
+func (g *gateway) syncFeihuLogLimit() {
+	maxLogs := g.logMaxEntries()
+	rs := g.feihuState()
+	rs.mu.Lock()
+	rs.maxLogEntries = maxLogs
+	maxSummaries := max(replenishMaxSummaryEntries, min(maxLogs, 1000))
+	if len(rs.status.Logs) > 0 {
+		logs, summaries := 0, 0
+		kept := make([]replenishLogEntry, 0, len(rs.status.Logs))
+		for _, item := range rs.status.Logs {
+			if item.Kind == "summary" || item.Kind == "" {
+				if summaries >= maxSummaries {
+					continue
+				}
+				summaries++
+			} else {
+				if logs >= maxLogs {
+					continue
+				}
+				logs++
+			}
+			kept = append(kept, item)
+		}
+		rs.status.Logs = kept
+	}
+	rs.mu.Unlock()
+}
+
 func (g *gateway) feihuState() *replenishState {
 	g.replenishOnce.Do(func() {
-		rs := &replenishState{fc: newFeihuClient(), cfg: defaultFeihuConfig()}
+		rs := &replenishState{fc: newFeihuClient(), cfg: defaultFeihuConfig(), maxLogEntries: g.logMaxEntries()}
 		rs.fc.owner = g
 		rs.status.MaxAttempts = rs.cfg.MaxAttempts
 		g.replenish = rs
@@ -206,6 +260,12 @@ func sanitizeFeihuConfig(c feihuConfig) (feihuConfig, error) {
 	if c.RetryIntervalMinutes > 1440 {
 		c.RetryIntervalMinutes = 1440
 	}
+	if c.ReplenishIntervalMinutes < 0 {
+		c.ReplenishIntervalMinutes = 0
+	}
+	if c.ReplenishIntervalMinutes > 1440 {
+		c.ReplenishIntervalMinutes = 1440
+	}
 	c.User = strings.TrimSpace(c.User)
 	c.Pass = strings.TrimSpace(c.Pass)
 	return c, nil
@@ -229,9 +289,20 @@ func (g *gateway) feihuPublicState() obj {
 	cfg.Bases = rs.fc.bases
 	configError := rs.configErr != nil
 	st.Logs = append([]replenishLogEntry{}, st.Logs...)
+	maxLogs := rs.logCapLocked()
 	rs.mu.Unlock()
-	if st.NextRetryAt > 0 && time.Now().Unix() >= st.NextRetryAt {
+	now := time.Now().Unix()
+	if st.NextRetryAt > 0 && now >= st.NextRetryAt {
 		st.NextRetryAt = 0
+	}
+	if cfg.ReplenishIntervalMinutes > 0 && st.LastResult == "ok" && st.LastRunAt > 0 {
+		until := st.LastRunAt + int64(cfg.ReplenishIntervalMinutes)*60
+		if until > st.NextAutoAt {
+			st.NextAutoAt = until
+		}
+	}
+	if st.NextAutoAt > 0 && now >= st.NextAutoAt {
+		st.NextAutoAt = 0
 	}
 	proxies := []obj{}
 	g.mu.Lock()
@@ -243,20 +314,22 @@ func (g *gateway) feihuPublicState() obj {
 	return obj{
 		"ok": true,
 		"feihu": obj{
-			"enabled":                cfg.Enabled,
-			"configured":             user != "" && pass != "",
-			"config_error":           configError,
-			"bases_from_env":         strings.TrimSpace(os.Getenv("FEIHU_SMS_BASE")) != "",
-			"user":                   maskFeihuSecret(user),
-			"pass":                   strings.Repeat("*", min(len(pass), 8)),
-			"project_id":             rs.pidValue(),
-			"bases":                  cfg.Bases,
-			"auto_replenish":         cfg.AutoReplenish,
-			"min_accounts":           cfg.MinAccounts,
-			"max_attempts":           cfg.MaxAttempts,
-			"retry_interval_minutes": cfg.RetryIntervalMinutes,
-			"proxy_slot":             cfg.ProxySlot,
+			"enabled":                    cfg.Enabled,
+			"configured":                 user != "" && pass != "",
+			"config_error":               configError,
+			"bases_from_env":             strings.TrimSpace(os.Getenv("FEIHU_SMS_BASE")) != "",
+			"user":                       maskFeihuSecret(user),
+			"pass":                       strings.Repeat("*", min(len(pass), 8)),
+			"project_id":                 rs.pidValue(),
+			"bases":                      cfg.Bases,
+			"auto_replenish":             cfg.AutoReplenish,
+			"min_accounts":               cfg.MinAccounts,
+			"max_attempts":               cfg.MaxAttempts,
+			"retry_interval_minutes":     cfg.RetryIntervalMinutes,
+			"replenish_interval_minutes": cfg.ReplenishIntervalMinutes,
+			"proxy_slot":                 cfg.ProxySlot,
 		},
+		"log_max_entries":  maxLogs,
 		"outbound_stopped": stopped,
 		"proxies":          proxies,
 		"status":           st,
@@ -354,6 +427,13 @@ func (g *gateway) updateFeihuSettings(m obj) error {
 			return errors.New("失败重试间隔需为 1–1440 分钟")
 		}
 		next.RetryIntervalMinutes = n
+	}
+	if v, ok := m["replenish_interval_minutes"]; ok {
+		n := int(number(v))
+		if n < 0 || n > 1440 {
+			return errors.New("补号间隔时间需为 0–1440 分钟")
+		}
+		next.ReplenishIntervalMinutes = n
 	}
 	if v, ok := m["proxy_slot"].(string); ok {
 		next.ProxySlot = strings.TrimSpace(v)
@@ -758,6 +838,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 	rs.cancel = cancel
 	maxAttempts := rs.cfg.MaxAttempts
 	retryMin := rs.cfg.RetryIntervalMinutes
+	replenishMin := rs.cfg.ReplenishIntervalMinutes
 	rs.mu.Unlock()
 
 	go func() {
@@ -826,6 +907,11 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.status.LastResult = "ok"
 			rs.status.LastError = ""
 			rs.status.NextRetryAt = 0
+			if replenishMin > 0 {
+				rs.status.NextAutoAt = time.Now().Add(time.Duration(replenishMin) * time.Minute).Unix()
+			} else {
+				rs.status.NextAutoAt = 0
+			}
 			rs.appendLogLocked(replenishLogEntry{OK: true, UID: uid, Phone: phone, Reason: "补号成功", Kind: "summary"})
 		} else {
 			msg := lastErr.Error()
@@ -838,6 +924,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.status.Message = msg
 			rs.status.LastResult = "failed"
 			rs.status.LastError = msg
+			rs.status.NextAutoAt = 0
 			if isAuto {
 				rs.status.NextRetryAt = time.Now().Add(time.Duration(retryMin) * time.Minute).Unix()
 			}
@@ -881,12 +968,23 @@ func (g *gateway) checkAutoReplenish() {
 	autoOn := rs.cfg.AutoReplenish && rs.cfg.Enabled
 	minAcc := rs.cfg.MinAccounts
 	nextRetry := rs.status.NextRetryAt
+	nextAuto := rs.status.NextAutoAt
+	replenishMin := rs.cfg.ReplenishIntervalMinutes
+	lastRun := rs.status.LastRunAt
+	lastResult := rs.status.LastResult
 	running := rs.status.Running
 	rs.mu.Unlock()
 	if !autoOn || minAcc <= 0 || running {
 		return
 	}
-	if nextRetry > 0 && time.Now().Unix() < nextRetry {
+	now := time.Now().Unix()
+	if nextRetry > 0 && now < nextRetry {
+		return
+	}
+	if nextAuto > 0 && now < nextAuto {
+		return
+	}
+	if replenishMin > 0 && lastResult == "ok" && lastRun > 0 && now < lastRun+int64(replenishMin)*60 {
 		return
 	}
 	if g.usableAccountCount() < minAcc {

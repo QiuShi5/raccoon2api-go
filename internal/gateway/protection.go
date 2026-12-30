@@ -364,8 +364,42 @@ func (b *accountedBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+func (g *gateway) compactAuditLocked(maxEntries int) {
+	path := filepath.Join(g.dir, "audit.jsonl")
+	kept := make([][]byte, 0, min(maxEntries, max(g.auditDiskLines, 64)))
+	for _, name := range []string{path + ".1", path} {
+		f, err := os.Open(name)
+		if err != nil {
+			continue
+		}
+		s := bufio.NewScanner(f)
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for s.Scan() {
+			line := append([]byte(nil), s.Bytes()...)
+			kept = append(kept, line)
+			if len(kept) > maxEntries {
+				kept = kept[len(kept)-maxEntries:]
+			}
+		}
+		f.Close()
+	}
+	if err := writeJSONLinesAtomic(path, kept); err != nil {
+		g.auditError = true
+		return
+	}
+	_ = os.Remove(path + ".1")
+	g.auditDiskLines = len(kept)
+	if len(g.risks) > maxEntries {
+		drop := len(g.risks) - maxEntries
+		clear(g.risks[:drop])
+		g.risks = append([]obj(nil), g.risks[drop:]...)
+	}
+	g.currentRisks = len(g.risks)
+}
+
 func (g *gateway) audit(m obj) {
 	m["ts"] = time.Now().Unix()
+	maxEntries := g.logMaxEntries()
 	g.auditMu.Lock()
 	defer g.auditMu.Unlock()
 	path := filepath.Join(g.dir, "audit.jsonl")
@@ -385,14 +419,46 @@ func (g *gateway) audit(m obj) {
 		}
 	}
 	g.auditError = e != nil
-	if e == nil && m["event"] != "request" {
-		g.rememberRisk(m)
+	if e == nil {
+		g.auditDiskLines++
+		if m["event"] != "request" {
+			g.rememberRiskLocked(m, maxEntries)
+		}
+		if g.auditDiskLines > maxEntries+max(100, maxEntries/5) {
+			g.compactAuditLocked(maxEntries)
+		}
+	}
+}
+
+func (g *gateway) clearAudit() error {
+	g.auditMu.Lock()
+	defer g.auditMu.Unlock()
+	g.risks = nil
+	g.currentRisks = 0
+	g.auditDiskLines = 0
+	g.auditError = false
+	path := filepath.Join(g.dir, "audit.jsonl")
+	for _, name := range []string{path, path + ".1"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *gateway) trimAuditToLimit() {
+	maxEntries := g.logMaxEntries()
+	g.auditMu.Lock()
+	defer g.auditMu.Unlock()
+	if len(g.risks) > maxEntries || g.auditDiskLines > maxEntries {
+		g.compactAuditLocked(maxEntries)
 	}
 }
 
 // Rebuild the bounded event tail once, before accepting traffic. Risk views
 // never need to scan the request log while blocking audit writers.
 func (g *gateway) loadRiskHistory() {
+	maxEntries := g.logMaxEntries()
 	path := filepath.Join(g.dir, "audit.jsonl")
 	for _, name := range []string{path + ".1", path} {
 		g.currentRisks = 0
@@ -401,13 +467,15 @@ func (g *gateway) loadRiskHistory() {
 			continue
 		}
 		s := bufio.NewScanner(f)
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for s.Scan() {
+			g.auditDiskLines++
 			if bytes.Contains(s.Bytes(), []byte("\"event\":\"request\"")) {
 				continue
 			}
 			var m obj
 			if decode(s.Bytes(), &m) == nil && m != nil && m["event"] != "request" {
-				g.rememberRisk(m)
+				g.rememberRiskLocked(m, maxEntries)
 			}
 		}
 		if s.Err() != nil {
@@ -416,27 +484,29 @@ func (g *gateway) loadRiskHistory() {
 		f.Close()
 	}
 }
-func (g *gateway) rememberRisk(m obj) {
+func (g *gateway) rememberRiskLocked(m obj, maxEntries int) {
 	g.currentRisks++
 	g.risks = append(g.risks, m)
-	if len(g.risks) > 2000 {
-		g.risks[0] = nil
-		g.risks = g.risks[1:]
+	if len(g.risks) > maxEntries {
+		drop := len(g.risks) - maxEntries
+		clear(g.risks[:drop])
+		g.risks = g.risks[drop:]
 	}
 }
 func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
+	maxEntries := g.logMaxEntries()
 	n, _ := strconv.Atoi(limit)
 	if n < 1 {
 		n = 200
 	}
-	n = min(n, 2000)
+	n = min(n, maxEntries)
 	g.auditMu.Lock()
 	failed := g.auditError
 	if onlyEvents {
 		rows := append([]obj{}, g.risks[max(0, len(g.risks)-n):]...)
 		g.auditMu.Unlock()
 		slices.Reverse(rows)
-		return obj{"ok": true, "rows": rows, "audit_error": failed}
+		return obj{"ok": true, "rows": rows, "audit_error": failed, "max_entries": maxEntries}
 	}
 	g.auditMu.Unlock()
 	rows := []obj{}
@@ -447,6 +517,7 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 			continue
 		}
 		s := bufio.NewScanner(f)
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		if info, err := f.Stat(); err == nil && info.Size() > int64(n+1)*1024 {
 			_, _ = f.Seek(-int64(n+1)*1024, io.SeekEnd)
 			s.Scan()
@@ -463,5 +534,5 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 		f.Close()
 	}
 	slices.Reverse(rows)
-	return obj{"ok": true, "rows": rows, "audit_error": failed}
+	return obj{"ok": true, "rows": rows, "audit_error": failed, "max_entries": maxEntries}
 }

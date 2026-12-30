@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -109,6 +110,65 @@ func (g *gateway) checkAdminLocked(ip, password string) *problem {
 	delete(g.attempts, ip)
 	return nil
 }
+
+const adminSessionTTL = 30 * 24 * time.Hour
+
+type adminSessionDisk struct {
+	PasswordDigest string           `json:"password_digest"`
+	Sessions       map[string]int64 `json:"sessions"`
+}
+
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func (g *gateway) adminSessionsPath() string {
+	return filepath.Join(g.dir, "admin-sessions.json")
+}
+
+func (g *gateway) loadAdminSessions() {
+	b, err := os.ReadFile(g.adminSessionsPath())
+	if err != nil {
+		return
+	}
+	var disk adminSessionDisk
+	if decode(b, &disk) != nil || disk.PasswordDigest == "" || disk.PasswordDigest != digest(g.password) {
+		return
+	}
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, exp := range disk.Sessions {
+		if id != "" && exp > now.Unix() {
+			g.sessions[id] = time.Unix(exp, 0)
+		}
+	}
+}
+
+func (g *gateway) saveAdminSessionsLocked() {
+	if g.dir == "" {
+		return
+	}
+	now := time.Now()
+	out := make(map[string]int64, len(g.sessions))
+	for id, exp := range g.sessions {
+		if exp.After(now) {
+			out[id] = exp.Unix()
+		} else {
+			delete(g.sessions, id)
+		}
+	}
+	if err := atomicSave(g.adminSessionsPath(), adminSessionDisk{
+		PasswordDigest: digest(g.password),
+		Sessions:       out,
+	}); err != nil {
+		log.Printf("admin session persistence failed: %v", err)
+	}
+}
+
 func (g *gateway) authorizeAdmin(r *http.Request) *problem {
 	ip := adminIP(r)
 	g.mu.Lock()
@@ -117,8 +177,16 @@ func (g *gateway) authorizeAdmin(r *http.Request) *problem {
 		return g.checkAdminLocked(ip, key)
 	}
 	cookie, err := r.Cookie("raccoon_admin")
-	if err == nil && (r.Method == "GET" || r.Header.Get("X-Raccoon-Admin") == "1") && g.sessions[cookie.Value].After(time.Now()) {
-		return nil
+	if err == nil && (r.Method == "GET" || r.Header.Get("X-Raccoon-Admin") == "1") {
+		now := time.Now()
+		key := digest(cookie.Value)
+		if exp := g.sessions[key]; exp.After(now) {
+			if exp.Sub(now) < adminSessionTTL/2 {
+				g.sessions[key] = now.Add(adminSessionTTL)
+				g.saveAdminSessionsLocked()
+			}
+			return nil
+		}
 	}
 	return fail(401, "invalid_api_key", "admin authorization required")
 }
@@ -132,11 +200,11 @@ func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
 		writeProblem(w, fail(403, "csrf", "JSON required"), false)
 		return
 	}
-	cookie := &http.Cookie{Name: "raccoon_admin", Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || strings.HasPrefix(os.Getenv("RACCOON_PUBLIC_ORIGIN"), "https://"), MaxAge: -1}
+	cookie := &http.Cookie{Name: "raccoon_admin", Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: requestIsHTTPS(r), MaxAge: -1}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if old, e := r.Cookie(cookie.Name); e == nil {
-		delete(g.sessions, old.Value)
+		delete(g.sessions, digest(old.Value))
 	}
 	if !logout {
 		ip := adminIP(r)
@@ -151,9 +219,10 @@ func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
 			return
 		}
 		cookie.Value = nonce(32)
-		cookie.MaxAge = 43200
-		g.sessions[cookie.Value] = now.Add(12 * time.Hour)
+		cookie.MaxAge = int(adminSessionTTL / time.Second)
+		g.sessions[digest(cookie.Value)] = now.Add(adminSessionTTL)
 	}
+	g.saveAdminSessionsLocked()
 	http.SetCookie(w, cookie)
 	writeJSON(w, 200, obj{"ok": true})
 }

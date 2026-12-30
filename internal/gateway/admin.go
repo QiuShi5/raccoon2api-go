@@ -50,6 +50,7 @@ func public(a *account, cfg Config) obj {
 }
 func (g *gateway) state() obj {
 	all := g.all()
+	usageSum := g.usageSummary()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	accounts := []obj{}
@@ -73,18 +74,79 @@ func (g *gateway) state() obj {
 	auditError := g.auditError
 	g.auditMu.Unlock()
 	return obj{
-		"ok": true, "accounts": accounts, "settings": cfg, "raccoon": cfg.Config,
+		"ok": true, "api_key": g.key, "accounts": accounts, "settings": cfg, "raccoon": cfg.Config,
 		"proxy_slots": cfg.Slots, "upstream_http": stats, "enabled": cfg.Config.Enabled,
-		"request_usage": g.countLocked("", time.Now()).view(), "active_requests": g.active, "budget_error": g.budgetError, "audit_error": auditError,
+		"request_usage": g.countLocked("", time.Now()).view(), "usage_summary": usageSum, "active_requests": g.active, "budget_error": g.budgetError, "audit_error": auditError,
 		"default_model": defaultModel, "global_inflight": g.inflight, "max_handlers": cap(g.handlers),
 	}
 }
+func normalizeModelList(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		id := strings.TrimSpace(item)
+		if id == "" {
+			continue
+		}
+		k := strings.ToLower(id)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, id)
+	}
+	return out
+}
+func (g *gateway) toggleModel(m obj) (obj, error) {
+	id := strings.TrimSpace(str(m["id"]))
+	if id == "" {
+		return nil, errors.New("model id required")
+	}
+	enabled, ok := m["enabled"].(bool)
+	if !ok {
+		return nil, errors.New("enabled boolean required")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.cfg
+	s.Config.Extra = slices.Clone(s.Config.Extra)
+	s.Config.Aliases = maps.Clone(s.Config.Aliases)
+	s.Slots = slices.Clone(s.Slots)
+	next := make([]string, 0, len(s.Config.DisabledModels)+1)
+	baseID := strings.TrimSuffix(id, "-p")
+	for _, item := range s.Config.DisabledModels {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		match := strings.EqualFold(trimmed, id) || strings.EqualFold(strings.TrimSuffix(trimmed, "-p"), baseID)
+		if enabled && match {
+			continue
+		}
+		next = append(next, trimmed)
+	}
+	if !enabled && !isModelDisabled(next, id) {
+		next = append(next, id)
+	}
+	s.Config.DisabledModels = normalizeModelList(next)
+	if err := g.commitSettingsLocked(s, nil, nil); err != nil {
+		return nil, err
+	}
+	g.cfg = s
+	return obj{"ok": true, "id": id, "enabled": enabled, "disabled_models": slices.Clone(s.Config.DisabledModels)}, nil
+}
 func (g *gateway) settings(m obj) error {
 	g.mu.Lock()
+	prevLogMax := g.cfg.Config.LogMaxEntries
 	defer func() {
 		c := g.cfg.Config
 		g.mu.Unlock()
-		// Never acquire rs.mu while holding g.mu.
+		// Never acquire rs.mu, g.journal, or g.auditMu while holding g.mu.
+		if c.LogMaxEntries != prevLogMax {
+			g.trimUsageToLimit()
+			g.trimAuditToLimit()
+			g.syncFeihuLogLimit()
+		}
 		if c.Stop || !c.Enabled {
 			rs := g.feihuState()
 			rs.mu.Lock()
@@ -97,6 +159,7 @@ func (g *gateway) settings(m obj) error {
 	s := g.cfg
 	s.Config.Extra = slices.Clone(s.Config.Extra)
 	s.Config.Aliases = maps.Clone(s.Config.Aliases)
+	s.Config.DisabledModels = slices.Clone(s.Config.DisabledModels)
 	s.Slots = nil
 	_, hasConfig := m["raccoon"]
 	_, hasSlots := m["proxy_slots"]
@@ -112,6 +175,7 @@ func (g *gateway) settings(m obj) error {
 	if e := decode(encode(m), &s); e != nil {
 		return errors.New("invalid settings")
 	}
+	s.Config.DisabledModels = normalizeModelList(s.Config.DisabledModels)
 	if _, ok := m["proxy_slots"]; !ok {
 		s.Slots = slices.Clone(g.cfg.Slots)
 	}
@@ -200,6 +264,7 @@ func (g *gateway) settings(m obj) error {
 		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
 	}
 	g.cfg = s
+	g.logMax.Store(int64(s.Config.LogMaxEntries))
 	g.signalCapacityLocked()
 	for id, slot := range changes {
 		g.accounts[id].Slot = slot
@@ -419,6 +484,19 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	case "feihu/stop":
 		g.stopReplenish()
 		return g.feihuPublicState(), nil
+	case "feihu/logs/clear":
+		g.clearFeihuLogs()
+		return g.feihuPublicState(), nil
+	case "usage/clear":
+		if err := g.clearUsage(); err != nil {
+			return nil, err
+		}
+		return obj{"ok": true}, nil
+	case "audit/clear":
+		if err := g.clearAudit(); err != nil {
+			return nil, err
+		}
+		return obj{"ok": true}, nil
 	case "settings":
 		if e := g.settings(m); e != nil {
 			return nil, e
@@ -433,11 +511,13 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	case "accounts/delete-disabled":
 		return g.deleteDisabled()
 	case "models/refresh":
-		v, p := g.models(ctx, true)
+		v, p := g.models(context.WithValue(ctx, catalogViewKey{}, obj{}), true)
 		if p != nil {
 			return nil, p
 		}
 		return obj{"ok": true, "data": v}, nil
+	case "models/toggle":
+		return g.toggleModel(m)
 	case "proxies/test":
 		g.mu.Lock()
 		slot := str(m["slot_id"])

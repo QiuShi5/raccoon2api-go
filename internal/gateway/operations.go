@@ -249,36 +249,39 @@ func (g *gateway) scheduler(ctx context.Context) {
 		}
 	}
 }
-func (g *gateway) record(row obj) {
-	g.journal.Lock()
-	defer g.journal.Unlock()
-	g.rememberUsage(row)
-	path := filepath.Join(g.dir, "usage.jsonl")
-	if f, e := os.Stat(path); e == nil && f.Size() > 32<<20 {
-		if e = os.Rename(path, path+".1"); e != nil {
-			log.Print("usage rotation failed")
+func (g *gateway) logMaxEntries() int {
+	if n := int(g.logMax.Load()); n >= 100 && n <= 100000 {
+		return n
+	}
+	return 5000
+}
+
+func usageTokenCounts(u obj) (total, input, output, cached int64) {
+	if u == nil {
+		return 0, 0, 0, 0
+	}
+	input = int64(number(first(u, "prompt_tokens", "input_tokens")))
+	output = int64(number(first(u, "completion_tokens", "output_tokens")))
+	if n, err := strconv.ParseInt(str(u["total_tokens"]), 10, 64); err == nil && n >= 0 {
+		total = n
+	} else {
+		total = input + output
+	}
+	for _, v := range []any{
+		u["cache_read_input_tokens"],
+		object(u["prompt_tokens_details"])["cached_tokens"],
+		object(u["input_tokens_details"])["cached_tokens"],
+	} {
+		if n, err := strconv.ParseInt(str(v), 10, 64); err == nil && n > cached {
+			cached = n
 		}
 	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if e != nil {
-		log.Print("usage journal unavailable")
-		return
-	}
-	defer f.Close()
-	if _, e = f.Write(append(encode(row), '\n')); e != nil {
-		log.Print("usage write failed")
-	}
+	return total, input, output, cached
 }
-func (g *gateway) usage(limit string) obj {
-	n, e := strconv.Atoi(limit)
-	if e != nil || n <= 0 {
-		n = 200
-	}
-	n = min(n, 2000)
-	g.journal.Lock()
-	rows := append([]obj{}, g.usageRows[max(0, len(g.usageRows)-n):]...)
-	g.journal.Unlock()
-	var total, failed, localRejected, posts int
+
+func usageSummaryFromRows(rows []obj) obj {
+	var total, inputTotal, outputTotal, cachedTotal int
+	var failed, localRejected, posts int
 	var sessionsNew, sessionsReused, rateLimited, rateLimitedNew, rateLimitedReused int
 	byModel, byAccount := map[string]int{}, map[string]int{}
 	for _, row := range rows {
@@ -303,12 +306,11 @@ func (g *gateway) usage(limit string) obj {
 				rateLimitedNew++
 			}
 		}
-		u := object(row["usage"])
-		if n, err := strconv.Atoi(str(u["total_tokens"])); err == nil && n >= 0 {
-			total += n
-		} else {
-			total += int(number(first(u, "input_tokens", "prompt_tokens")) + number(first(u, "output_tokens", "completion_tokens")))
-		}
+		t, in, out, cached := usageTokenCounts(object(row["usage"]))
+		total += int(t)
+		inputTotal += int(in)
+		outputTotal += int(out)
+		cachedTotal += int(cached)
 		if model := first(row, "model", "requested_model"); model != "" {
 			byModel[model]++
 		}
@@ -320,7 +322,152 @@ func (g *gateway) usage(limit string) obj {
 	if sessionsNew+sessionsReused > 0 {
 		reuseRate = float64(sessionsReused) * 100 / float64(sessionsNew+sessionsReused)
 	}
-	return obj{"ok": true, "rows": rows, "summary": obj{"requests": len(rows), "failed": failed, "local_rejections": localRejected, "upstream_posts": posts, "total_tokens": total, "by_model": byModel, "by_account": byAccount, "sessions_new": sessionsNew, "sessions_reused": sessionsReused, "session_reuse_rate": reuseRate, "rate_limited": rateLimited, "rate_limited_new_session": rateLimitedNew, "rate_limited_reused_session": rateLimitedReused}}
+	cacheHitRate := 0.0
+	if inputTotal > 0 {
+		cacheHitRate = float64(cachedTotal) * 100 / float64(inputTotal)
+	}
+	return obj{
+		"requests":                    len(rows),
+		"failed":                      failed,
+		"local_rejections":            localRejected,
+		"upstream_posts":              posts,
+		"total_tokens":                total,
+		"input_tokens":                inputTotal,
+		"output_tokens":               outputTotal,
+		"cached_tokens":               cachedTotal,
+		"cache_hit_rate":              cacheHitRate,
+		"by_model":                    byModel,
+		"by_account":                  byAccount,
+		"sessions_new":                sessionsNew,
+		"sessions_reused":             sessionsReused,
+		"session_reuse_rate":          reuseRate,
+		"rate_limited":                rateLimited,
+		"rate_limited_new_session":    rateLimitedNew,
+		"rate_limited_reused_session": rateLimitedReused,
+	}
+}
+
+func writeJSONLinesAtomic(path string, lines [][]byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".log-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	w := bufio.NewWriter(f)
+	for _, line := range lines {
+		if _, err = w.Write(line); err != nil {
+			break
+		}
+		if err = w.WriteByte('\n'); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = w.Flush()
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func (g *gateway) compactUsageLocked(maxEntries int) {
+	if len(g.usageRows) > maxEntries {
+		drop := len(g.usageRows) - maxEntries
+		clear(g.usageRows[:drop])
+		g.usageRows = append([]obj(nil), g.usageRows[drop:]...)
+	}
+	lines := make([][]byte, 0, len(g.usageRows))
+	for _, row := range g.usageRows {
+		lines = append(lines, encode(row))
+	}
+	path := filepath.Join(g.dir, "usage.jsonl")
+	if err := writeJSONLinesAtomic(path, lines); err != nil {
+		log.Print("usage compaction failed")
+		return
+	}
+	_ = os.Remove(path + ".1")
+	g.usageDiskLines = len(lines)
+}
+
+func (g *gateway) record(row obj) {
+	maxEntries := g.logMaxEntries()
+	g.journal.Lock()
+	defer g.journal.Unlock()
+	g.rememberUsageLocked(row, maxEntries)
+	g.usageDiskLines++
+	if g.usageDiskLines > maxEntries+max(100, maxEntries/5) {
+		g.compactUsageLocked(maxEntries)
+		return
+	}
+	path := filepath.Join(g.dir, "usage.jsonl")
+	if f, e := os.Stat(path); e == nil && f.Size() > 32<<20 {
+		g.compactUsageLocked(maxEntries)
+		return
+	}
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		log.Print("usage journal unavailable")
+		return
+	}
+	defer f.Close()
+	if _, e = f.Write(append(encode(row), '\n')); e != nil {
+		log.Print("usage write failed")
+	}
+}
+
+func (g *gateway) clearUsage() error {
+	g.journal.Lock()
+	defer g.journal.Unlock()
+	g.usageRows = nil
+	g.usageDiskLines = 0
+	path := filepath.Join(g.dir, "usage.jsonl")
+	for _, name := range []string{path, path + ".1"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *gateway) trimUsageToLimit() {
+	maxEntries := g.logMaxEntries()
+	g.journal.Lock()
+	defer g.journal.Unlock()
+	if len(g.usageRows) > maxEntries || g.usageDiskLines > maxEntries {
+		g.compactUsageLocked(maxEntries)
+	}
+}
+
+func (g *gateway) usageSummary() obj {
+	maxEntries := g.logMaxEntries()
+	g.journal.Lock()
+	rows := append([]obj(nil), g.usageRows...)
+	g.journal.Unlock()
+	sum := usageSummaryFromRows(rows)
+	sum["stored"] = len(rows)
+	sum["max_entries"] = maxEntries
+	return sum
+}
+
+func (g *gateway) usage(limit string) obj {
+	maxEntries := g.logMaxEntries()
+	n, e := strconv.Atoi(limit)
+	if e != nil || n <= 0 {
+		n = 200
+	}
+	n = min(n, maxEntries)
+	g.journal.Lock()
+	stored := len(g.usageRows)
+	rows := append([]obj{}, g.usageRows[max(0, stored-n):]...)
+	g.journal.Unlock()
+	return obj{"ok": true, "rows": rows, "stored": stored, "max_entries": maxEntries, "summary": usageSummaryFromRows(rows)}
 }
 
 type traceKey struct{}
@@ -354,27 +501,31 @@ func usageDetails(raw obj) obj {
 	return out
 }
 
-func (g *gateway) rememberUsage(row obj) {
+func (g *gateway) rememberUsageLocked(row obj, maxEntries int) {
 	g.usageRows = append(g.usageRows, row)
-	if len(g.usageRows) > 2000 {
-		g.usageRows[0] = nil
-		g.usageRows = g.usageRows[1:]
+	if len(g.usageRows) > maxEntries {
+		drop := len(g.usageRows) - maxEntries
+		clear(g.usageRows[:drop])
+		g.usageRows = g.usageRows[drop:]
 	}
 }
 func (g *gateway) loadUsage() {
+	maxEntries := g.logMaxEntries()
 	for _, suffix := range []string{".1", ""} {
 		f, e := os.Open(filepath.Join(g.dir, "usage.jsonl"+suffix))
 		if e != nil {
 			continue
 		}
-		if st, e := f.Stat(); e == nil && st.Size() > 8<<20 {
-			_, _ = f.Seek(-(8 << 20), io.SeekEnd)
+		if st, e := f.Stat(); e == nil && st.Size() > 32<<20 {
+			_, _ = f.Seek(-(32 << 20), io.SeekEnd)
 		}
 		s := bufio.NewScanner(f)
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for s.Scan() {
+			g.usageDiskLines++
 			var row obj
 			if decode(s.Bytes(), &row) == nil && row != nil {
-				g.rememberUsage(row)
+				g.rememberUsageLocked(row, maxEntries)
 			}
 		}
 		f.Close()

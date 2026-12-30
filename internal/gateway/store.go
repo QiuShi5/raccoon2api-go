@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,54 +96,56 @@ func atomicSave(path string, x any) error {
 }
 
 type Config struct {
-	ActivityUID      string            `json:"activity_uid"`
-	AutoDraw         bool              `json:"activity_auto_draw"`
-	GlobalRPM        int               `json:"global_rpm"`
-	GlobalHourly     int               `json:"global_hourly_limit"`
-	GlobalDaily      int               `json:"global_daily_limit"`
-	RPM              int               `json:"rpm"`
-	Daily            int               `json:"daily_limit"`
-	Stop             bool              `json:"outbound_stopped"`
-	Enabled          bool              `json:"enabled"`
-	Images           bool              `json:"images_enabled"`
-	Hidden           bool              `json:"include_upstream_hidden"`
-	Aliases          map[string]string `json:"model_aliases"`
-	Concurrent       int               `json:"max_concurrent"`
-	GlobalConcurrent int               `json:"global_max_concurrent"`
-	ControlReserve   int               `json:"control_reserve"`
-	Hourly           int               `json:"hourly_limit"`
-	Busy             int               `json:"busy_wait_seconds"`
-	TTL              int               `json:"models_ttl_seconds"`
-	Skew             int               `json:"refresh_skew_seconds"`
-	Timeout          int               `json:"timeout_seconds"`
-	StreamTimeout    int               `json:"stream_timeout_seconds"`
-	BodyTimeout      int               `json:"body_timeout_seconds"`
-	Heartbeat        int               `json:"stream_heartbeat_seconds"`
-	Deadline         int               `json:"chat_deadline_seconds"`
-	ImageTimeout     int               `json:"image_timeout_seconds"`
-	ImageCost        float64           `json:"image_cost_points"`
-	ImageRetries     int               `json:"image_timeout_retries"`
-	ImageLimiter     int               `json:"image_limiter_retries"`
-	ImageWait        int               `json:"image_limiter_wait_seconds"`
-	Soft             int               `json:"soft_cooldown_seconds"`
-	SoftMax          int               `json:"soft_cooldown_max_seconds"`
-	Auth             int               `json:"auth_cooldown_seconds"`
-	AuthMax          int               `json:"auth_cooldown_max_seconds"`
-	Err              int               `json:"err_cooldown_seconds"`
-	Threshold        int               `json:"err_threshold"`
-	Credit           int               `json:"credit_cooldown_seconds"`
-	Restrict         int               `json:"restrict_ttl_seconds"`
-	JSONStream             bool     `json:"json_stream_fallback"`
-	Failover               bool     `json:"chat_failover"`
-	Guard                  bool     `json:"loop_guard"`
-	ContextSoftLimitPct    int      `json:"context_soft_limit_pct"`
-	ContextSoftLimitTokens int      `json:"context_soft_limit_tokens"`
-	Extra                  []string `json:"chat_extra_fields"`
-	AutoClaim        bool              `json:"credits_auto_claim"`
-	Callback         string            `json:"callback_base"`
-	Webhook          string            `json:"alert_webhook_url,omitempty"`
-	HookKind         string            `json:"alert_webhook_kind"`
-	Dedup            int               `json:"alert_dedup_seconds"`
+	ActivityUID            string            `json:"activity_uid"`
+	AutoDraw               bool              `json:"activity_auto_draw"`
+	GlobalRPM              int               `json:"global_rpm"`
+	GlobalHourly           int               `json:"global_hourly_limit"`
+	GlobalDaily            int               `json:"global_daily_limit"`
+	RPM                    int               `json:"rpm"`
+	Daily                  int               `json:"daily_limit"`
+	Stop                   bool              `json:"outbound_stopped"`
+	Enabled                bool              `json:"enabled"`
+	Images                 bool              `json:"images_enabled"`
+	Hidden                 bool              `json:"include_upstream_hidden"`
+	Aliases                map[string]string `json:"model_aliases"`
+	DisabledModels         []string          `json:"disabled_models"`
+	LogMaxEntries          int               `json:"log_max_entries"`
+	Concurrent             int               `json:"max_concurrent"`
+	GlobalConcurrent       int               `json:"global_max_concurrent"`
+	ControlReserve         int               `json:"control_reserve"`
+	Hourly                 int               `json:"hourly_limit"`
+	Busy                   int               `json:"busy_wait_seconds"`
+	TTL                    int               `json:"models_ttl_seconds"`
+	Skew                   int               `json:"refresh_skew_seconds"`
+	Timeout                int               `json:"timeout_seconds"`
+	StreamTimeout          int               `json:"stream_timeout_seconds"`
+	BodyTimeout            int               `json:"body_timeout_seconds"`
+	Heartbeat              int               `json:"stream_heartbeat_seconds"`
+	Deadline               int               `json:"chat_deadline_seconds"`
+	ImageTimeout           int               `json:"image_timeout_seconds"`
+	ImageCost              float64           `json:"image_cost_points"`
+	ImageRetries           int               `json:"image_timeout_retries"`
+	ImageLimiter           int               `json:"image_limiter_retries"`
+	ImageWait              int               `json:"image_limiter_wait_seconds"`
+	Soft                   int               `json:"soft_cooldown_seconds"`
+	SoftMax                int               `json:"soft_cooldown_max_seconds"`
+	Auth                   int               `json:"auth_cooldown_seconds"`
+	AuthMax                int               `json:"auth_cooldown_max_seconds"`
+	Err                    int               `json:"err_cooldown_seconds"`
+	Threshold              int               `json:"err_threshold"`
+	Credit                 int               `json:"credit_cooldown_seconds"`
+	Restrict               int               `json:"restrict_ttl_seconds"`
+	JSONStream             bool              `json:"json_stream_fallback"`
+	Failover               bool              `json:"chat_failover"`
+	Guard                  bool              `json:"loop_guard"`
+	ContextSoftLimitPct    int               `json:"context_soft_limit_pct"`
+	ContextSoftLimitTokens int               `json:"context_soft_limit_tokens"`
+	Extra                  []string          `json:"chat_extra_fields"`
+	AutoClaim              bool              `json:"credits_auto_claim"`
+	Callback               string            `json:"callback_base"`
+	Webhook                string            `json:"alert_webhook_url,omitempty"`
+	HookKind               string            `json:"alert_webhook_kind"`
+	Dedup                  int               `json:"alert_dedup_seconds"`
 }
 type Slot struct {
 	ID      string `json:"id"`
@@ -160,7 +163,7 @@ func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
 		Enabled:          true,
 		GlobalConcurrent: 32, ControlReserve: 4,
-		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
+		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, LogMaxEntries: 5000, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{}, DisabledModels: []string{},
 	}}
 }
 func (s Settings) validate() error {
@@ -179,6 +182,14 @@ func (s Settings) validate() error {
 	}
 	if c.Hourly < 0 || c.Timeout < 1 || c.StreamTimeout < 1 || c.ImageTimeout < 1 || c.Threshold < 1 || c.TTL < 1 || c.ImageRetries > 10 || c.ImageLimiter > 10 || c.ImageCost < 0 || c.Skew < 0 || c.ContextSoftLimitPct < 0 || c.ContextSoftLimitPct > 100 || c.ContextSoftLimitTokens < 0 || c.ContextSoftLimitTokens > 10000000 {
 		return errors.New("invalid limits or timeouts")
+	}
+	if c.LogMaxEntries < 100 || c.LogMaxEntries > 100000 {
+		return errors.New("log_max_entries must be an integer from 100 to 100000")
+	}
+	for _, id := range c.DisabledModels {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("disabled_models contains empty model ID")
+		}
 	}
 	var v obj
 	_ = decode(encode(c), &v)
@@ -289,6 +300,7 @@ type gateway struct {
 	usageIndex                                             *accountIndex
 	risks                                                  []obj
 	currentRisks                                           int
+	auditDiskLines                                         int
 	limits                                                 map[string]*counter
 	auditMu                                                sync.Mutex
 	budgetError, auditError                                bool
@@ -313,6 +325,8 @@ type gateway struct {
 	callbackPort                                           int
 	journal                                                sync.Mutex
 	usageRows                                              []obj
+	usageDiskLines                                         int
+	logMax                                                 atomic.Int64
 	jobs                                                   jobCenter
 	attempts                                               map[string][]time.Time
 	replenishOnce                                          sync.Once
@@ -379,6 +393,7 @@ func newGateway(dir string) (*gateway, error) {
 	if e := g.cfg.validate(); e != nil {
 		return nil, e
 	}
+	g.logMax.Store(int64(g.cfg.Config.LogMaxEntries))
 	if err := g.recoverBindings(); err != nil {
 		return nil, err
 	}
@@ -432,6 +447,7 @@ func newGateway(dir string) (*gateway, error) {
 	g.loadRiskHistory()
 	g.loadUsage()
 	g.loadSessions()
+	g.loadAdminSessions()
 	return g, nil
 }
 func (g *gateway) path(id string) string { return filepath.Join(g.dir, "raccoon", id+".json") }

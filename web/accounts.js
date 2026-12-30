@@ -7,7 +7,7 @@ async function refreshAddedCredits(uids,baseMsg){
  const targets=all.filter(id=>{const a=byId.get(id);return a&&!a.disabled&&a.hold!=='review'})
  if(!targets.length){notice(baseMsg);return}
  for(const id of targets)creditPending.add(id)
- if(tab===0)render().catch(()=>{})
+ if(tab==='accounts')render().catch(()=>{})
  notice(baseMsg+'，正在查询可用积分…')
  let res,err
  try{

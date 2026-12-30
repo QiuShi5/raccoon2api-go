@@ -395,7 +395,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 	var queued []*anthToolSlot
 	buffered := 0
 	pendingFinish := ""
-	usageIn, usageOut := int64(0), int64(0)
+	usageIn, usageOut, usageCached := int64(0), int64(0), int64(0)
 	var tail strings.Builder
 
 	sendMessageStart := func() bool {
@@ -466,10 +466,14 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 		if stopReason == "end_turn" && len(toolSlots) > 0 {
 			stopReason = "tool_use"
 		}
+		deltaUsage := obj{"input_tokens": usageIn, "output_tokens": usageOut}
+		if usageCached > 0 {
+			deltaUsage["cache_read_input_tokens"] = usageCached
+		}
 		if !sendEvent("message_delta", obj{
 			"type":  "message_delta",
 			"delta": obj{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": obj{"input_tokens": usageIn, "output_tokens": usageOut},
+			"usage": deltaUsage,
 		}) {
 			return
 		}
@@ -477,6 +481,10 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 			return
 		}
 		res.usage = obj{"prompt_tokens": usageIn, "completion_tokens": usageOut, "input_tokens": usageIn, "output_tokens": usageOut}
+		if usageCached > 0 {
+			res.usage["cache_read_input_tokens"] = usageCached
+			res.usage["prompt_tokens_details"] = obj{"cached_tokens": usageCached}
+		}
 	}
 	appendTail := func(s string) bool {
 		if s == "" {
@@ -563,6 +571,17 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 					usageOut = int64(number(v))
 				} else if v := u["output_tokens"]; v != nil {
 					usageOut = int64(number(v))
+				}
+				for _, cv := range []any{
+					u["cache_read_input_tokens"],
+					object(u["prompt_tokens_details"])["cached_tokens"],
+					object(u["input_tokens_details"])["cached_tokens"],
+				} {
+					if cv != nil {
+						if n := int64(number(cv)); n > usageCached {
+							usageCached = n
+						}
+					}
 				}
 			}
 			choices := list(m["choices"])

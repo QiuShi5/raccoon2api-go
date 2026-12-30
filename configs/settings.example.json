@@ -12,6 +12,8 @@
     "hourly_limit": 0,
     "models_ttl_seconds": 600,
     "model_aliases": {},
+    "disabled_models": [],
+    "log_max_entries": 5000,
     "include_upstream_hidden": true,
     "images_enabled": true,
     "refresh_skew_seconds": 300,
