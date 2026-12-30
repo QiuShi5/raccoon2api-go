@@ -208,13 +208,19 @@ func (s *responseState) history(x *call) []byte {
 	}
 	assistant := obj{"role": "assistant", "content": nil}
 	var calls []any
+	var reasoning strings.Builder
 	for _, i := range s.items {
 		switch i.kind {
+		case "reasoning":
+			reasoning.WriteString(i.value.String())
 		case "output_text", "refusal":
 			assistant["content"] = anthStr(assistant["content"]) + i.value.String()
 		case "function_call":
 			calls = append(calls, obj{"id": i.callID, "type": "function", "function": obj{"name": i.name, "arguments": i.value.String()}})
 		}
+	}
+	if reasoning.Len() > 0 {
+		assistant["reasoning_content"] = reasoning.String()
 	}
 	if len(calls) > 0 {
 		assistant["tool_calls"] = calls

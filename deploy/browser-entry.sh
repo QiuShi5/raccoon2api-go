@@ -5,6 +5,10 @@ set -eu
 if [ -z "${DISPLAY:-}" ]; then
   export DISPLAY=:99
   Xvfb "$DISPLAY" -screen 0 1280x900x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    [ -S /tmp/.X11-unix/X99 ] && break
+    sleep 0.2
+  done
 fi
 
 # Optional VNC server so an operator can solve slider puzzles from a remote viewer.

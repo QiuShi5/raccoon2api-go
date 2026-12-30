@@ -23,6 +23,8 @@
     "credits_auto_claim": false,
     "json_stream_fallback": false,
     "chat_failover": false,
+    "context_soft_limit_pct": 80,
+    "context_soft_limit_tokens": 0,
     "activity_uid": "",
     "activity_auto_draw": false
   },

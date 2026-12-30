@@ -72,3 +72,27 @@ func TestRealChromeBrowserDriverFlow(t *testing.T) {
 		t.Fatalf("expected 1 send_sms call, got %d", smsCalls.Load())
 	}
 }
+
+func TestBrowserHelpers(t *testing.T) {
+	t.Setenv("RACCOON_OS_OVERRIDE", "linux")
+	t.Setenv("RACCOON_CHROMIUM_NO_SANDBOX", "1")
+	if !needsNoSandbox() {
+		t.Fatal("expected needsNoSandbox when RACCOON_CHROMIUM_NO_SANDBOX=1 on linux")
+	}
+	t.Setenv("RACCOON_OS_OVERRIDE", "windows")
+	if needsNoSandbox() {
+		t.Fatal("windows should never pass --no-sandbox")
+	}
+
+	buf := &cappedBuffer{max: 16}
+	_, _ = buf.Write([]byte("0123456789"))
+	_, _ = buf.Write([]byte("abcdefghij"))
+	if got := buf.String(); got != "456789abcdefghij" {
+		t.Fatalf("unexpected cappedBuffer tail: %q", got)
+	}
+
+	stderr := "info line\n[123:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox! Update your kernel\ntrailing info"
+	if got := summarizeBrowserStderr(stderr); !strings.Contains(got, "No usable sandbox!") {
+		t.Fatalf("unexpected stderr summary: %q", got)
+	}
+}

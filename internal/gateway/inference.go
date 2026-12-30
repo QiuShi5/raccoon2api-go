@@ -351,6 +351,12 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		uid, served = a.UID, model
 		attempts++
+		estTokens, textBytes, limitErr := g.checkContextSoftLimit(a, x, model, c)
+		if limitErr != nil {
+			res.p = limitErr
+			g.release(a, res.p)
+			break
+		}
 		g.mu.Lock()
 		prior := a.Balance
 		g.mu.Unlock()
@@ -358,6 +364,12 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		res = g.attempt(ctx, w, a, x, model, c)
 		if tr.posts > before {
 			postedModel = model
+		}
+		if res.p == nil && !x.image && !isCompactionRequest(x.data) {
+			if estTokens == 0 {
+				estTokens, textBytes = estimateChatTokens(x.data)
+			}
+			g.recordSessionTokens(x.session, model, res.usage, estTokens, textBytes)
 		}
 		if x.imageCharge > 0 {
 			g.settleImage(a, x, res.p)

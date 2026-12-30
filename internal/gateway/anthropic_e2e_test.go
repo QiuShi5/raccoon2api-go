@@ -68,8 +68,8 @@ func TestAnthropicNonStreamTranslationAndTools(t *testing.T) {
 		t.Fatalf("system message wrong: %v", msgs[0])
 	}
 	tc := list(object(msgs[2])["tool_calls"])
-	if len(tc) != 1 || str(object(object(tc[0])["function"])["name"]) != "lookup" || str(object(object(tc[0])["function"])["arguments"]) != `{"q":"a"}` {
-		t.Fatalf("assistant tool_calls conversion wrong: %v", msgs[2])
+	if len(tc) != 1 || str(object(object(tc[0])["function"])["name"]) != "lookup" || str(object(object(tc[0])["function"])["arguments"]) != `{"q":"a"}` || object(msgs[2])["reasoning_content"] != "old thought" {
+		t.Fatalf("assistant tool_calls/reasoning conversion wrong: %v", msgs[2])
 	}
 	if str(object(msgs[3])["role"]) != "tool" || str(object(msgs[3])["tool_call_id"]) != "t1" || object(msgs[3])["content"] != "  found a\n" {
 		t.Fatalf("tool_result conversion wrong: %v", msgs[3])
@@ -236,5 +236,32 @@ func TestAnthropicStreamPreByteErrorReturnsRealHTTPStatus(t *testing.T) {
 	check(t, w, 400)
 	if !strings.Contains(w.Body.String(), "context_length_exceeded") {
 		t.Fatalf("expected context_length_exceeded body, got %s", w.Body.String())
+	}
+}
+
+func TestAnthropicStreamWhitespaceDuringToolAndReusedIndex(t *testing.T) {
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			models(w)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		frames := []string{
+			`{"choices":[{"delta":{"content":"running:"}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
+			`{"choices":[{"delta":{"content":"\n"}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"second","arguments":"{\"b\":2}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		}
+		for _, f := range frames {
+			fmt.Fprintf(w, "data: %s\n\n", f)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	out := check(t, request(g, "/v1/messages", obj{"model": "sn-ok", "max_tokens": 128, "stream": true,
+		"messages": []any{obj{"role": "user", "content": "run"}}}), 200)
+	if strings.Contains(out, "event: error") || !strings.Contains(out, `"name":"first"`) || !strings.Contains(out, `"name":"second"`) || !strings.Contains(out, `"stop_reason":"tool_use"`) {
+		t.Fatalf("unexpected stream output:\n%s", out)
 	}
 }

@@ -132,10 +132,12 @@ type Config struct {
 	Threshold        int               `json:"err_threshold"`
 	Credit           int               `json:"credit_cooldown_seconds"`
 	Restrict         int               `json:"restrict_ttl_seconds"`
-	JSONStream       bool              `json:"json_stream_fallback"`
-	Failover         bool              `json:"chat_failover"`
-	Guard            bool              `json:"loop_guard"`
-	Extra            []string          `json:"chat_extra_fields"`
+	JSONStream             bool     `json:"json_stream_fallback"`
+	Failover               bool     `json:"chat_failover"`
+	Guard                  bool     `json:"loop_guard"`
+	ContextSoftLimitPct    int      `json:"context_soft_limit_pct"`
+	ContextSoftLimitTokens int      `json:"context_soft_limit_tokens"`
+	Extra                  []string `json:"chat_extra_fields"`
 	AutoClaim        bool              `json:"credits_auto_claim"`
 	Callback         string            `json:"callback_base"`
 	Webhook          string            `json:"alert_webhook_url,omitempty"`
@@ -158,7 +160,7 @@ func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
 		Enabled:          true,
 		GlobalConcurrent: 32, ControlReserve: 4,
-		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
+		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{},
 	}}
 }
 func (s Settings) validate() error {
@@ -175,7 +177,7 @@ func (s Settings) validate() error {
 	if c.GlobalConcurrent < 1 || c.GlobalConcurrent > 1000 || c.Concurrent < 1 || c.Concurrent > 1000 {
 		return errors.New("global_max_concurrent and max_concurrent must be integers from 1 to 1000")
 	}
-	if c.Hourly < 0 || c.Timeout < 1 || c.StreamTimeout < 1 || c.ImageTimeout < 1 || c.Threshold < 1 || c.TTL < 1 || c.ImageRetries > 10 || c.ImageLimiter > 10 || c.ImageCost < 0 || c.Skew < 0 {
+	if c.Hourly < 0 || c.Timeout < 1 || c.StreamTimeout < 1 || c.ImageTimeout < 1 || c.Threshold < 1 || c.TTL < 1 || c.ImageRetries > 10 || c.ImageLimiter > 10 || c.ImageCost < 0 || c.Skew < 0 || c.ContextSoftLimitPct < 0 || c.ContextSoftLimitPct > 100 || c.ContextSoftLimitTokens < 0 || c.ContextSoftLimitTokens > 10000000 {
 		return errors.New("invalid limits or timeouts")
 	}
 	var v obj
@@ -301,6 +303,7 @@ type gateway struct {
 	stats                                                  map[string]*metric
 	sessions                                               map[string]time.Time
 	sessionSeen                                            map[string]time.Time
+	sessionUsage                                           map[string]sessionContextUsage
 	sessionFileMu                                          sync.Mutex
 	sticky                                                 map[string]affinity
 	oauth                                                  map[string]*login
@@ -327,7 +330,7 @@ func newGateway(dir string) (*gateway, error) {
 		callbackPort: envInt("RACCOON_PORT", 8788),
 		key:          os.Getenv("RACCOON_API_KEY"), password: os.Getenv("RACCOON_ADMIN_PASSWORD"),
 		cfg: defaults(), accounts: map[string]*account{}, clients: map[string]*http.Client{},
-		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sessionSeen: map[string]time.Time{}, sticky: map[string]affinity{},
+		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sessionSeen: map[string]time.Time{}, sessionUsage: map[string]sessionContextUsage{}, sticky: map[string]affinity{},
 		oauth: map[string]*login{}, attempts: map[string][]time.Time{}, smsSent: map[string]time.Time{},
 		handlers: make(chan struct{}, envInt("RACCOON_MAX_HANDLERS", 96)),
 	}

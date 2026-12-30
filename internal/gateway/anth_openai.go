@@ -130,12 +130,15 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 		}
 		var toolCalls []any
 		var toolResults []any
+		var reasoning strings.Builder
 		for _, br := range blocks {
 			b := object(br)
 			if b == nil {
 				continue
 			}
 			switch strings.ToLower(str(b["type"])) {
+			case "thinking":
+				reasoning.WriteString(anthStr(b["thinking"]))
 			case "tool_use":
 				args := "{}"
 				if s, ok := b["input"].(string); ok {
@@ -175,11 +178,21 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 			if s, ok := content.(string); ok && s == "" {
 				cval = nil
 			}
-			messages = append(messages, obj{"role": "assistant", "content": cval, "tool_calls": toolCalls})
+			msg := obj{"role": "assistant", "content": cval, "tool_calls": toolCalls}
+			if reasoning.Len() > 0 {
+				msg["reasoning_content"] = reasoning.String()
+			}
+			messages = append(messages, msg)
 		case role == "tool":
 			messages = append(messages, obj{"role": "tool", "tool_call_id": str(m["tool_call_id"]), "content": content})
+		case role == "assistant" && !hasContent:
+			// Drop reasoning-only/blank assistant history entries that break strict upstreams.
 		case hasContent || len(toolResults) == 0:
-			messages = append(messages, obj{"role": role, "content": content})
+			msg := obj{"role": role, "content": content}
+			if role == "assistant" && reasoning.Len() > 0 {
+				msg["reasoning_content"] = reasoning.String()
+			}
+			messages = append(messages, msg)
 		}
 	}
 
@@ -595,7 +608,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 					return
 				}
 			}
-			if content := anthStr(delta["content"]); content != "" {
+			if content := anthStr(delta["content"]); content != "" && !(openKind == "tool_use" && strings.TrimSpace(content) == "") {
 				if !openTextOrThinking("text", obj{"type": "text", "text": ""}) {
 					return
 				}
@@ -617,7 +630,14 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 				}
 				fn := object(callObj["function"])
 				args := anthStr(fn["arguments"])
+				callID := str(callObj["id"])
 				slot := toolSlots[key]
+				if slot != nil && callID != "" && slot.id != "" && callID != slot.id {
+					for toolSlots[key] != nil {
+						key++
+					}
+					slot = nil
+				}
 				if slot == nil {
 					slot = &anthToolSlot{}
 					toolSlots[key] = slot

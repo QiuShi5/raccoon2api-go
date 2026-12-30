@@ -108,6 +108,41 @@ func TestResponsesToolsAndHistory(t *testing.T) {
 	}
 }
 
+func TestResponsesMergesAssistantTurnWithReasoningAndToolCalls(t *testing.T) {
+	var gotMessages []any
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == catalogPath {
+			models(w)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		var data obj
+		_ = decode(b, &data)
+		gotMessages = list(data["messages"])
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
+	})
+	body := obj{
+		"model": "sn-ok",
+		"input": []any{
+			obj{"role": "user", "content": "commit changes"},
+			obj{"type": "reasoning", "summary": []any{obj{"type": "summary_text", "text": "check status first"}}},
+			obj{"type": "message", "role": "assistant", "content": []any{obj{"type": "output_text", "text": "执行提交并推送："}}},
+			obj{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": `{"cmd":"git status"}`},
+			obj{"type": "function_call", "call_id": "c2", "name": "bash", "arguments": `{"cmd":"git push"}`},
+			obj{"type": "function_call_output", "call_id": "c1", "output": "clean"},
+			obj{"type": "function_call_output", "call_id": "c2", "output": "pushed"},
+		},
+	}
+	check(t, request(g, "/v1/responses", body), 200)
+	if len(gotMessages) != 4 {
+		t.Fatalf("expected 4 merged messages (user, single assistant, tool c1, tool c2), got %d: %v", len(gotMessages), gotMessages)
+	}
+	asst := object(gotMessages[1])
+	if asst["role"] != "assistant" || asst["content"] != "执行提交并推送：" || asst["reasoning_content"] != "check status first" || len(list(asst["tool_calls"])) != 2 {
+		t.Fatalf("expected merged assistant turn with reasoning_content, text, and 2 tool_calls, got: %v", asst)
+	}
+}
+
 func TestResponsesStream(t *testing.T) {
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == catalogPath {

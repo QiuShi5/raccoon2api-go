@@ -62,11 +62,40 @@ func validFunctionArgs(args string) bool {
 	return strings.HasPrefix(strings.TrimSpace(args), "{") && json.Valid([]byte(args))
 }
 
+func responseReasoningText(item obj) string {
+	var b strings.Builder
+	for _, field := range []string{"summary", "content"} {
+		for _, raw := range list(item[field]) {
+			part := object(raw)
+			if part == nil {
+				continue
+			}
+			if s := anthStr(part["text"]); s != "" {
+				b.WriteString(s)
+			}
+		}
+	}
+	if b.Len() == 0 {
+		if s := anthStr(item["text"]); s != "" {
+			b.WriteString(s)
+		}
+	}
+	return b.String()
+}
+
 func responseInput(input any) ([]any, *problem) {
 	if s, ok := input.(string); ok {
 		return []any{obj{"role": "user", "content": s}}, nil
 	}
 	var messages []any
+	pendingReasoning := ""
+	appendReasoning := func(msg obj) {
+		if pendingReasoning == "" {
+			return
+		}
+		msg["reasoning_content"] = anthStr(msg["reasoning_content"]) + pendingReasoning
+		pendingReasoning = ""
+	}
 	for _, raw := range list(input) {
 		item := object(raw)
 		if item == nil {
@@ -84,22 +113,43 @@ func responseInput(input any) ([]any, *problem) {
 			if p != nil {
 				return nil, p
 			}
-			messages = append(messages, obj{"role": role, "content": content})
+			msg := obj{"role": role, "content": content}
+			if role == "assistant" {
+				appendReasoning(msg)
+			} else {
+				pendingReasoning = ""
+			}
+			messages = append(messages, msg)
 		case "function_call":
 			name, args := anthStr(item["name"]), anthStr(item["arguments"])
 			if !functionName.MatchString(name) || !validFunctionArgs(args) || item["status"] == "incomplete" {
 				return nil, fail(400, "input", "invalid function call")
 			}
 			tool := obj{"id": item["call_id"], "type": "function", "function": obj{"name": name, "arguments": args}}
-			messages = append(messages, obj{"role": "assistant", "tool_calls": []any{tool}})
+			// Responses API emits assistant reasoning, text, and function_call as sibling items
+			// for the same turn. Merge them into a single OpenAI assistant message so upstream
+			// models do not see split text-only assistant turns followed by separate tool turns.
+			if n := len(messages); n > 0 {
+				if prev := object(messages[n-1]); prev != nil && prev["role"] == "assistant" {
+					appendReasoning(prev)
+					prev["tool_calls"] = append(list(prev["tool_calls"]), tool)
+					continue
+				}
+			}
+			msg := obj{"role": "assistant", "content": nil, "tool_calls": []any{tool}}
+			appendReasoning(msg)
+			messages = append(messages, msg)
 		case "function_call_output":
+			pendingReasoning = ""
 			content, p := responseContent(item["output"], false)
 			if p != nil {
 				return nil, p
 			}
 			messages = append(messages, obj{"role": "tool", "tool_call_id": item["call_id"], "content": content})
 		case "reasoning":
-			// Historical reasoning has no equivalent Chat input role.
+			if s := responseReasoningText(item); s != "" {
+				pendingReasoning += s
+			}
 		default:
 			return nil, fail(400, "input", "unsupported Responses input item")
 		}

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -107,6 +108,91 @@ func (g *gateway) localOrigin() string {
 	return "http://127.0.0.1:" + strconv.Itoa(port)
 }
 
+func runningInContainer() bool {
+	for _, p := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	if b, err := os.ReadFile("/proc/1/cgroup"); err == nil {
+		s := strings.ToLower(string(b))
+		for _, kw := range []string{"docker", "containerd", "kubepods", "podman", "lxc"} {
+			if strings.Contains(s, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNoNewPrivs() bool {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "NoNewPrivs:") && strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+func needsNoSandbox() bool {
+	if goos() == "windows" || goos() == "darwin" {
+		return false
+	}
+	return os.Getenv("RACCOON_CHROMIUM_NO_SANDBOX") == "1" || os.Geteuid() == 0 || runningInContainer() || hasNoNewPrivs()
+}
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > b.max {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-b.max:]...)
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func summarizeBrowserStderr(raw string) string {
+	var fallback string
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		fallback = s
+		lower := strings.ToLower(s)
+		for _, kw := range []string{"fatal", "sandbox", "missing x server", "cannot open display", "no usable sandbox", "error", "failed", "permission denied"} {
+			if strings.Contains(lower, kw) {
+				return truncateRunes(s, 240)
+			}
+		}
+	}
+	return truncateRunes(fallback, 240)
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
 func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run func(browserDriver) error) error {
 	browser := findChromium()
 	if browser == "" {
@@ -137,6 +223,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	defer os.RemoveAll(profileDir)
 
 	env := os.Environ()
+	startedXvfb := false
 	if goos() != "windows" && goos() != "darwin" && os.Getenv("DISPLAY") == "" {
 		xvfbBin, lerr := exec.LookPath("Xvfb")
 		if lerr != nil {
@@ -179,6 +266,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 			return errors.New("Xvfb 虚拟显示启动超时")
 		}
 		env = append(env, "DISPLAY="+disp)
+		startedXvfb = true
 	}
 
 	port, err := freeTCPPort()
@@ -196,8 +284,11 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		"--disable-blink-features=AutomationControlled",
 		"--disable-dev-shm-usage",
 	}
-	if goos() != "windows" && os.Geteuid() == 0 {
-		args = append(args, "--no-sandbox")
+	if needsNoSandbox() {
+		args = append(args, "--no-sandbox", "--disable-setuid-sandbox")
+	}
+	if goos() != "windows" && goos() != "darwin" && (runningInContainer() || startedXvfb || os.Getenv("RACCOON_CHROMIUM_DISABLE_GPU") == "1") {
+		args = append(args, "--disable-gpu")
 	}
 	if proxyArg != "" {
 		args = append(args, proxyArg, "--proxy-bypass-list=127.0.0.1;localhost")
@@ -205,22 +296,40 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	args = append(args, origin+"/captcha.html")
 	cmd := exec.CommandContext(ctx, browser, args...)
 	cmd.Env = env
+	stderrBuf := &cappedBuffer{max: 4096}
 	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	cmd.Stderr = stderrBuf
 	if serr := cmd.Start(); serr != nil {
 		return fmt.Errorf("启动浏览器失败：%w", serr)
 	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	exited := false
 	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		if !exited {
+			_ = cmd.Process.Kill()
+			<-waitCh
+		}
 	}()
 
 	var wsURL string
-	deadline := time.Now().Add(20 * time.Second)
-	httpClient := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(30 * time.Second)
+	cdpTransport := &http.Transport{Proxy: nil}
+	defer cdpTransport.CloseIdleConnections()
+	httpClient := &http.Client{Timeout: 2 * time.Second, Transport: cdpTransport}
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		select {
+		case waitErr := <-waitCh:
+			exited = true
+			hint := summarizeBrowserStderr(stderrBuf.String())
+			if hint != "" {
+				return fmt.Errorf("浏览器启动后提前退出（%v）：%s", waitErr, hint)
+			}
+			return fmt.Errorf("浏览器启动后提前退出：%v", waitErr)
+		default:
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cdpListURL(port), nil)
 		resp, herr := httpClient.Do(req)
@@ -234,6 +343,9 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		time.Sleep(250 * time.Millisecond)
 	}
 	if wsURL == "" {
+		if hint := summarizeBrowserStderr(stderrBuf.String()); hint != "" {
+			return fmt.Errorf("浏览器调试端口未就绪（启动超时或被安全软件拦截）：%s", hint)
+		}
 		return errors.New("浏览器调试端口未就绪（启动超时或被安全软件拦截）")
 	}
 	cdp, err := dialCDP(ctx, wsURL)

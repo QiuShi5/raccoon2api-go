@@ -51,6 +51,7 @@ type replenishLogEntry struct {
 	Reason string `json:"reason"`
 	UID    string `json:"uid,omitempty"`
 	Phone  string `json:"phone,omitempty"` // masked
+	Kind   string `json:"kind,omitempty"`  // "summary" for round results, "log" (default) for step progress
 }
 
 type replenishStatus struct {
@@ -79,6 +80,40 @@ type replenishState struct {
 	smsSendOverride  func(ctx context.Context, rt route, phone, captcha string) error
 	smsLoginOverride func(ctx context.Context, rt route, phone, code string) (string, error)
 	browserRunner    browserRunnerFunc
+}
+
+const (
+	replenishMaxLogEntries     = 200
+	replenishMaxSummaryEntries = 50
+)
+
+// appendLogLocked prepends a live progress or summary log entry (caller holds rs.mu)
+// while keeping separate retention caps so verbose progress logs never evict round summaries.
+func (rs *replenishState) appendLogLocked(entry replenishLogEntry) {
+	if entry.Time == 0 {
+		entry.Time = time.Now().Unix()
+	}
+	if entry.Kind == "" {
+		entry.Kind = "log"
+	}
+	rs.status.Logs = append([]replenishLogEntry{entry}, rs.status.Logs...)
+	logs, summaries := 0, 0
+	kept := make([]replenishLogEntry, 0, len(rs.status.Logs))
+	for _, item := range rs.status.Logs {
+		if item.Kind == "summary" || item.Kind == "" {
+			if summaries >= replenishMaxSummaryEntries {
+				continue
+			}
+			summaries++
+		} else {
+			if logs >= replenishMaxLogEntries {
+				continue
+			}
+			logs++
+		}
+		kept = append(kept, item)
+	}
+	rs.status.Logs = kept
 }
 
 func (g *gateway) feihuState() *replenishState {
@@ -711,6 +746,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 	rs.status.Message = "开始补号（" + trigger + "）"
 	rs.status.Attempt = 0
 	rs.status.LastError = ""
+	rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: "任务启动：" + trigger, Kind: "log"})
 	if isAuto {
 		rs.status.NextRetryAt = 0
 	}
@@ -737,13 +773,18 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.mu.Lock()
 			rs.status.Attempt = attempt
 			rs.status.MaxAttempts = maxAttempts
+			if attempt > 1 {
+				rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: false, Reason: fmt.Sprintf("开始第 %d/%d 次尝试…", attempt, maxAttempts)})
+			}
 			rs.mu.Unlock()
 
 			var err error
 			uid, phone, err = g.runReplenishAttempt(ctx, &remaining, func(p string) {
 				rs.mu.Lock()
 				if rs.status.Running {
-					rs.status.Message = fmt.Sprintf("[第 %d/%d 次] %s", attempt, maxAttempts, p)
+					msg := fmt.Sprintf("[第 %d/%d 次] %s", attempt, maxAttempts, p)
+					rs.status.Message = msg
+					rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: msg})
 				}
 				rs.mu.Unlock()
 			})
@@ -753,6 +794,13 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			}
 			lastErr = err
 			log.Printf("[feihu-replenish] attempt %d/%d failed", attempt, maxAttempts)
+			rs.mu.Lock()
+			if rs.status.Running {
+				failMsg := fmt.Sprintf("[第 %d/%d 次] 失败：%s", attempt, maxAttempts, err.Error())
+				rs.status.Message = failMsg
+				rs.appendLogLocked(replenishLogEntry{OK: false, Reason: failMsg, Kind: "log"})
+			}
+			rs.mu.Unlock()
 			var p *problem
 			if errors.Is(err, errOrderUnknown) || errors.As(err, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
 				break
@@ -778,7 +826,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.status.LastResult = "ok"
 			rs.status.LastError = ""
 			rs.status.NextRetryAt = 0
-			rs.status.Logs = append([]replenishLogEntry{{Time: time.Now().Unix(), OK: true, UID: uid, Phone: phone, Reason: "补号成功"}}, rs.status.Logs...)
+			rs.appendLogLocked(replenishLogEntry{OK: true, UID: uid, Phone: phone, Reason: "补号成功", Kind: "summary"})
 		} else {
 			msg := lastErr.Error()
 			if errors.Is(lastErr, context.Canceled) {
@@ -793,11 +841,9 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			if isAuto {
 				rs.status.NextRetryAt = time.Now().Add(time.Duration(retryMin) * time.Minute).Unix()
 			}
-			rs.status.Logs = append([]replenishLogEntry{{Time: time.Now().Unix(), OK: false, Phone: phone, Reason: msg}}, rs.status.Logs...)
+			rs.appendLogLocked(replenishLogEntry{OK: false, Phone: phone, Reason: msg, Kind: "summary"})
 		}
-		if len(rs.status.Logs) > 50 {
-			rs.status.Logs = rs.status.Logs[:50]
-		}
+		rs.appendLogLocked(replenishLogEntry{OK: lastErr == nil, Reason: rs.status.Message, Kind: "log"})
 		rs.mu.Unlock()
 	}()
 	return nil

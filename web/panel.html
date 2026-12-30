@@ -593,7 +593,7 @@ const DEFAULT_RACCOON={
  models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
- json_stream_fallback:false,chat_failover:false,loop_guard:true,credits_auto_claim:false,callback_base:'',
+ json_stream_fallback:false,chat_failover:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
  soft_cooldown_seconds:60,soft_cooldown_max_seconds:600,auth_cooldown_seconds:60,auth_cooldown_max_seconds:1800,
  err_cooldown_seconds:600,err_threshold:3,credit_cooldown_seconds:43200,restrict_ttl_seconds:14400,
  chat_extra_fields:[],alert_webhook_url:'',alert_webhook_kind:'json',alert_dedup_seconds:1800
@@ -615,7 +615,9 @@ const SET_GROUPS=[
   {k:'control_reserve',t:'int',min:0,max:1000,label:'管理请求额外并发',desc:'供续期、模型目录、积分等请求使用。全局额外名额为此值，每账号最多增加 1 个。设为 0 时共用原上限。'},
   {k:'busy_wait_seconds',t:'int',min:0,max:31536000,label:'账号忙时等待 (秒)',desc:'全部账号繁忙时最长排队秒数，0 为立即拒绝'},
   {k:'global_hourly_limit',t:'int',min:0,max:31536000,label:'全局每小时请求上限',desc:'滚动 60 分钟内所有出站 HTTP 请求上限，0 为不限制（和每分钟/每日预算同口径）'},
-  {k:'hourly_limit',t:'int',min:0,max:31536000,label:'单账号小时预算',desc:'每账号每小时最大成功推理次数，0 为不限制'}
+  {k:'hourly_limit',t:'int',min:0,max:31536000,label:'单账号小时预算',desc:'每账号每小时最大成功推理次数，0 为不限制'},
+  {k:'context_soft_limit_pct',t:'int',min:0,max:100,label:'主动压缩触发比例 (%)',desc:'按模型 context_window 的百分比提前返回 400 context_length_exceeded 触发客户端自动压缩（默认 80，0 为关闭；不拦截压缩摘要请求）'},
+  {k:'context_soft_limit_tokens',t:'int',min:0,max:10000000,label:'主动压缩触发上限 (Tokens)',desc:'绝对 Token 软上限，0 为仅按比例；与比例同时开启时取较小值（如填 200000 则在约 20 万 Token 处触发压缩）'}
  ]},
  {id:'timeout',title:'超时与缓存',icon:'clock',desc:'请求超时、流式心跳、令牌刷新与模型目录缓存',cols:3,fields:[
   {k:'timeout_seconds',t:'int',min:1,max:31536000,label:'连接 / 普通超时 (秒)',desc:'≥1，上游普通请求超时'},
@@ -958,15 +960,50 @@ async function renderFeihu(v){
  if(st.running)act.append(btn('停止当前任务',async()=>{await api('feihu/stop',{});notice('已发送停止指令');setTimeout(()=>{if(tab===7)render().catch(()=>{})},400)},'danger'))
  act.append(node('span',`当前可用账号 ${d.usable_accounts||0} 个 · 自动补号目标最低 ${cfg.min_accounts} 个`,'muted fs12'))
  scard.append(bar,act,node('div','每轮最多取号 5 次，最长 15 分钟。取号结果不确定时会停止重试并关闭自动补号，请核对平台订单。','muted fs12 mt16'))
- if(st.attempt||st.next_retry_at||st.last_run_at){
-  const meta=node('div',null,'muted fs12 mt16')
+ const meta=node('div',null,'muted fs12 mt16')
+ const renderMeta=cur=>{
   const parts=[]
-  if(st.running)parts.push(`当前尝试：第 ${st.attempt||1}/${st.max_attempts} 次`)
-  if(st.last_run_at)parts.push(`上次结束：${new Date(st.last_run_at*1000).toLocaleString()}`)
-  if(st.next_retry_at&&st.next_retry_at*1000>Date.now())parts.push(`失败后自动重试时间：${new Date(st.next_retry_at*1000).toLocaleTimeString()}`)
-  meta.textContent=parts.join(' ｜ ');scard.append(meta)
+  if(cur.running)parts.push(`当前尝试：第 ${cur.attempt||1}/${cur.max_attempts||cfg.max_attempts||1} 次`)
+  if(cur.last_run_at)parts.push(`上次结束：${new Date(cur.last_run_at*1000).toLocaleString()}`)
+  if(cur.next_retry_at&&cur.next_retry_at*1000>Date.now())parts.push(`失败后自动重试时间：${new Date(cur.next_retry_at*1000).toLocaleTimeString()}`)
+  meta.textContent=parts.join(' ｜ ')
+  meta.hidden=!parts.length
  }
+ renderMeta(st)
+ scard.append(meta)
  v.append(scard)
+
+ // Live progress log terminal (kept in a stable DOM container so partial polling won't reset form inputs)
+ const logCard=cardShell('实时日志与进度','activity','显示每一步取号、滑块验证、短信下发、收码与入库的实时进展；任务运行时自动刷新。')
+ const logBar=node('div',null,'bar mb10')
+ logBar.append(badge('按时间正序 · 最多保留 200 条','gray'))
+ if(st.running)logBar.append(badge('运行中 · 每 1.5s 自动刷新','amber'))
+ const logBox=node('div',null)
+ logBox.id='feihu-live-log'
+ logBox.style.cssText='background:#111827;color:#e5e7eb;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;line-height:1.65;padding:12px 14px;border-radius:8px;height:320px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;border:1px solid #1f2937'
+ logCard.card.append(logBar,logBox)
+ v.append(logCard.card)
+ const paintLiveLogs=cur=>{
+  info.textContent=cur.message||'尚未执行补号任务'
+  renderMeta(cur)
+  const entries=(cur.logs||[]).filter(x=>x.kind==='log').slice(0,200).reverse()
+  logBox.replaceChildren()
+  if(!entries.length){
+   const empty=node('div','暂无运行日志。点击「立即补号 1 个账号」开始任务后，这里会实时显示每一步进度。')
+   empty.style.color='#9ca3af';logBox.append(empty);return
+  }
+  for(const x of entries){
+   const row=node('div')
+   const t=new Date((x.ts||0)*1000).toLocaleTimeString('zh-CN',{hour12:false})
+   const ts=node('span',`[${t}] `);ts.style.color='#6b7280';row.append(ts)
+   const body=node('span',x.reason||'');body.style.color=x.ok===false?'#fca5a5':'#e5e7eb';row.append(body)
+   logBox.append(row)
+  }
+  // Auto-scroll to the bottom (most recent entry appended in chronological order)
+  logBox.scrollTop=logBox.scrollHeight
+ }
+ paintLiveLogs(st)
+ window.__paintFeihuLive=paintLiveLogs
 
  // Feihu account + Auto replenish settings
  const form=cardShell('飞狐平台与补号策略配置','settings','配置保存在数据目录 feihu.json（权限 0600）。账号/密码显示为掩码时，留空表示保持原值不修改。').card
@@ -1049,8 +1086,9 @@ async function renderFeihu(v){
  ].join('\n'),'caution')
  tipBox.style.whiteSpace='pre-line';bcard.append(tipBox)
 
- if(st.logs&&st.logs.length){
-  bcard.append(buildTable(['时间','结果','手机号','账号 / 原因'],st.logs.map(l=>[
+ const summaryLogs=(st.logs||[]).filter(l=>l.kind==='summary'||!l.kind)
+ if(summaryLogs.length){
+  bcard.append(buildTable(['时间','结果','手机号','账号 / 原因'],summaryLogs.slice(0,50).map(l=>[
    l.ts?new Date(l.ts*1000).toLocaleString():'—',
    l.ok?badge('成功','green'):badge('失败','red'),
    l.phone||'—',
@@ -1059,10 +1097,27 @@ async function renderFeihu(v){
  }
  v.append(bcard)
 
- // Live polling while task is running
+ // Live polling while task is running: refresh logs in place without resetting form inputs
  if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
  if(st.running){
-  feihuTimer=setTimeout(()=>{if(tab===7)render().catch(()=>{})},2000)
+  feihuTimer=setTimeout(pollFeihuLiveTick,1500)
+ }
+}
+
+async function pollFeihuLiveTick(){
+ if(tab!==7)return
+ try{
+  const nd=await api('feihu');if(tab!==7)return
+  if(typeof window.__paintFeihuLive==='function')window.__paintFeihuLive(nd.status||{})
+  if((nd.status||{}).running){
+   if(feihuTimer)clearTimeout(feihuTimer)
+   feihuTimer=setTimeout(pollFeihuLiveTick,1500)
+  }else{
+   if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
+   render().catch(()=>{})
+  }
+ }catch{
+  if(tab===7){if(feihuTimer)clearTimeout(feihuTimer);feihuTimer=setTimeout(pollFeihuLiveTick,3000)}
  }
 }
 
@@ -1252,6 +1307,7 @@ async function showBills(x){
 }
 async function render(){
  clearTimeout(jobsTimer)
+ if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
  const v=$('view');v.replaceChildren()
  const a=state.accounts||[],s=state.proxy_slots||[]
 
