@@ -31,7 +31,12 @@ jobs:
           cache: false
 
       - name: Check code and run tests
+        env:
+          # The runner also ships a standalone Chromium build. Use the system
+          # Chrome installation for the local browser integration test.
+          RACCOON_CHROMIUM_PATH: /usr/bin/google-chrome
         run: |
+          "$RACCOON_CHROMIUM_PATH" --version
           go vet ./...
           xvfb-run -a go test -race -count=1 -timeout=180s ./...
 
