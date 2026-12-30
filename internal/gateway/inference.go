@@ -23,11 +23,13 @@ type call struct {
 	output                         *streamOutput
 	imageCharge                    float64
 	imageSubmitted                 bool
+	exclude                        string
 }
 type result struct {
-	p     *problem
-	sent  bool
-	usage obj
+	p         *problem
+	sent      bool
+	usage     obj
+	retryable bool
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, *problem) {
@@ -126,6 +128,9 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	delete(data, "max_completion_tokens")
 	delete(data, "max_output_tokens")
 	if !anth {
+		if p := normalizeToolHistory(data); p != nil {
+			return nil, p
+		}
 		normalizeOpenAI(data, c)
 	}
 	return x, nil
@@ -133,31 +138,69 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 	c := g.config()
 	anth := strings.HasPrefix(path, "/messages")
+	start := time.Now()
+	tr := &requestTrace{id: nonce(12)}
+	w.Header().Set("X-Request-ID", tr.id)
+	var x *call
+	var res result
+	var uid, served string
+	attempts := 0
+	reject := func(p *problem) { res.p = p; writeProblem(w, p, anth) }
+	defer func() {
+		if path == "/messages/count_tokens" {
+			return
+		}
+		row := obj{
+			"ts": start.Unix(), "request_id": tr.id, "kind": strings.TrimPrefix(path, "/"),
+			"account": uid, "model": served, "elapsed_ms": time.Since(start).Milliseconds(),
+			"attempts": attempts, "upstream_posts": tr.posts, "upstream_status": tr.upstream, "outbound_count": tr.outbound,
+			"status": 200, "http_status": 200, "usage": usageDetails(res.usage),
+		}
+		if res.sent && tr.upstream >= 200 && tr.upstream < 300 && x != nil && !x.stream {
+			row["http_status"] = tr.upstream
+		}
+		if x != nil {
+			row["kind"] = x.kind
+			row["stream"] = x.stream
+			row["requested_model"] = x.model
+		}
+		if tr.previous != "" {
+			row["previous_account"] = tr.previous
+			row["failover_reason"] = tr.reason
+		}
+		if res.p != nil {
+			row["status"], row["error"] = res.p.Status, res.p.Code
+			row["local"] = res.p.Local || attempts == 0 && tr.posts == 0 && !res.p.Handled
+			if !res.sent {
+				row["http_status"] = clientStatus(res.p)
+			}
+		}
+		g.record(row)
+	}()
 	if c.Stop && path != "/messages/count_tokens" {
-		writeProblem(w, localFailure(503, "outbound_stopped", "所有出站请求已停止"), anth)
+		reject(localFailure(503, "outbound_stopped", "所有出站请求已停止"))
 		return
 	}
 	if !c.Enabled {
-		writeProblem(w, fail(503, "disabled", "gateway disabled"), anth)
+		reject(fail(503, "disabled", "gateway disabled"))
 		return
 	}
-	var x *call
 	var p *problem
 	if strings.HasPrefix(path, "/images/") {
 		if !c.Images {
-			writeProblem(w, fail(400, "images_disabled", "images disabled"), false)
+			reject(fail(400, "images_disabled", "images disabled"))
 			return
 		}
 		x, p = g.prepareImage(w, r, path)
 	} else {
 		m, err := readObj(w, r, int64(envInt("RACCOON_MAX_PAYLOAD_BYTES", 16<<20)))
 		if err != nil {
-			writeProblem(w, err, anth)
+			reject(err)
 			return
 		}
 		if path == "/messages/count_tokens" {
 			if len(list(m["messages"])) == 0 {
-				writeProblem(w, fail(400, "messages", "messages required"), true)
+				reject(fail(400, "messages", "messages required"))
 				return
 			}
 			writeJSON(w, 200, obj{"input_tokens": estimate(m)})
@@ -166,7 +209,7 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		x, p = prepareChat(r, m, anth, c)
 	}
 	if p != nil {
-		writeProblem(w, p, anth)
+		reject(p)
 		return
 	}
 	if !x.image && x.session == "" {
@@ -175,12 +218,11 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		x.session = g.sessionToken(list(x.data["messages"]))
 	}
 	if !g.enterInference() {
-		writeProblem(w, rateError("busy", 1), anth)
+		reject(rateError("busy", 1))
 		return
 	}
 	defer g.leaveInference()
-	start := time.Now()
-	ctx := r.Context()
+	ctx := context.WithValue(r.Context(), traceKey{}, tr)
 	if !x.image && c.Deadline > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, seconds(c.Deadline))
@@ -193,13 +235,17 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		x.output = newStreamOutput(ctx, w, x.anth, int(number(x.data["n"])), c.Heartbeat, abort)
 		defer x.output.stop()
 	}
-	var res result
-	var uid, served string
-	attempts := 0
-	a, model, err := g.acquire(ctx, x)
-	if err != nil {
-		res.p = err
-	} else {
+	for {
+		a, model, err := g.acquire(ctx, x)
+		if err != nil {
+			if attempts == 0 || ctx.Err() != nil || err.Code == "outbound_stopped" || restricted(err.Code) || err.Status == 429 {
+				res.p = err
+			}
+			break
+		}
+		if attempts > 0 {
+			tr.previous, tr.reason = uid, res.p.Code
+		}
 		uid, served = a.UID, model
 		attempts++
 		g.mu.Lock()
@@ -211,25 +257,26 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		} else if res.p == nil && x.image && prior != nil {
 			g.learnCost(ctx, a, prior, x.count)
 		}
+		g.release(a, res.p)
+		if attempts >= 2 || !c.Failover || x.image || ctx.Err() != nil || !res.retryable || res.sent || !g.config().Failover {
+			break
+		}
+		if x.output != nil {
+			x.output.mu.Lock()
+			committed := x.output.sent
+			x.output.mu.Unlock()
+			if committed {
+				break
+			}
+		}
+		x.exclude = a.UID
 	}
 	if x.output != nil {
 		x.output.finish(&res)
 	}
-	if a != nil {
-		g.release(a, res.p)
-	}
 	if res.p != nil && !res.sent {
 		writeProblem(w, res.p, anth)
 	}
-	status := 200
-	if res.p != nil {
-		status = res.p.Status
-	}
-	row := obj{"ts": start.Unix(), "account": uid, "kind": x.kind, "model": served, "requested_model": x.model, "stream": x.stream, "elapsed_ms": time.Since(start).Milliseconds(), "status": status, "usage": res.usage, "attempts": attempts}
-	if res.p != nil {
-		row["error"] = res.p.Code
-	}
-	g.record(row)
 }
 func estimate(m obj) int {
 	b := encode(obj{"system": m["system"], "tools": m["tools"], "messages": m["messages"]})
@@ -291,18 +338,26 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 		if ctx.Err() != nil && parent.Err() == nil {
 			p = netProblem(context.DeadlineExceeded)
 		}
-		return result{p: p}
+		return result{p: p, retryable: p.unsent && !p.Local}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 300 && x.stream {
+		var stream io.Reader = resp.Body
 		if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			_, _, p := readJSONBounded(ctx, resp, 8<<20, timeout, cancel)
-			if p == nil {
-				p = fail(502, "unexpected_response", "upstream did not return SSE")
+			_, m, p := readJSONBounded(ctx, resp, 8<<20, timeout, cancel)
+			if p != nil {
+				return result{p: p}
 			}
-			return result{p: p}
+			if c.JSONStream && !x.anth {
+				stream = completionStream(m, x.output.expected)
+			} else {
+				stream = nil
+			}
+			if stream == nil {
+				return result{p: fail(502, "unexpected_response", "upstream did not return a complete SSE-compatible response")}
+			}
 		}
-		res := relay(ctx, x.output, resp.Body, c, func(issue *problem) {
+		res := relay(ctx, x.output, stream, c, func(issue *problem) {
 			applyRetryAfter(resp, issue)
 			if b, ok := resp.Body.(*accountedBody); ok {
 				b.ticket.observe(issue)
@@ -312,7 +367,9 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	}
 	raw, m, p := readJSONBounded(ctx, resp, 64<<20, timeout, cancel)
 	if p != nil {
-		return result{p: p}
+		// Only an explicit pre-generation billing rejection is safe to replay.
+		// Never retry rate limits, policy refusals, partial output or ambiguous POSTs.
+		return result{p: p, retryable: resp.StatusCode == 402 && p.Status == 402 && m["choices"] == nil && m["content"] == nil && m["usage"] == nil && (p.Code == "1000007" || p.Code == "14018")}
 	}
 	if x.image && !validImageResponse(m) {
 		return result{p: fail(502, "unexpected_response", "upstream returned no image data")}
@@ -382,13 +439,19 @@ func looping(s string) bool {
 	}
 	return false
 }
+func clientStatus(p *problem) int {
+	if p.Status == 401 && p.Code != "invalid_api_key" {
+		return 502
+	}
+	return p.Status
+}
 func writeProblem(w http.ResponseWriter, p *problem, anth bool) {
-	status := p.Status
+	writeProblemData(w, p, anth, nil)
+}
+func writeProblemData(w http.ResponseWriter, p *problem, anth bool, extra obj) {
+	status := clientStatus(p)
 	if status == 429 || p.Wait > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(max(1, p.Wait), 10))
-	}
-	if status == 401 && p.Code != "invalid_api_key" {
-		status = 502
 	}
 	typ := "invalid_request_error"
 	switch {
@@ -407,6 +470,13 @@ func writeProblem(w http.ResponseWriter, p *problem, anth bool) {
 	m := obj{"error": obj{"type": typ, "message": p.Message, "code": p.Code}}
 	if anth {
 		m["type"] = "error"
+	}
+	if extra != nil {
+		for k, v := range extra {
+			if k != "error" {
+				m[k] = v
+			}
+		}
 	}
 	writeJSON(w, status, m)
 }

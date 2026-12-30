@@ -280,6 +280,9 @@ func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, obs
 			if object(m["delta"])["stop_reason"] != nil {
 				stopped = true
 			}
+			if !anth {
+				f.raw = cleanToolDelta(f.raw, m)
+			}
 			terminal := anth && (m["type"] == "message_stop" || f.event == "message_stop")
 			if !send(append(f.raw, '\n'), terminal) || terminal {
 				return

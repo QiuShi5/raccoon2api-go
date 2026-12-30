@@ -256,6 +256,18 @@ func (g *gateway) usableAccountCount() int {
 
 // updateFeihuSettings applies PATCH-like updates from the admin panel.
 func (g *gateway) updateFeihuSettings(m obj) error {
+	if err := checkKeys(m, feihuKeys, "feihu."); err != nil {
+		return err
+	}
+	var patch feihuConfig
+	if decode(encode(m), &patch) != nil {
+		return errors.New("飞狐配置字段类型错误")
+	}
+	for k, v := range m {
+		if v == nil {
+			return fmt.Errorf("feihu.%s must not be null", k)
+		}
+	}
 	rs := g.feihuState()
 	rs.mu.Lock()
 	defer rs.mu.Unlock()

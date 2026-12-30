@@ -39,7 +39,9 @@ func public(a *account, cfg Config) obj {
 	m["effective_max_concurrent"] = a.concurrencyLimit(cfg)
 	m["enabled"] = !a.Disabled
 	m["tasks_enabled"] = !a.TasksOff
-	m["can_refresh"] = a.Refresh != ""
+	m["can_refresh"] = a.Refresh != "" && a.pending == ""
+	m["refresh_uncertain"] = a.pending != ""
+	m["refresh_uncertain_at"] = a.pendingAt
 	m["models"] = len(a.models)
 	m["calls_hour"] = 0
 	n := 0
@@ -101,13 +103,13 @@ func (g *gateway) settings(m obj) error {
 	s.Config.Extra = slices.Clone(s.Config.Extra)
 	s.Config.Aliases = maps.Clone(s.Config.Aliases)
 	s.Slots = nil
-	if m["raccoon"] == nil && m["proxy_slots"] == nil {
+	_, hasConfig := m["raccoon"]
+	_, hasSlots := m["proxy_slots"]
+	if !hasConfig && !hasSlots {
 		m = obj{"raccoon": m}
 	}
-	for _, k := range []string{"global_max_concurrent", "max_concurrent", "control_reserve", "global_rpm", "global_daily_limit", "rpm", "daily_limit"} {
-		if n, ok := object(m["raccoon"])[k]; ok && n == nil {
-			return errors.New(k + " must be an integer")
-		}
+	if err := checkSettingsKeys(m); err != nil {
+		return err
 	}
 	if object(m["raccoon"])["model_aliases"] != nil {
 		s.Config.Aliases = nil
@@ -128,6 +130,12 @@ func (g *gateway) settings(m obj) error {
 				s.Slots[i].URL = g.cfg.Slots[j].URL
 			}
 		}
+	}
+	if s.Config.ActivityUID != g.cfg.Config.ActivityUID && object(m["raccoon"])["activity_auto_draw"] != true {
+		s.Config.AutoDraw = false
+	}
+	if s.Config.ActivityUID != "" && g.accounts[s.Config.ActivityUID] == nil && s.Config.ActivityUID != g.cfg.Config.ActivityUID {
+		return errors.New("unknown activity account")
 	}
 	if e := s.validate(); e != nil {
 		return e
@@ -185,6 +193,7 @@ func (g *gateway) settings(m obj) error {
 		}
 	}
 	if s.Config.Stop && !g.cfg.Config.Stop {
+		g.jobs.stop("", false)
 		for t := range g.outbound {
 			t.cancel()
 		}
@@ -294,6 +303,9 @@ func (g *gateway) change(action string, a *account, m obj) error {
 		d.Failures = 0
 		d.Reason = ""
 	case "delete":
+		if g.cfg.Config.ActivityUID == a.UID {
+			return errors.New("请先关闭该账号的活动自动检查")
+		}
 		if a.busy > 0 || a.active > 0 {
 			return errors.New("account busy")
 		}
@@ -301,6 +313,9 @@ func (g *gateway) change(action string, a *account, m obj) error {
 			return errors.New("cannot delete account")
 		}
 		delete(g.accounts, a.UID)
+		for _, kind := range []string{"catalog", "bills"} {
+			_ = os.Remove(g.cachePath(a.UID, kind))
+		}
 		return nil
 	default:
 		return errors.New("unknown account operation")
@@ -349,6 +364,17 @@ func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 }
 func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error) {
 	switch path {
+	case "activity/check":
+		return g.checkActivity(ctx, str(m["uid"]))
+	case "activity/resolve":
+		return g.resolveDraw(m)
+	case "jobs/start":
+		return g.startJob(m)
+	case "jobs/cancel":
+		if id := str(m["id"]); id == "" || !g.jobs.stop(id, false) {
+			return nil, errors.New("unknown job id")
+		}
+		return g.listJobs(), nil
 	case "feihu/settings":
 		if e := g.updateFeihuSettings(m); e != nil {
 			return nil, e
@@ -440,6 +466,9 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	if e != nil {
 		return nil, e
 	}
+	return g.runSelected(ctx, action, m, selected)
+}
+func (g *gateway) runSelected(ctx context.Context, action string, m obj, selected []*account) (obj, error) {
 	rows := []obj{}
 	success := true
 	for _, a := range selected {
@@ -455,11 +484,7 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 		case "credits", "credits/refresh":
 			row["data"], p = g.balance(ctx, a)
 			if p == nil && action == "credits" {
-				b, issue := g.control(ctx, a, g.points+"/bills?paging.limit=30&type=all&paging.offset=0", nil)
-				row["bills"] = b
-				if issue != nil && issue.Status != 404 {
-					p = issue
-				}
+				p = g.recentBills(ctx, a, row)
 			}
 		case "checkin":
 			row["data"], p = g.checkin(ctx, a)
@@ -472,7 +497,12 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 			g.penalize(a, p)
 			row["ok"] = false
 			if p.Status == 429 || restricted(p.Code) || p.Code == "outbound_stopped" || p.Code == "review_required" && len(selected) == 1 {
-				return nil, p
+				row["error"] = p.Code
+				rows = append(rows, row)
+				for _, rest := range selected[len(rows):] {
+					rows = append(rows, obj{"uid": rest.UID, "ok": false, "skipped": true})
+				}
+				return obj{"ok": false, "results": rows}, p
 			}
 			row["error"] = p.Code
 			success = false
@@ -495,15 +525,20 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, g.auditRows(path == "risks", r.URL.Query().Get("limit")))
 		case "feihu":
 			writeJSON(w, 200, g.feihuPublicState())
+		case "activity":
+			writeJSON(w, 200, g.activityView())
+		case "jobs":
+			writeJSON(w, 200, g.listJobs())
 		case "usage":
 			writeJSON(w, 200, g.usage(r.URL.Query().Get("limit")))
 		case "models":
-			models, p := g.models(r.Context(), false)
+			view := obj{}
+			models, p := g.models(context.WithValue(r.Context(), catalogViewKey{}, view), false)
 			if p != nil {
-				writeProblem(w, p, false)
+				writeProblemData(w, p, false, obj{"catalogs": view})
 				return
 			}
-			writeJSON(w, 200, obj{"ok": true, "data": models})
+			writeJSON(w, 200, obj{"ok": true, "data": models, "catalogs": view})
 		default:
 			http.NotFound(w, r)
 		}
@@ -552,7 +587,7 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 	v, e := g.runAdmin(r.Context(), path, m)
 	if e != nil {
 		if prob, ok := e.(*problem); ok {
-			writeProblem(w, prob, false)
+			writeProblemData(w, prob, false, v)
 		} else {
 			writeProblem(w, fail(400, "admin", e.Error()), false)
 		}

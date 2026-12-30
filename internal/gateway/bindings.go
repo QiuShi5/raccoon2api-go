@@ -33,12 +33,12 @@ func (g *gateway) recoverBindings() error {
 			}
 			var d Account
 			b, e := os.ReadFile(g.path(uid))
-			if e != nil || decode(b, &d) != nil || d.UID != uid {
+			if e != nil || decodeAccountFile(b, &d) != nil || d.UID != uid {
 				return errors.New("cannot read account during proxy rollback")
 			}
 			if d.Slot == target {
 				d.Slot = ""
-				if err := atomicSave(g.path(uid), d); err != nil {
+				if err := saveAccountFile(g.path(uid), d); err != nil {
 					return err
 				}
 			}
@@ -74,7 +74,7 @@ func (g *gateway) commitSettingsLocked(next Settings, ids []string, changes map[
 	for _, uid := range ids {
 		d := g.accounts[uid].Account
 		d.Slot = changes[uid]
-		if err := atomicSave(g.path(uid), d); err != nil {
+		if err := saveAccountFile(g.path(uid), d); err != nil {
 			return rollback()
 		}
 	}

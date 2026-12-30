@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -94,6 +95,8 @@ func atomicSave(path string, x any) error {
 }
 
 type Config struct {
+	ActivityUID      string            `json:"activity_uid"`
+	AutoDraw         bool              `json:"activity_auto_draw"`
 	GlobalRPM        int               `json:"global_rpm"`
 	GlobalDaily      int               `json:"global_daily_limit"`
 	RPM              int               `json:"rpm"`
@@ -128,6 +131,8 @@ type Config struct {
 	Threshold        int               `json:"err_threshold"`
 	Credit           int               `json:"credit_cooldown_seconds"`
 	Restrict         int               `json:"restrict_ttl_seconds"`
+	JSONStream       bool              `json:"json_stream_fallback"`
+	Failover         bool              `json:"chat_failover"`
 	Guard            bool              `json:"loop_guard"`
 	Extra            []string          `json:"chat_extra_fields"`
 	AutoClaim        bool              `json:"credits_auto_claim"`
@@ -157,6 +162,9 @@ func defaults() Settings {
 }
 func (s Settings) validate() error {
 	c := s.Config
+	if c.ActivityUID != "" && !validID.MatchString(c.ActivityUID) || c.AutoDraw && c.ActivityUID == "" {
+		return errors.New("请选择有效的活动账号")
+	}
 	if min(c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
 		return errors.New("request limits must be non-negative integers")
 	}
@@ -203,6 +211,10 @@ func (s Settings) validate() error {
 }
 
 type Account struct {
+	extra      map[string]json.RawMessage
+	pending    string
+	pendingAt  int64
+	rejected   string
 	RPM        int      `json:"rpm"`
 	Daily      int      `json:"daily_limit"`
 	Hold       string   `json:"hold,omitempty"`
@@ -241,28 +253,30 @@ type account struct {
 	// Immutable identity also available when there is no lock on the mutable snapshot.
 	UID string
 	Account
-	refreshMu, catalogMu, claimMu sync.Mutex
-	models                        map[string]obj
-	fetched, refreshed            time.Time
-	busy                          int
-	calls                         []time.Time
-	picks                         int64
-	version                       uint64
-	confirmed                     string // digest of the IAM token confirmed for this session
-	alertAt                       time.Time
-	storageError                  bool
-	imagePending                  float64
-	imageReservations             int
-	imageVersion                  uint64
-	active, controls              int
-	catalogFinished               time.Time
-	catalogErr                    *problem
+	refreshMu, catalogMu, claimMu, billMu sync.Mutex
+	models                                map[string]obj
+	fetched, refreshed                    time.Time
+	busy                                  int
+	calls                                 []time.Time
+	picks                                 int64
+	version                               uint64
+	confirmed                             string // digest of the IAM token confirmed for this session
+	alertAt                               time.Time
+	storageError                          bool
+	imagePending                          float64
+	imageReservations                     int
+	imageVersion                          uint64
+	active, controls                      int
+	catalogFinished                       time.Time
+	catalogErr                            *problem
 }
 type affinity struct {
 	uid   string
 	until time.Time
 }
 type gateway struct {
+	community                                              string
+	activity                                               activityWorker
 	budgetMu                                               sync.Mutex // always before mu, serializes the journal and review checkpoints
 	queueMu                                                sync.Mutex
 	budgetQueue                                            []*reservation
@@ -291,6 +305,8 @@ type gateway struct {
 	inflight                                               int
 	callbackPort                                           int
 	journal                                                sync.Mutex
+	usageRows                                              []obj
+	jobs                                                   jobCenter
 	attempts                                               map[string][]time.Time
 	replenishOnce                                          sync.Once
 	replenish                                              *replenishState
@@ -312,6 +328,10 @@ func newGateway(dir string) (*gateway, error) {
 	}
 	// Existing installations may have configured only the environment variable.
 	g.cfg.Config.GlobalConcurrent = envInt("RACCOON_MAX_CONCURRENT_CHAT", g.cfg.Config.GlobalConcurrent)
+	g.community = "https://community.xiaohuanxiong.com"
+	if g.origin != "https://xiaohuanxiong.com" {
+		g.community = g.origin
+	}
 	g.llm = base("WB_RACCOON_LLM_BASE", g.origin+"/api/web/llm/v2")
 	g.auth = base("WB_RACCOON_AUTH_BASE", g.origin+"/api/web/auth/v1")
 	g.points = base("WB_RACCOON_POINTS_BASE", g.origin+"/api/web/points/v1")
@@ -331,6 +351,12 @@ func newGateway(dir string) (*gateway, error) {
 		// Existing installations keep their original aggregate outbound cap
 		// until the administrator explicitly opts in to extra control slots.
 		g.cfg.Config.ControlReserve = 0
+		var existing obj
+		if decode(b, &existing) == nil {
+			if err := checkSettingsKeys(existing); err != nil {
+				log.Printf("settings.json migration warning: %v", err)
+			}
+		}
 		if e = decode(b, &g.cfg); e != nil {
 			return nil, e
 		}
@@ -372,20 +398,31 @@ func newGateway(dir string) (*gateway, error) {
 			return nil, e
 		}
 		var a Account
-		if decode(b, &a) != nil || a.UID+".json" != f.Name() {
+		if decodeAccountFile(b, &a) != nil || a.UID+".json" != f.Name() {
 			return nil, fmt.Errorf("invalid account %s", f.Name())
 		}
+		original := a
 		if a.Hold == "" && restricted(a.Reason) && a.Until > time.Now().Unix() {
 			a.Hold = "review"
 			a.HeldAt = time.Now().Unix()
 		}
-		if err := g.putLocked(a); err != nil {
+		if err := g.validateAccountLocked(&a); err != nil {
 			return nil, err
 		}
+		if lock := g.limits[a.UID]; lock != nil && lock.Review != "" {
+			a.Hold, a.Reason, a.HeldAt = "review", lock.Review, lock.Since
+		}
+		if !reflect.DeepEqual(original, a) {
+			if err := saveAccountFile(g.path(a.UID), a); err != nil {
+				return nil, err
+			}
+		}
+		g.accounts[a.UID] = &account{UID: a.UID, Account: a, version: 1}
 		g.usageIndex.add(g.accounts[a.UID].Account)
 	}
 	g.usageIndex = nil
 	g.loadRiskHistory()
+	g.loadUsage()
 	return g, nil
 }
 func (g *gateway) path(id string) string { return filepath.Join(g.dir, "raccoon", id+".json") }
@@ -420,7 +457,14 @@ func expiry(exp int64, at string) int64 {
 	return exp
 }
 func (g *gateway) saveLocked(a *account, d Account) error {
-	if e := atomicSave(g.path(d.UID), d); e != nil {
+	if d.pending != "" && (d.Refresh == "" || d.pending != digest(d.Refresh)) {
+		d.pending = ""
+		d.pendingAt = 0
+	}
+	if d.pending == "" || d.rejected != "" && d.rejected != digest(d.Access) {
+		d.rejected = ""
+	}
+	if e := saveAccountFile(g.path(d.UID), d); e != nil {
 		a.storageError = true
 		return errors.New("cannot persist account")
 	}

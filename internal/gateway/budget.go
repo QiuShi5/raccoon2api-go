@@ -23,7 +23,7 @@ type reservation struct {
 }
 
 func controlRequest(rt route, kind string) bool {
-	return rt.owner != nil && (rt.reauth || kind == "refresh" || kind == "catalog" || kind == "points" || kind == "auth")
+	return rt.owner != nil && (rt.reauth || kind == "refresh" || kind == "catalog" || kind == "points" || kind == "activity" || kind == "draw" || kind == "auth")
 }
 
 func (g *gateway) begin(ctx context.Context, rt route, kind string) (context.Context, *permit, *problem) {

@@ -40,10 +40,22 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	defer a.catalogMu.Unlock()
 	g.mu.Lock()
 	if g.cfg.Config.Stop {
-		m := a.models
+		m, at, ttl, key := a.models, a.fetched, g.cfg.Config.TTL, g.cacheKeyLocked(a)
 		g.mu.Unlock()
-		if len(m) > 0 && !force {
+		if !force && len(m) > 0 {
+			catalogSource(ctx, a.UID, "memory", at, ttl)
 			return m, nil
+		}
+		if _, admin := ctx.Value(catalogViewKey{}).(obj); admin && !force {
+			s := g.snapshot(a.UID, "catalog", key)
+			g.mu.Lock()
+			valid := g.accounts[a.UID] == a && g.cfg.Config.Stop && g.cacheKeyLocked(a) == key
+			g.mu.Unlock()
+			if valid && len(s.Models) > 0 {
+				catalogSource(ctx, a.UID, "disk", time.Unix(s.At, 0), ttl)
+				return s.Models, nil
+			}
+			catalogSource(ctx, a.UID, "missing", time.Time{}, ttl)
 		}
 		return nil, localFailure(503, "outbound_stopped", "出站已停止，无可用缓存")
 	}
@@ -59,6 +71,7 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	}
 	if len(a.models) > 0 && (a.fetched.After(started) || !force && time.Since(a.fetched) < seconds(g.cfg.Config.TTL)) {
 		m := a.models
+		catalogSource(ctx, a.UID, "memory", a.fetched, g.cfg.Config.TTL)
 		g.mu.Unlock()
 		return m, nil
 	}
@@ -81,14 +94,18 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 		return nil, p
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if a.version != version || g.accounts[a.UID] != a {
+		g.mu.Unlock()
 		return nil, fail(409, "changed", "account changed")
 	}
 	a.models = m
 	a.fetched = time.Now()
 	a.catalogFinished = a.fetched
 	a.catalogErr = nil
+	s := snapshot{Key: g.cacheKeyLocked(a), At: a.fetched.Unix(), Models: m}
+	catalogSource(ctx, a.UID, "upstream", a.fetched, g.cfg.Config.TTL)
+	g.mu.Unlock()
+	g.saveSnapshot(a.UID, "catalog", s)
 	return m, nil
 }
 func alias(id string, aliases map[string]string) string {
@@ -250,6 +267,9 @@ func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *prob
 		busy, unknown, missing := false, false, false
 		var last *problem
 		for _, a := range g.candidates(session) {
+			if a.UID == x.exclude {
+				continue
+			}
 			if ctx.Err() != nil {
 				return nil, "", netProblem(ctx.Err())
 			}

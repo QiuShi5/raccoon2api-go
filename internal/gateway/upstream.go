@@ -25,6 +25,7 @@ type problem struct {
 	Wait          int64
 	Local         bool
 	Handled       bool
+	unsent        bool
 	authVersion   uint64 // only applies to authentication failures
 }
 
@@ -132,13 +133,18 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")
 	}
-	var reused atomic.Bool
+	var reused, connected, written atomic.Bool
 	started := time.Now()
 	var dns, connect, handshake, ttfb atomic.Int64
 	start := func(n *atomic.Int64) { n.Store(-time.Since(started).Nanoseconds()) }
 	end := func(n *atomic.Int64) { n.Add(time.Since(started).Nanoseconds()) }
 	trace := &httptrace.ClientTrace{
-		GotConn:  func(i httptrace.GotConnInfo) { reused.Store(i.Reused) },
+		GotConn: func(i httptrace.GotConnInfo) { connected.Store(true); reused.Store(i.Reused) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				written.Store(true)
+			}
+		},
 		DNSStart: func(httptrace.DNSStartInfo) { start(&dns) }, DNSDone: func(httptrace.DNSDoneInfo) { end(&dns) },
 		ConnectStart: func(string, string) { start(&connect) }, ConnectDone: func(string, string, error) { end(&connect) },
 		TLSHandshakeStart: func() { start(&handshake) }, TLSHandshakeDone: func(tls.ConnectionState, error) { end(&handshake) },
@@ -152,6 +158,18 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 		return nil, p
 	}
 	resp, e := rt.client.Do(req.WithContext(httptrace.WithClientTrace(child, trace)))
+	if tr, ok := ctx.Value(traceKey{}).(*requestTrace); ok {
+		tr.outbound++
+		if ticket.kind == "inference" || ticket.kind == "image" {
+			if written.Load() || resp != nil {
+				tr.posts++
+			}
+			tr.upstream = 0
+			if resp != nil {
+				tr.upstream = resp.StatusCode
+			}
+		}
+	}
 	if e == nil {
 		resp.Body = &accountedBody{resp.Body, ticket, resp.StatusCode}
 	} else {
@@ -179,7 +197,10 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 	}
 	g.mu.Unlock()
 	if e != nil {
-		return nil, netProblem(e)
+		p := netProblem(e)
+		var op *net.OpError
+		p.unsent = !connected.Load() && !written.Load() && errors.As(e, &op) && op.Op == "dial"
+		return nil, p
 	}
 	return resp, nil
 }
@@ -207,11 +228,14 @@ func readJSON(resp *http.Response, limit int64) (raw []byte, decoded obj, proble
 		}
 		return nil, nil, fail(502, "invalid_response", "expected an upstream JSON object")
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, nil, fail(502, "redirect", "unexpected upstream redirect")
+	}
 	return b, m, classify(resp.StatusCode, m)
 }
 func (g *gateway) jsonCall(ctx context.Context, rt route, path string, in obj) (out obj, issue *problem) {
 	defer func() {
-		if rt.owner != nil && issue != nil && (issue.Status != 401 || strings.HasSuffix(path, "/refresh")) {
+		if rt.owner != nil && issue != nil && issue.Status != 401 {
 			g.penalize(rt.owner, issue)
 		}
 	}()
@@ -272,6 +296,43 @@ func (g *gateway) token(ctx context.Context, a *account, failed string) (issue *
 	return nil
 }
 
+// Only a definite rejection or local failure clears the rotation marker.
+// Validate both envelopes before unwrapping, including conflicting UID fields.
+func (g *gateway) rotate(ctx context.Context, rt route, refresh string) (obj, *problem, bool) {
+	ctx, cancel := context.WithTimeout(ctx, seconds(g.config().Timeout))
+	defer cancel()
+	resp, p := g.send(ctx, rt, g.auth+"/refresh", "application/json", encode(obj{"refresh_token": refresh}), nil)
+	if p != nil {
+		return nil, p, p.Local || p.unsent
+	}
+	_, outer, p := readJSON(resp, 8<<20)
+	if p != nil {
+		refused := resp.StatusCode >= 400 && resp.StatusCode < 499 && resp.StatusCode != 408 ||
+			resp.StatusCode >= 200 && resp.StatusCode < 300 && (p.Status == 401 || p.Status == 429 || restricted(p.Code))
+		return nil, p, refused
+	}
+	m := object(outer["data"])
+	if m == nil {
+		m = outer
+	}
+	for _, key := range []string{"access_token", "accessToken", "token", "refresh_token", "refreshToken"} {
+		if v := m[key]; v != nil {
+			if _, ok := v.(string); !ok {
+				return nil, fail(502, "refresh", "invalid credential response"), false
+			}
+		}
+	}
+	access := first(m, "access_token", "accessToken", "token")
+	replacement := first(m, "refresh_token", "refreshToken")
+	if access == "" || len(access) > 16384 || strings.ContainsAny(access, " \t\r\n") || len(replacement) > 16384 || strings.ContainsAny(replacement, "\r\n") {
+		return nil, fail(502, "refresh", "invalid credential response"), false
+	}
+	if !consistentIdentity(rt.owner.UID, outer, access) || !consistentIdentity(rt.owner.UID, m, access) {
+		return nil, fail(401, "refresh", "account mismatch"), false
+	}
+	return m, nil, false
+}
+
 // Caller holds the account's refreshMu.
 func (g *gateway) refreshLocked(ctx context.Context, a *account, failed string, at time.Time) *problem {
 	rt, p := g.routeFor(ctx, a)
@@ -280,9 +341,13 @@ func (g *gateway) refreshLocked(ctx context.Context, a *account, failed string, 
 	}
 	g.mu.Lock()
 	exp, refresh, skew, updated := a.Exp, a.Refresh, g.cfg.Config.Skew, a.refreshed
+	rejected := a.rejected != ""
 	g.mu.Unlock()
 	if failed != "" && failed != rt.access {
 		return nil
+	}
+	if rejected {
+		return localFailure(403, "refresh_uncertain", "旧凭据已被拒绝，续期结果未知，请重新授权")
 	}
 	// A legacy six-hour window would rotate an ordinary two-hour token on every busy minute.
 	skew = min(skew, 300)
@@ -298,28 +363,48 @@ func (g *gateway) refreshLocked(ctx context.Context, a *account, failed string, 
 		}
 		return fail(401, "auth", "login required")
 	}
-	m, p := g.jsonCall(ctx, rt, g.auth+"/refresh", obj{"refresh_token": refresh})
+	// Persist intent before a single-use credential can leave the process.
+	// A crash after dispatch must never cause an automatic resubmission.
+	if p := g.beginRotation(a, rt, refresh, failed != ""); p != nil {
+		if p.Code == "refresh_uncertain" && failed == "" && exp > time.Now().Unix() {
+			return nil
+		}
+		return p
+	}
+	m, p, refused := g.rotate(ctx, rt, refresh)
 	if p != nil {
+		if refused {
+			g.clearRotation(a, refresh)
+		} else {
+			g.audit(obj{"event": "refresh_uncertain", "account": a.UID, "code": p.Code})
+		}
+		g.mu.Lock()
+		changed := g.accounts[a.UID] != a || a.version != rt.version || a.Access != rt.access || a.Refresh != refresh
+		g.mu.Unlock()
+		if changed && !p.Handled {
+			return localFailure(409, "changed", "账号已更新")
+		}
+		if p.Status == 401 {
+			p.authVersion = rt.version
+		}
+		if !p.Local && p.Status >= 500 && failed == "" && exp > time.Now().Unix() && ctx.Err() == nil {
+			return nil
+		}
 		return p
 	}
 	access := first(m, "access_token", "accessToken", "token")
-	if access == "" {
-		return fail(401, "refresh", "empty access token")
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if a.version != rt.version || a.Access != rt.access || a.Refresh != refresh || g.accounts[a.UID] != a {
 		return fail(409, "changed", "account changed")
 	}
 	d := a.Account
-	if id := first(m, "uid", "user_id"); id != "" && id != d.UID && !strings.HasPrefix(d.UID, "pu-") {
-		return fail(401, "refresh", "account mismatch")
-	}
+	d.pending, d.pendingAt, d.rejected = "", 0, ""
 	d.Access = access
 	if t := first(m, "refresh_token", "refreshToken"); t != "" {
 		d.Refresh = t
 	}
-	d.Exp = expiry(int64(number(m["expires_at"])), access)
+	d.Exp = expiry(int64(number(first(m, "expires_at", "expiresAt", "expire_time", "expireTime"))), access)
 	expired := d.Exp != 0 && d.Exp <= time.Now().Unix()
 	if err := g.saveLocked(a, d); err != nil {
 		a.Account = d
@@ -423,5 +508,67 @@ func (g *gateway) alert(c Config, id, code string) {
 		r.Body.Close()
 	} else {
 		log.Print("alert delivery failed")
+	}
+}
+
+// Unverified claims may conflict with an established UID. They can veto a
+// rotation but cannot assign an identity. IAM subject IDs use a separate namespace.
+func consistentIdentity(uid string, data obj, access string) bool {
+	claims := jwt(access)
+	if strings.HasPrefix(uid, "pu-") && len(uid) == 19 {
+		// A locally generated ID is not a provider UID. Still reject any
+		// conflict between two explicit identifiers supplied by upstream.
+		uid = ""
+	}
+	for _, m := range []obj{data, claims} {
+		for _, k := range []string{"uid", "user_id", "userId"} {
+			if v := str(m[k]); v != "" {
+				if uid != "" && uid != v {
+					return false
+				}
+				uid = v
+			}
+		}
+	}
+	if uid != "" && !isIAM(access) && first(claims, "uid", "user_id", "userId") == "" {
+		if sub := str(claims["sub"]); sub != "" && sub != uid {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *gateway) beginRotation(a *account, rt route, refresh string, rejected bool) *problem {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accounts[a.UID] != a || a.version != rt.version || a.Access != rt.access || a.Refresh != refresh {
+		return localFailure(409, "changed", "账号已更新")
+	}
+	d := a.Account
+	if rejected {
+		d.rejected = digest(rt.access)
+	}
+	if a.pending == digest(refresh) {
+		if rejected && a.rejected == "" {
+			if err := g.saveLocked(a, d); err != nil {
+				return localFailure(503, "account_storage", "无法保存凭据状态")
+			}
+		}
+		return localFailure(403, "refresh_uncertain", "上次续期结果未知，请重新授权")
+	}
+	d.pending, d.pendingAt = digest(refresh), time.Now().Unix()
+	if err := g.saveLocked(a, d); err != nil {
+		return localFailure(503, "account_storage", "无法保存续期状态，已停止续期")
+	}
+	return nil
+}
+
+func (g *gateway) clearRotation(a *account, refresh string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.accounts[a.UID] == a && a.Refresh == refresh && a.pending == digest(refresh) {
+		d := a.Account
+		d.pending, d.pendingAt = "", 0
+		_ = g.saveLocked(a, d)
 	}
 }

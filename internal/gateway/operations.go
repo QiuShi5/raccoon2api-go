@@ -139,6 +139,7 @@ func (g *gateway) scheduler(ctx context.Context) {
 func (g *gateway) record(row obj) {
 	g.journal.Lock()
 	defer g.journal.Unlock()
+	g.rememberUsage(row)
 	path := filepath.Join(g.dir, "usage.jsonl")
 	if f, e := os.Stat(path); e == nil && f.Size() > 32<<20 {
 		if e = os.Rename(path, path+".1"); e != nil {
@@ -162,29 +163,16 @@ func (g *gateway) usage(limit string) obj {
 	}
 	n = min(n, 2000)
 	g.journal.Lock()
-	defer g.journal.Unlock()
-	rows := []obj{}
-	f, e := os.Open(filepath.Join(g.dir, "usage.jsonl"))
-	if e == nil {
-		defer f.Close()
-		if info, e := f.Stat(); e == nil && info.Size() > int64(n)*4096 {
-			_, _ = f.Seek(-int64(n)*4096, io.SeekEnd)
-		}
-		s := bufio.NewScanner(f)
-		for s.Scan() {
-			var row obj
-			if decode(s.Bytes(), &row) == nil && row != nil {
-				rows = append(rows, row)
-			}
-		}
-	}
-	if len(rows) > n {
-		rows = rows[len(rows)-n:]
-	}
-	var total, failed int
+	rows := append([]obj{}, g.usageRows[max(0, len(g.usageRows)-n):]...)
+	g.journal.Unlock()
+	var total, failed, localRejected, posts int
 	byModel, byAccount := map[string]int{}, map[string]int{}
 	for _, row := range rows {
+		posts += int(number(row["upstream_posts"]))
 		if number(row["status"]) >= 400 {
+			if row["local"] == true && number(row["outbound_count"]) == 0 {
+				localRejected++
+			}
 			failed++
 		}
 		u := object(row["usage"])
@@ -193,8 +181,67 @@ func (g *gateway) usage(limit string) obj {
 		} else {
 			total += int(number(first(u, "input_tokens", "prompt_tokens")) + number(first(u, "output_tokens", "completion_tokens")))
 		}
-		byModel[str(row["model"])]++
-		byAccount[str(row["account"])]++
+		if model := first(row, "model", "requested_model"); model != "" {
+			byModel[model]++
+		}
+		if uid := str(row["account"]); uid != "" {
+			byAccount[uid]++
+		}
 	}
-	return obj{"ok": true, "rows": rows, "summary": obj{"requests": len(rows), "failed": failed, "total_tokens": total, "by_model": byModel, "by_account": byAccount}}
+	return obj{"ok": true, "rows": rows, "summary": obj{"requests": len(rows), "failed": failed, "local_rejections": localRejected, "upstream_posts": posts, "total_tokens": total, "by_model": byModel, "by_account": byAccount}}
+}
+
+type traceKey struct{}
+type requestTrace struct {
+	id, previous, reason      string
+	posts, upstream, outbound int
+}
+
+// Restrict logs to numeric counters. Upstream extensions may contain echoed text.
+func usageDetails(raw obj) obj {
+	out := obj{}
+	for _, k := range []string{"total_tokens", "prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"} {
+		if n, e := strconv.Atoi(str(raw[k])); e == nil && n >= 0 {
+			out[k] = n
+		}
+	}
+	for _, k := range []string{"prompt_tokens_details", "completion_tokens_details", "input_tokens_details", "output_tokens_details"} {
+		d := obj{}
+		for _, name := range []string{"cached_tokens", "reasoning_tokens", "audio_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens"} {
+			if n, e := strconv.Atoi(str(object(raw[k])[name])); e == nil && n >= 0 {
+				d[name] = n
+			}
+		}
+		if len(d) > 0 {
+			out[k] = d
+		}
+	}
+	return out
+}
+
+func (g *gateway) rememberUsage(row obj) {
+	g.usageRows = append(g.usageRows, row)
+	if len(g.usageRows) > 2000 {
+		g.usageRows[0] = nil
+		g.usageRows = g.usageRows[1:]
+	}
+}
+func (g *gateway) loadUsage() {
+	for _, suffix := range []string{".1", ""} {
+		f, e := os.Open(filepath.Join(g.dir, "usage.jsonl"+suffix))
+		if e != nil {
+			continue
+		}
+		if st, e := f.Stat(); e == nil && st.Size() > 8<<20 {
+			_, _ = f.Seek(-(8 << 20), io.SeekEnd)
+		}
+		s := bufio.NewScanner(f)
+		for s.Scan() {
+			var row obj
+			if decode(s.Bytes(), &row) == nil && row != nil {
+				g.rememberUsage(row)
+			}
+		}
+		f.Close()
+	}
 }

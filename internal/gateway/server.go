@@ -155,6 +155,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case g.handlers <- struct{}{}:
 		defer func() { <-g.handlers }()
 	default:
+		// The handler gate runs before normal API dispatch. Only record
+		// authenticated inference calls, never guesses or arbitrary paths.
+		if r.Method == "POST" && (equal(bearer(r), g.key) || equal(r.Header.Get("X-Api-Key"), g.key)) {
+			path := strings.TrimPrefix(r.URL.Path, "/v1")
+			switch path {
+			case "/messages", "/chat/completions", "/images/generations", "/images/edits":
+				id := nonce(12)
+				w.Header().Set("X-Request-ID", id)
+				g.record(obj{"ts": time.Now().Unix(), "request_id": id, "kind": strings.TrimPrefix(path, "/"),
+					"http_status": 503, "status": 503, "local": true, "error": "busy", "attempts": 0, "upstream_posts": 0, "outbound_count": 0})
+			}
+		}
 		writeProblem(w, fail(503, "busy", "too many requests"), false)
 		return
 	}
@@ -205,6 +217,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Session-ID")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, Retry-After")
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(204)
 		return
@@ -215,7 +228,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, fail(401, "invalid_api_key", "invalid gateway key"), anth)
 		return
 	}
-	if g.config().Stop && path != "/messages/count_tokens" {
+	if g.config().Stop && r.Method != "POST" {
 		writeProblem(w, localFailure(503, "outbound_stopped", "所有出站请求已停止"), anth)
 		return
 	}
@@ -245,10 +258,12 @@ func Run(ctx context.Context, addr string, g *gateway) error {
 	}
 	srv := http.Server{Addr: addr, Handler: g, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	go g.scheduler(ctx)
+	go g.activityLoop(ctx)
 	go g.feihuSchedulerLoop(ctx)
 	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()
+		g.jobs.stop("", true)
 		drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(drain)

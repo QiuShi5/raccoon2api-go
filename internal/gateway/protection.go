@@ -165,6 +165,7 @@ func localFailure(status int, code, msg string) *problem {
 type backgroundKey struct{}
 type creditCheckKey struct{}
 type permit struct {
+	requestID  string
 	g          *gateway
 	a          *account
 	kind       string
@@ -178,6 +179,10 @@ type permit struct {
 
 func category(path string) string {
 	switch {
+	case strings.HasSuffix(path, "/lottery/draw"):
+		return "draw"
+	case strings.Contains(path, "/community/v1/activities/"):
+		return "activity"
 	case strings.HasSuffix(path, "/refresh"):
 		return "refresh"
 	case strings.HasSuffix(path, "/model_catalog"):
@@ -228,6 +233,9 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		return ctx, nil, localFailure(503, "paused", "后台任务暂停")
 	}
 	if a != nil {
+		if (kind == "activity" || kind == "draw") && (cfg.ActivityUID != a.UID || kind == "draw" && !cfg.AutoDraw) {
+			return ctx, nil, localFailure(409, "activity_changed", "活动配置已变更")
+		}
 		if g.accounts[a.UID] != a || a.version != rt.version || (!rt.reauth && a.Access != rt.access) || bg && a.TasksOff {
 			return ctx, nil, localFailure(409, "changed", "账号已变更")
 		}
@@ -263,6 +271,9 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 	}
 	child, cancel := context.WithCancel(ctx)
 	ticket := &permit{g: g, a: a, kind: kind, cancel: cancel, start: now, background: bg, control: control, version: rt.version}
+	if tr, ok := ctx.Value(traceKey{}).(*requestTrace); ok {
+		ticket.requestID = tr.id
+	}
 	g.outbound[ticket] = struct{}{}
 	g.active++
 	if control {
@@ -301,7 +312,7 @@ func (t *permit) finish(status int) {
 		if t.a != nil {
 			uid = t.a.UID
 		}
-		g.audit(obj{"event": "request", "account": uid, "kind": t.kind, "background": t.background, "status": status, "elapsed_ms": time.Since(t.start).Milliseconds()})
+		g.audit(obj{"event": "request", "request_id": t.requestID, "account": uid, "kind": t.kind, "background": t.background, "status": status, "elapsed_ms": time.Since(t.start).Milliseconds()})
 	})
 }
 
@@ -325,7 +336,7 @@ func (t *permit) observe(p *problem) {
 		if t.a != nil {
 			id = t.a.UID
 		}
-		t.g.audit(obj{"event": "error", "kind": t.kind, "account": id, "status": p.Status, "code": p.Code, "background": t.background})
+		t.g.audit(obj{"event": "error", "request_id": t.requestID, "kind": t.kind, "account": id, "status": p.Status, "code": p.Code, "background": t.background})
 	}
 }
 

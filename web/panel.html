@@ -221,6 +221,8 @@ details.adv summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--te
 
 @media(max-width:1080px){.metrics{grid-template-columns:repeat(2,1fr)}.set-grid.cols-3{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:860px){
+ .topbar-inner{padding:0 14px;gap:8px}
+ .topbar-right{gap:6px}
  .brand-sub{display:none}
  .shell{display:block;padding:14px 14px 90px}
  .sidebar{position:sticky;top:62px;z-index:15;display:flex;gap:4px;overflow-x:auto;padding:7px;border-radius:12px;margin-bottom:16px}
@@ -237,6 +239,12 @@ details.adv summary{cursor:pointer;font-weight:600;font-size:13px;color:var(--te
  .status-pill .txt{display:none}
  .set-sticky{position:static}
 }
+@media(max-width:420px){
+ .brand{gap:6px;font-size:15px}
+ .topbar-inner{padding:0 10px}
+ .topbar-right .btn.sm{padding:0 6px}
+}
+@media(max-width:350px){.brand span:nth-child(2){display:none}}
 </style>
 <header class="topbar">
  <div class="topbar-inner">
@@ -356,6 +364,8 @@ async function api(path,data,method){
  const r=await fetch('/admin/'+path,{method:method||(data?'POST':'GET'),headers:{'Content-Type':'application/json','X-Raccoon-Admin':'1'},body:data?JSON.stringify(data):undefined})
  if(r.status===401){showLogin();if($('modal').open)$('modal').close()}
  let x;try{x=await r.json()}catch{x={}}
+ if(!r.ok&&Array.isArray(x.results))return x
+ if(!r.ok&&x.catalogs)return x
  if(!r.ok)throw Error(x.error?.message||(typeof x.error==='string'?x.error:'')||'操作失败 ('+r.status+')')
  return x
 }
@@ -373,11 +383,12 @@ function modal(title){
 
 function inspect(title,x){
  const f=modal(title)
+ if(x?.skipped?.length)f.append(node('div','未执行账号 · '+x.skipped.join('、'),'caution mb10'))
  if(x&&Array.isArray(x.results)&&x.results.length){
   const list=node('div',null,'result-list')
   for(const r of x.results){
    const item=node('div',null,'result-item')
-   item.append(node('span',r.ok!==false?'成功':'失败','badge '+(r.ok!==false?'green':'red')))
+   item.append(node('span',r.skipped?'未执行':r.ok!==false?'成功':'失败','badge '+(r.skipped?'gray':r.ok!==false?'green':'red')))
    const main=node('div',null,'r-main')
    if(r.uid)main.append(node('div',r.uid,'strong'))
    if(r.error)main.append(node('div','错误：'+r.error,'muted fs12'))
@@ -389,7 +400,7 @@ function inspect(title,x){
  }
  const det=node('details',null,'adv')
  if(!x||!Array.isArray(x.results))det.open=true
- det.append(node('summary',null,'查看完整 JSON 返回'))
+ det.append(node('summary','查看完整 JSON 返回'))
  det.append(node('pre',JSON.stringify(x,null,2),'inspect-json'))
  f.append(det)
  if(x&&x.ok===false)$('warn').textContent='部分或全部操作未成功，详情见上方结果'
@@ -414,6 +425,7 @@ function accountStatus(x){
  if(x.storage_error)return badge('保存失败','red')
  if(x.hold==='review')return badge('待人工确认','red')
  if(x.disabled)return badge('已停用','gray')
+ if(x.refresh_uncertain){const b=badge('续期待核实','amber');b.title='上次续期结果未知，请重新授权。';return b}
  if(x.hold==='login')return badge('需重新授权','amber')
  if(x.hold==='credits')return badge('积分不足','amber')
  if(x.quota_block)return badge(x.quota_block.endsWith('daily')?'今日已达上限':'分钟已达上限','amber')
@@ -553,7 +565,7 @@ const DEFAULT_RACCOON={
  models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
- loop_guard:true,credits_auto_claim:false,callback_base:'',
+ json_stream_fallback:false,chat_failover:false,loop_guard:true,credits_auto_claim:false,callback_base:'',
  soft_cooldown_seconds:60,soft_cooldown_max_seconds:600,auth_cooldown_seconds:60,auth_cooldown_max_seconds:1800,
  err_cooldown_seconds:600,err_threshold:3,credit_cooldown_seconds:43200,restrict_ttl_seconds:14400,
  chat_extra_fields:[],alert_webhook_url:'',alert_webhook_kind:'json',alert_dedup_seconds:1800
@@ -564,6 +576,8 @@ const SET_GROUPS=[
   {k:'images_enabled',t:'bool',label:'启用图像生成',desc:'允许图像生成模型请求'},
   {k:'include_upstream_hidden',t:'bool',label:'包含上游隐藏模型',desc:'拉取目录时包含上游标记为隐藏的模型'},
   {k:'credits_auto_claim',t:'bool',label:'自动检查积分',desc:'定期查询余额，北京时间 08:00 后检查每日领取状态'},
+  {k:'json_stream_fallback',t:'bool',label:'完整 JSON 转 SSE',desc:'仅在 OpenAI 上游返回完整候选时转换，不会重新请求模型'},
+  {k:'chat_failover',t:'bool',label:'对话故障切换',desc:'拨号失败或明确拒绝扣费时，最多换一个授权账号。限流、风控和结果未知时停止'},
   {k:'loop_guard',t:'bool',label:'循环输出保护',desc:'检测上游重复循环输出并中断返回 502'},
   {k:'chat_extra_fields',t:'tags',label:'透传额外请求字段',desc:'允许客户端传入白名单外的请求字段，回车或逗号添加'}
  ]},
@@ -1090,10 +1104,109 @@ const TAB_DEFS=[
  {title:'服务设置',desc:'参数、超时与告警',icon:'settings'},
  {title:'请求限制',desc:'并发、分钟与每日额度',icon:'sliders'},
  {title:'风险事件',desc:'账号暂停、恢复与审计',icon:'shield'},
- {title:'自动补号',desc:'飞狐接码、自动注册与补号',icon:'zap'}
+ {title:'自动补号',desc:'飞狐接码、自动注册与补号',icon:'zap'},
+ {title:'任务中心',desc:'批量维护与进度',icon:'clock'},
+ {title:'社区活动',desc:'签到核对与抽奖',icon:'bell'}
 ]
 
+const jobNames={'credits/refresh':'刷新余额',test:'刷新目录',keepalive:'检查续期',checkin:'核对每日积分'}
+const jobLabels={queued:'等待中',running:'执行中',completed:'已完成',failed:'有失败',cancelled:'已取消',cancelling:'取消中'}
+let jobsTimer
+function newJob(uids){
+ if(!uids.length)throw Error('请先勾选账号')
+ const form=modal('新建维护任务')
+ const action=field(form,'已选 '+uids.length+' 个账号','','select')
+ for(const [k,v] of Object.entries(jobNames))action.append(new Option(v,k))
+ form.append(btn('提交任务',async()=>{
+  await api('jobs/start',{action:action.value,uids})
+  $('modal').close()
+  if(tab===8)await render();else await switchTab(8)
+ },'primary'))
+}
+async function renderJobs(v){
+ const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
+ v.append(pageHeader('任务中心','在账号池勾选目标账号后提交任务。任务按顺序执行，保留本次启动以来最近 32 条记录。',[
+  btn('刷新',render),btn('为全部启用账号建任务',()=>newJob(all),'primary')
+ ]))
+ const {card}=cardShell('最近任务','clock'),host=node('div')
+ card.append(host);v.append(card)
+ const poll=async()=>{
+  const data=await api('jobs')
+  if(tab!==8||!host.isConnected)return
+  const rows=data.jobs.map(j=>{
+   const ops=node('div',null,'row-actions')
+   ops.append(btn('详情',()=>inspect(jobNames[j.action],j),'sm'))
+   if(!j.finished_at)ops.append(btn('取消',async()=>{await api('jobs/cancel',{id:j.id});await render()},'sm danger'))
+   const done=j.results.length,failed=j.results.filter(r=>!r.ok).length
+   return [new Date(j.created_at*1000).toLocaleString(),jobNames[j.action],badge(jobLabels[j.state],j.state==='failed'?'red':j.state==='completed'?'green':'gray'),done+' / '+j.total,failed,j.total-done,ops]
+  })
+  host.replaceChildren(buildTable(['创建时间','任务','状态','已处理','失败','未执行','操作'],rows,'还没有维护任务。'))
+  if(data.jobs.some(j=>!j.finished_at))jobsTimer=setTimeout(()=>poll().catch(handle),1800)
+ }
+ await poll()
+}
+async function renderActivity(v){
+ const x=await api('activity');if(tab!==9)return
+ const d=x.draw,last=x.last||{}
+ v.append(pageHeader('社区活动','2026 冬季活动 · 北京时间 08:00 后每 30 分钟核对一次。仅选择你有权使用并已完成活动授权的账号。',[btn('刷新状态',render)]))
+ const {card}=cardShell('签到与抽奖','bell','参加活动、同意规则和发送当日案例需要本人在官方桌面端完成。网关会复核签到，未确认时不会抽奖。')
+ const uid=field(card,'自动检查账号','','select')
+ uid.append(new Option('关闭活动自动化',''))
+ for(const a of state.accounts)uid.append(new Option((a.nickname||a.uid)+' · '+a.uid,a.uid))
+ uid.value=x.uid
+ const label=node('label',null,'bar mb10'),draw=node('input')
+ label.style.flexWrap='nowrap';draw.style.flexShrink='0'
+ draw.type='checkbox';draw.checked=x.auto_draw;draw.disabled=!uid.value
+ uid.onchange=()=>{draw.checked=false;draw.disabled=!uid.value}
+ label.append(draw,node('span','签到已确认且有剩余次数时，每天自动使用一次抽奖机会'))
+ const ops=node('div',null,'bar')
+ ops.append(btn('保存活动设置',async()=>{
+  if(draw.checked&&!confirm('确认授权 '+uid.value+' 使用现有抽奖机会？开启后手动核对和定时检查都可能执行抽奖。'))return
+  await api('settings',{raccoon:{activity_uid:uid.value,activity_auto_draw:draw.checked}})
+  await load();notice('活动设置已保存')
+ },'primary'))
+ if(x.uid)ops.append(btn(x.auto_draw?'核对并按设置抽奖':'立即核对签到',async()=>{
+  if(uid.value!==x.uid||draw.checked!==x.auto_draw)throw Error('请先保存活动设置')
+  try{await api('activity/check',{uid:x.uid})}finally{await render()}
+ }))
+ if(!state.raccoon.outbound_stopped){
+  const link=node('a','前往官方活动页','btn');link.href=x.page;link.rel='noopener noreferrer';link.target='_blank';ops.append(link)
+ }
+ card.append(label,ops);v.append(card)
+ if(!x.uid)return
+ const status=cardShell('最近核对 · '+x.uid,'activity').card
+ const labels={manual_required:'请在官方客户端完成签到',checked:'已签到',inactive:'当日不在活动日历中'}
+ if(last.error||x.draw_error)status.append(node('div',x.draw_error||('检查失败 · '+last.error),'caution mb10'))
+ status.append(buildTable(['核对时间','当日状态','累计签到','剩余次数','坚果余额'],last.day?[[new Date(last.checked_at*1000).toLocaleString(),labels[last.status]||'未确认',last.days,last.draw_count,last.nuts]]:[],'尚未核对。'))
+ if(d){
+  const row=node('div',null,'bar')
+  row.append(node('strong',d.day+' · '+({pending:'抽奖结果待核实',reviewed:'已人工核对',confirmed:'已抽奖'}[d.state])),node('span',d.prize||''),node('span',d.request_id,'mono fs12'))
+  if(d.state==='pending')row.append(btn('已核对官方记录',async()=>{
+   if(!confirm('确认已在官方页面核实本次抽奖？本日不会再次抽奖。'))return
+   await api('activity/resolve',{uid:x.uid,request_id:d.request_id,confirm:true});await render()
+  },'sm'))
+  status.append(row)
+ }
+ v.append(status)
+}
+function balanceText(x){
+ if(x.balance?.available_points==null)return '未查询'
+ const stale=!x.credit_at||Date.now()/1000-x.credit_at>3600
+ const b=node('span',Number(x.balance.available_points).toLocaleString()+(stale?' · 过期':''))
+ b.title=x.credit_at?'余额更新于 '+new Date(x.credit_at*1000).toLocaleString():'更新时间未知'
+ return b
+}
+async function showBills(x){
+ const r=await api('accounts/credits',{uid:x.uid})
+ await load()
+ if(!r.bills_summary)return inspect('积分查询',r)
+ const f=modal('积分 · '+x.uid),s=r.bills_summary
+ f.append(node('div','可用 '+(r.data?.available_points??'—')+' · 最近 '+s.count+' 笔 · 收入 '+s.income+' · 支出 '+s.expense+' · 净变化 '+Number(s.net.toFixed(4)),'strong mb10'))
+ f.append(node('div',(r.bills_stale?'查询失败，显示上次成功记录':r.bills_cached?'账单缓存':'最新账单')+' · '+new Date(r.bills_at*1000).toLocaleString(),r.bills_stale?'caution':'muted'))
+ f.append(buildTable(['时间','类型','积分'],r.bills.items.map(b=>[b.created_at||b.grant_at,b.biz_type||b.type,b.points]),'暂无账单。'),btn('完整数据',()=>inspect('积分查询',r),'sm'))
+}
 async function render(){
+ clearTimeout(jobsTimer)
  const v=$('view');v.replaceChildren()
  const a=state.accounts||[],s=state.proxy_slots||[]
 
@@ -1110,6 +1223,8 @@ async function render(){
  if(tab===5)return renderBudgets(v)
  if(tab===6)return renderRisks(v)
  if(tab===7)return renderFeihu(v)
+ if(tab===8)return renderJobs(v)
+ if(tab===9)return renderActivity(v)
  if(tab===0){
   v.append(pageHeader('账号池管理','管理商汤小浣熊账号凭据、并发额度、代理绑定与调度权重',[
    btn('导入 JSON',()=>addAccount('json')),
@@ -1136,7 +1251,7 @@ async function render(){
    await load()
    if(!x.ok)inspect('批量操作结果',x);else notice('已'+(enabled?'启用':'停用')+' '+chosen.size+' 个账号')
   },'sm')
-  batchBar.append(selAll,batchCount,batchAct('批量启用',true),batchAct('批量停用',false))
+  batchBar.append(selAll,batchCount,btn('建任务',()=>newJob([...chosen]),'sm'),batchAct('批量启用',true),batchAct('批量停用',false))
   head.append(batchBar)
 
   const tb=node('div',null,'toolbar')
@@ -1171,10 +1286,10 @@ async function render(){
     const ops=node('div',null,'row-actions')
     ops.append(
      btn('管理',()=>edit(x),'sm'),
-     btn('积分',()=>change('accounts/credits',{uid:x.uid},true),'sm'),
+     btn('积分',()=>showBills(x),'sm'),
      btn(x.disabled?'启用':'停用',()=>change('accounts/'+(x.disabled?'enable':'disable'),{uid:x.uid}),x.disabled?'sm':'sm danger')
     )
-    return [cb,nameCell,accountStatus(x),Number(x.balance?.available_points||0).toLocaleString(),proxyLabel,conc,x.calls_hour||0,ops]
+    return [cb,nameCell,accountStatus(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })
    tableHost.replaceChildren(buildTable(['','账号 / UID','状态','可用积分','代理出口','并发(占用/上限)','近1小时','操作'],rows,'没有符合条件的账号。可点击右上角「添加账号」或「导入 JSON」。'))
    updateBatch()
@@ -1228,8 +1343,13 @@ async function render(){
    btn('刷新目录',()=>change('models/refresh',{},true))
   ]))
   let x=null,loadErr=''
-  try{x=await api('models')}catch(e){loadErr=e.message}
+  try{x=await api('models');loadErr=x.error?.message||''}catch(e){loadErr=e.message}
   if(tab!==2)return
+  if(x?.catalogs&&state.raccoon.outbound_stopped){
+   const box=cardShell('离线目录 · 仅供查看','clock').card
+   box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,({disk:'磁盘',memory:'内存',missing:'无缓存'})[m.source],m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.stale?'过期或缺失':'有效'])))
+   v.append(box)
+  }
   const all=x?.data||[]
   const {card}=cardShell('可用模型 ('+all.length+')','layers')
   if(loadErr){
@@ -1268,7 +1388,7 @@ async function render(){
   const sum=x.summary||{},req=Number(sum.requests||0),fail=Number(sum.failed||0)
   const mg=node('div',null,'metrics')
   mg.append(
-   metricCard('统计请求数',req,'最近窗口内总请求','activity',''),
+   metricCard('统计请求数',req,'推理提交 '+(sum.upstream_posts??'—')+' · 本地拒绝 '+(sum.local_rejections??'—'),'activity',''),
    metricCard('失败请求数',fail,'失败率 '+(req?(fail*100/req).toFixed(1):'0.0')+'%','shield','amber'),
    metricCard('总 Token 数',Number(sum.total_tokens||0).toLocaleString(),'输入 + 输出合计','layers','blue'),
    metricCard('平均成功率',req?((100-fail*100/req).toFixed(1))+'%':'100%','按返回状态码统计','check','')
@@ -1281,9 +1401,9 @@ async function render(){
    const rows=(x.rows||[]).slice().reverse().filter(r=>usageFilter.status==='all'||(usageFilter.status==='ok'?Number(r.status)<400:Number(r.status)>=400)).map(r=>{
     const st=Number(r.status),sb=st<400?badge(st+' 正常','green'):badge(st+' '+(r.error||'错误'),'red')
     if(r.error)sb.title=r.error
-    return [new Date(r.ts*1000).toLocaleString(),r.account||'—',r.kind||'—',node('span',r.model||'—','mono'),(r.elapsed_ms??'—')+' ms',sb]
+    return [new Date(r.ts*1000).toLocaleString(),r.account||'—',r.kind||'—',node('span',r.model||'—','mono'),(r.elapsed_ms??'—')+' ms',r.http_status??'—',r.upstream_status||'—',r.upstream_posts??'—',sb,btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
    })
-   host.replaceChildren(buildTable(['时间','账号','接口类型','模型','耗时','状态'],rows,'暂无用量日志。网关处理请求后会在这里显示。'))
+   host.replaceChildren(buildTable(['时间','账号','接口类型','模型','耗时','HTTP','上游','提交数','最终状态','诊断'],rows,'暂无用量日志。网关处理请求后会在这里显示。'))
   }
   for(const [k,t] of [['all','全部'],['ok','成功'],['fail','失败']]){
    const b=node('button',t,k===usageFilter.status?'on':'');b.type='button'
@@ -1313,12 +1433,13 @@ async function load(){
  const a=state.accounts||[]
  const enabledCount=a.filter(x=>!x.disabled).length
  const cooling=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>Date.now()/1000)).length
- const points=Number(a.reduce((n,x)=>n+Number(x.balance?.available_points||0),0).toFixed(2))
+ const known=a.filter(x=>x.balance?.available_points!=null),stale=known.filter(x=>!x.credit_at||Date.now()/1000-x.credit_at>3600)
+ const points=Number(known.reduce((n,x)=>n+Number(x.balance.available_points),0).toFixed(2))
  const proxies=(state.proxy_slots||[]).filter(x=>x.enabled).length
  const mh=$('metrics');mh.replaceChildren(
   metricCard('账号总数',a.length,'启用 '+enabledCount+' · 受限或冷却 '+cooling,'users',''),
   metricCard('全局并发占用',(state.global_inflight||0)+' / '+state.raccoon.global_max_concurrent,'单账号默认并发 '+state.raccoon.max_concurrent,'zap','blue'),
-  metricCard('可用总积分',points.toLocaleString(),'来自全部账号余额汇总','layers','amber'),
+  metricCard('已知积分合计',known.length?points.toLocaleString():'—','未查询 '+(a.length-known.length)+' · 过期 '+stale.length,'layers','amber'),
   metricCard('已启用代理',proxies,'代理池共 '+((state.proxy_slots||[]).length)+' 个出口','globe','')
  )
  const tabsHost=$('tabs');tabsHost.replaceChildren()
@@ -1329,6 +1450,10 @@ async function load(){
   b.onclick=()=>switchTab(i).catch(handle)
   tabsHost.append(b)
  })
+ if(window.innerWidth<=860){
+  const active=tabsHost.children[tab],rail=tabsHost.parentElement
+  rail.scrollLeft=Math.max(0,active.offsetLeft-(rail.clientWidth-active.offsetWidth)/2)
+ }
  const sf=$('side-foot');sf.textContent='默认模型：'
  const sfv=node('div',state.default_model||'—','mono strong');sfv.style.marginTop='3px';sf.append(sfv)
  await render()

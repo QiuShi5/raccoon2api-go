@@ -5,7 +5,7 @@
 - **单文件部署**：纯 Go 标准库实现，管理面板通过 `go:embed` 内嵌进单个可执行文件，运行无需 Python 或桌面客户端。
 - **协议友好**：兼容 OpenAI SDK（`/v1`）与 Anthropic SDK（根地址），原生透传 Anthropic `system`、工具块与 beta 头。
 - **账号与出口隔离**：每个账号固定独立 `User-Agent`、独立代理出口，按权重、空闲度与会话亲和调度。
-- **严格的出站保护**：每次上游 HTTP 调用原子扣减频率/每日预算并持久化，遇上游明确风控立即停止该账号并等待人工确认，绝不自动换号重放。
+- **严格的出站保护**：每次上游 HTTP 调用原子扣减频率/每日预算并持久化，遇上游明确风控立即停止该账号并等待人工确认。对话可选在确认未发出或收到明确的余额拒绝后切换一次账号。
 - **自动化运维**：支持 OAuth 浏览器授权、微信扫码、短信登录、JSON 批量导入导出，以及对接飞狐接码的自动补号。
 
 ## 目录
@@ -154,6 +154,8 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   - 同一前缀下出现不同续写（分叉）时，新分支分配独立随机 token 并沿该分支的后续轮次一直沿用；原分支回来继续时仍映射回原 token。只有完全相同的未分叉前缀（如两段都刚发出同一句开场白）才暂时共用前缀 token，一旦后续分叉立即拆开。
   - 前缀树存于内存（上限 16384 节点、空闲 TTL 2 小时，不保存原始消息正文只存哈希链），写满时优先淘汰过期分支；若全为活跃分支则对该链降级使用无状态直算标识，不阻塞请求。
 - **账号亲和联动**：内部会话 token 同时作为 `sticky` 会话亲和键（粘性保持 2 小时），因此分叉后的分支在账号分配上也彼此独立。
+- **工具调用历史**。OpenAI 的每个 `tool_calls[].id` 应唯一，下一轮对话前必须有且只有一条匹配的 `role=tool` 结果。相邻且不含正文和其他元数据的工具声明会合并。缺少结果、重复 ID、孤立结果均返回 `400 tool_history`，不丢弃历史消息。
+- **有限故障切换**。启用 `chat_failover` 后，对话仅在拨号未成功，或收到 HTTP `402` 且业务码为 `1000007` 或 `14018` 的积分不足拒绝时，才会排除原账号并重新匹配一次模型、并发和预算。两个账号共享原请求的截止时间和全局推理名额。限流、风控、权限拒绝、一般性服务错误、结果不明、已经收到生成内容以及图像请求均不触发换号。
 - **非流式响应**：按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`；上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
 
 ### 流式响应与心跳
@@ -163,6 +165,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   - 在首次写入之前发生失败（如无可用账号、模型不存在、上游直接报错），客户端收到标准 HTTP 错误码和 JSON 错误体。
   - 首次写入之后发生失败（如上游超时、流中断、风控拦截），网关在流内追加 `error` 事件并附带结束标记（OpenAI 为 `[DONE]`，Anthropic 为 `message_stop`），HTTP 状态保持 `200`。
 - **结束与完整性**：OpenAI 正常流以 `[DONE]` 结束，Anthropic 以 `message_stop` 结束；若上游未发结束标记但已完整收到各选项的 `finish_reason`/`stop_reason`，网关补发结束标记。多选项（`n`）输出缺少完成标记或流提前断开视为 `502 incomplete_stream`。
+- **流式兼容**。OpenAI 工具参数分片中的空函数名会被移除，调用索引、参数和 SSE 事件元数据保留。可用 `json_stream_fallback` 将上游误回的完整 OpenAI JSON 转为一个数据帧和 `[DONE]`。要求每个候选均有 `message` 和非空 `finish_reason`，不会补造完成状态或另发请求。原生 Anthropic 流不做此转换。
 - **不延长上游读取超时**：心跳只是向客户端保活，不会重置上游空闲计时器（受 `body_timeout_seconds` 限制）。已写出内容后绝不重放推理。
 
 ### 生图与改图
@@ -335,9 +338,25 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 - 后台任务（续期 keepalive、积分刷新 credits、每日积分检查 checkin）共用一个容量 `16` 的有界队列，由单个 worker 串行执行，且跳过正忙、冷却、停用或已关闭任务（`tasks_disabled`）的账号。
 - 默认间隔：续期 `1800` 秒（同时受 `min(refresh_skew_seconds, 300)` 约束）、积分 `3600` 秒、签到检查 `21600` 秒（仅在北京时间 `08:00` 后查询）。均可由环境变量覆盖。
 - 令牌续期提前量 `refresh_skew_seconds` 默认 `300` 秒（有效窗口上限也是 `300` 秒），成功刷新后 `1` 分钟内复用有效凭据。IAM 令牌在续期后或首次使用前会做一次来源与有效期校验（`/iam/confirm`）。
+- 在提交刷新令牌之前，网关先在账号文件中保存该令牌的摘要与时间。遇到网络中断、不完整响应或进程中断，`refresh_uncertain` 会提示需要重新授权。重启后不会自动重复提交同一枚结果未知的令牌。旧访问令牌尚未过期且未遭明确拒绝时可继续使用。重新授权取得新的刷新令牌后解除标记。导入和刷新时检查明确的身份冲突，JWT 声明仅用于排除冲突。
 - `credits_auto_claim` **默认关闭**。开启后定期刷新余额并检查当日赠送积分状态；需要人工滑块验证时只返回官方页面链接，不在服务端自动点击。
 - 限制/风控类事件可配置 Webhook 告警：`alert_webhook_url` + `alert_webhook_kind`（`json` / `feishu` / `wecom`），告警默认 `alert_dedup_seconds = 1800` 秒内按账号去重。Webhook 请求同样计入全局预算并受「停止全部出站」约束，但不使用账号绑定的代理池（使用独立 HTTP 客户端，10 秒超时，禁止跳转）。面板设置页把地址显示为 `***`，在面板勾选清除或接口显式置空可删除 Webhook。
-- `usage.jsonl` 记录每次推理的元数据与用量（模型、账号、耗时、状态、token 用量），达到 `32 MiB` 轮转为 `usage.jsonl.1`。统计 `total_tokens` 优先于输入+输出分项，不会重复累加。
+- `usage.jsonl` 记录每次推理的元数据与用量（模型、账号、耗时、状态、token 用量），达到 `32 MiB` 轮转为 `usage.jsonl.1`。统计 `total_tokens` 优先于输入+输出分项，不会重复累加。通过鉴权的推理请求在解析失败、暂停、并发拒绝时也会留下记录，本地 `count_tokens` 不计入推理。`X-Request-ID` 关联用量与出站审计。`http_status` 是客户端响应状态，`status` 表示最终处理结果，`upstream_status`、`upstream_posts` 记录最后一次推理响应状态和已写出或已获响应的推理请求数。统计项 `local_rejections` 单列未出站的本地拒绝，`outbound_count` 包含目录、续期等控制请求。查询从内存读取最近 2000 条，重启时从两份日志尾部恢复。
+
+### 任务中心与离线查看
+
+1. 在账号池勾选目标，点击「建任务」，或在任务中心选择全部启用账号。支持刷新余额、刷新模型目录、检查续期和核对每日积分。每批最多 500 个账号，单个工作线程按顺序执行，显示逐项结果，保留本次启动以来最近 32 个任务。取消任务或停止出站会取消正在进行的调用，重启后不会续跑旧任务。
+2. 也可以提交 `POST /admin/jobs/start`，例如 `{"action":"credits/refresh","uids":["one","two"]}`。`action` 还可用 `test`、`keepalive`、`checkin`。通过 `GET /admin/jobs` 查询进度，`POST /admin/jobs/cancel` 提交 `{"id":"任务 ID"}` 取消。
+3. 停止出站后，`GET /admin/models` 可查看与当前账号凭据、路由匹配的内存或磁盘目录。`catalogs` 标明来源、抓取时间与过期状态。磁盘目录仅供管理查看，恢复出站后推理仍需在线目录验证。
+4. 面板区分未查询、已知零余额及超过一小时的旧余额。单账号积分详情会实时刷新余额，并缓存最近 30 笔账单 10 分钟，显示该窗口收入、支出及净变化。账单接口暂时失败时标记旧值。账单缓存不参与图片结算或每日到账确认。
+
+### 社区活动
+
+「社区活动」对应 `2026-winter`。活动签到与每日积分领取是两个流程。默认不选择账号、不发起活动请求、不抽奖。选择一个已授权账号并保存后，网关在北京时间 08:00 至当日结束期间每 30 分钟核对一次。账号停用、后台任务关闭、网关暂停或停止出站时不自动执行。
+
+- 本人需在官方桌面端参与活动、同意规则并发送当日案例。网关根据当日日历显示已签到、需要手动完成或当日不在活动期。可在面板立即核对。活动是否开放以官方页面为准。
+- 单独开启「自动抽奖」后，手动与定时核对都可能消耗一次已有抽奖机会。仅在当日签到已确认、剩余次数大于零时执行，每账号每个北京时间自然日最多一次。不会购买次数。抽奖前记录订单号，只有官方返回成功且次数减少一次才确认。中断或响应不明时暂停抽奖，核实官方记录后在面板确认，当天不再重试。
+- `GET /admin/activity` 查看状态，`POST /admin/activity/check` 提交已选择的 `uid` 立即核对。`POST /admin/activity/resolve` 需要 `uid`、待核对记录的 `request_id` 和 `confirm:true`。所有活动请求使用账号绑定的路由并计入出站预算。
 
 ---
 
@@ -425,6 +444,8 @@ curl -fsS "$admin/accounts/import?mode=skip" -H "$auth" -H 'Content-Type: applic
   - `limits.json` 以及存在时的 `limits.wal`
   - `raccoon/` 下全部账号文件
   - `feihu.json`（若使用飞狐）
+  - `winter-*.json`（若开启过抽奖，保留以防重复提交）
+  - `cache/` 包含模型目录和近期账单，按隐私数据保护。可选迁移，丢失后需联网重新获取
   - `.binding-plan.json`（若存在未完成的代理分配事务，原样保留给启动恢复逻辑处理）
 - 旧配置文件会保留其显式保存的设置（例如旧配置里的 `credits_auto_claim`），升级后请核对；新安装默认关闭自动积分领取检查。
 
@@ -531,7 +552,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 
 ### `raccoon` 常用配置项
 
-可在「设置」页修改或通过 `POST /admin/settings` 以 `{"raccoon":{...}}` 局部更新（只更新提交的字段）。完整模板见 `configs/settings.example.json`。
+可在「设置」页修改或通过 `POST /admin/settings` 以 `{"raccoon":{...}}` 局部更新（只更新提交的字段）。示例见 `configs/settings.example.json`。管理接口会拒绝未知设置项和不匹配的字段类型。旧文件中的未知设置项在启动时记录迁移警告，请在保存前核对。账号文件中的扩展字段会在本地写回时保留，不会自动导出到管理面板。
 
 | 字段 | 默认 | 说明 |
 |---|---:|---|
@@ -543,6 +564,10 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `include_upstream_hidden` | `true` | `/v1/models` 是否列出上游标记为隐藏的模型 |
 | `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
 | `model_aliases` | `{}` | 模型别名映射，支持 `前缀*` 通配 |
+| `json_stream_fallback` | `false` | 将完整 OpenAI JSON 响应转成 SSE |
+| `chat_failover` | `false` | 对话拨号失败或指定的余额拒绝时最多换一个账号 |
+| `activity_uid` | 空 | 启用社区活动日历核对的授权账号，留空关闭 |
+| `activity_auto_draw` | `false` | 签到确认后每天至多抽奖一次 |
 | `chat_extra_fields` | `[]` | OpenAI 白名单之外额外放行的请求字段名 |
 | `timeout_seconds` | `30` | 普通上游控制请求（目录、积分、续期）超时秒数；同时作为拨号超时 |
 | `chat_deadline_seconds` | `360` | 非流式与流式对话的总预算（排队、刷新、流读取合计），`0` 关闭 |
@@ -566,9 +591,10 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 - **无需管理认证**：`GET /health`、`GET /`（面板）、`GET /captcha.html`（沙箱隔离的验证码页）、`GET /auth/callback`（OAuth 回跳）；`POST /admin/login`、`POST /admin/logout`。
 - **状态与查询（GET）**：
   - `/admin/state`（总状态与脱敏配置；`/admin/accounts`、`/admin/proxies`、`/admin/settings` 当前同样返回完整状态对象）
-  - `/admin/models`、`/admin/usage?limit=200`（上限 `2000`）、`/admin/audit?limit=200`、`/admin/risks?limit=200`（上限均为 `2000`）、`/admin/feihu`
+  - `/admin/jobs`、`/admin/activity`、`/admin/models`、`/admin/usage?limit=200`（上限 `2000`）、`/admin/audit?limit=200`、`/admin/risks?limit=200`（上限均为 `2000`）、`/admin/feihu`
 - **设置与通用操作（POST `/admin/...`）**：
   - `settings`（支持局部更新 `raccoon` 和 `proxy_slots`；`proxy_slots` 省略时保留原代理池）
+  - `jobs/start`、`jobs/cancel`、`activity/check`、`activity/resolve`
   - `proxies/test`、`models/refresh`、`keepalive`、`test`、`credits/refresh`
   - `feihu/settings`、`feihu/test`、`feihu/start`、`feihu/stop`
 - **账号相关（POST `/admin/accounts/...`）**：
@@ -576,7 +602,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
   - 交互登录：`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/start`、`oauth/poll`、`oauth/callback`、`oauth/cancel`
   - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`tasks`
   - 属性修改：`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`
-  - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断返回错误。
+  - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断并保留 HTTP 错误状态。`results` 中列出已完成和失败的项，未执行的项标记为 `skipped:true`。
 
 账号字段校验注意：`weight` 须为 `1–100` 整数；`reserve_credits` 须为非负数；`disabled_models` 须为字符串数组且元素不能为空（传 `[]` 清空，不支持 `null`）。
 

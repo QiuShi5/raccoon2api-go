@@ -271,12 +271,15 @@ func accountIdentity(m obj) (string, string, error) {
 	if token == "" || strings.ContainsAny(token, " \t\n\r") {
 		return "", "", errors.New("missing or invalid access_token")
 	}
-	id := first(m, "uid", "user_id")
+	id := first(m, "uid", "user_id", "userId")
 	if id == "" {
-		id = first(jwt(token), "user_id", "uid", "sub")
+		id = first(jwt(token), "user_id", "uid", "userId", "sub")
 	}
 	if id == "" {
 		id = "pu-" + digest(token)[:16]
+	}
+	if !consistentIdentity(id, m, token) {
+		return "", "", errors.New("account identity mismatch")
 	}
 	if !validID.MatchString(id) {
 		return "", "", errors.New("invalid uid")

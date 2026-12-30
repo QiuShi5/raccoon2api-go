@@ -20,7 +20,11 @@
     "stream_timeout_seconds": 600,
     "body_timeout_seconds": 300,
     "stream_heartbeat_seconds": 15,
-    "credits_auto_claim": false
+    "credits_auto_claim": false,
+    "json_stream_fallback": false,
+    "chat_failover": false,
+    "activity_uid": "",
+    "activity_auto_draw": false
   },
   "proxy_slots": []
 }
