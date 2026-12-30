@@ -294,6 +294,8 @@ type gateway struct {
 	attempts                                               map[string][]time.Time
 	replenishOnce                                          sync.Once
 	replenish                                              *replenishState
+	convOnce                                               sync.Once
+	convs                                                  *convTracker
 }
 
 func newGateway(dir string) (*gateway, error) {

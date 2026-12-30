@@ -1,16 +1,54 @@
 # raccoon2api-go
 
-小浣熊 Windows 和 Linux 服务端网关。纯 Go 标准库，管理面板嵌入单个可执行文件。支持原生 OpenAI Chat Completions、Anthropic Messages、SSE、生图、改图、账号池和代理池。无需 Python、桌面客户端或浏览器常驻。
+小浣熊 Windows / Linux API 网关：把获授权的办公小浣熊账号池包装成原生 **OpenAI Chat Completions** 与 **Anthropic Messages** 接口，同时支持 SSE、生图与改图、账号池、代理池和飞狐自动补号。
 
-## Windows 本机使用
+- **单文件部署**：纯 Go 标准库实现，管理面板通过 `go:embed` 内嵌进单个可执行文件，运行无需 Python 或桌面客户端。
+- **协议友好**：兼容 OpenAI SDK（`/v1`）与 Anthropic SDK（根地址），原生透传 Anthropic `system`、工具块与 beta 头。
+- **账号与出口隔离**：每个账号固定独立 `User-Agent`、独立代理出口，按权重、空闲度与会话亲和调度。
+- **严格的出站保护**：每次上游 HTTP 调用原子扣减频率/每日预算并持久化，遇上游明确风控立即停止该账号并等待人工确认，绝不自动换号重放。
+- **自动化运维**：支持 OAuth 浏览器授权、微信扫码、短信登录、JSON 批量导入导出，以及对接飞狐接码的自动补号。
 
-解压 Windows x64 版本，在 PowerShell 运行 `.\raccoon2api-go-windows-amd64.exe --local --port 8788`。没有设置密钥环境变量时也可双击启动。打开 http://127.0.0.1:8788/ ，用 `%LOCALAPPDATA%\raccoon2api-go\local-keys.json` 中的 `RACCOON_ADMIN_PASSWORD` 登录。客户端使用同一文件内独立的 `RACCOON_API_KEY`。
+## 目录
 
-本地模式固定监听 127.0.0.1。首次启动创建密钥，重启沿用，数据存放于 `%LOCALAPPDATA%\raccoon2api-go`。前台运行时按 Ctrl+C 退出。升级前暂停服务、备份整个数据目录和旧程序，关闭旧进程后替换程序，再用相同参数启动。不要同时运行两个实例访问同一目录。
+- [快速开始](#快速开始)
+  - [Windows 本机使用](#windows-本机使用)
+  - [Linux 快速启动](#linux-快速启动)
+  - [首次配置与客户端接入](#首次配置与客户端接入)
+- [API 与协议说明](#api-与协议说明)
+- [并发与账号保护](#并发与账号保护)
+- [账号池与代理池](#账号池与代理池)
+- [飞狐接码与自动补号](#飞狐接码与自动补号)
+- [JSON 备份与迁移](#json-备份与迁移)
+- [部署与反向代理](#部署与反向代理)
+- [配置参数参考](#配置参数参考)
+- [管理 API 速查](#管理-api-速查)
+- [开发与构建](#开发与构建)
 
-## Linux 快速启动
+> **合规提示**：请只添加、使用本人获授权的账号，并遵守上游服务条款。账号令牌、续期令牌与飞狐密码均以**明文**保存在数据目录，导出文件也包含明文令牌，务必限制文件访问权限。严禁同时运行两个实例读写同一数据目录。
 
-发布压缩包内的可执行文件已统一命名为 `raccoon2api-go`。`uname -m` 显示 `x86_64` 选 amd64，`aarch64` 选 arm64。建议使用非 root 账号运行，并安装系统 CA 证书和 OpenSSL。
+---
+
+## 快速开始
+
+### Windows 本机使用
+
+解压 Windows x64 版本，在 PowerShell 运行：
+
+```powershell
+.\raccoon2api-go-windows-amd64.exe --local --port 8788
+```
+
+未设置密钥环境变量且无参数时也可直接双击启动（自动进入 `--local` 模式）。
+
+- **监听与数据目录**：固定监听 `127.0.0.1`，数据存放在 `%LOCALAPPDATA%\raccoon2api-go`。
+- **密钥位置**：首次启动生成 `%LOCALAPPDATA%\raccoon2api-go\local-keys.json`，重启沿用，不会覆盖损坏或已存在的文件。
+  - `RACCOON_ADMIN_PASSWORD`：用于登录管理面板（打开 <http://127.0.0.1:8788/>）。
+  - `RACCOON_API_KEY`：客户端调用 API 使用的密钥（与上者相互独立）。
+- **前台退出与升级**：前台运行时按 `Ctrl+C` 退出。升级前先备份整个数据目录，关闭旧进程后替换可执行文件，再用相同参数启动。
+
+### Linux 快速启动
+
+发布压缩包内的可执行文件统一命名为 `raccoon2api-go`。`uname -m` 显示 `x86_64` 选 `amd64`，显示 `aarch64` 选 `arm64`。建议使用非 root 账号运行，并安装系统 CA 证书和 OpenSSL：
 
 ```sh
 tar -xzf raccoon2api-go-linux-amd64.tar.gz
@@ -22,17 +60,24 @@ set +a
 ./raccoon2api-go
 ```
 
-生成脚本会创建权限为 0600 的 `.env`，已有文件时拒绝覆盖。保管好 `RACCOON_ADMIN_PASSWORD` 和 `RACCOON_API_KEY`，两者必填且必须不同。已有环境变量可跳过生成步骤。源码目录运行 `make linux` 后也可直接运行 `./dist/raccoon2api-go-linux-amd64`。
+- `deploy/create-env.sh` 以 `0600` 权限创建 `.env`（`umask 077` + 拒绝覆盖已有文件）。
+- `RACCOON_ADMIN_PASSWORD` 和 `RACCOON_API_KEY` 均必填且**不能相同**；已有环境变量时可跳过生成脚本。
+- 从源码构建时，执行 `make linux` 后直接运行 `./dist/raccoon2api-go-linux-amd64`。
+- 默认监听 `127.0.0.1:8788`，远程管理建议使用 SSH 端口转发（见 [反向代理与远程管理](#反向代理与远程管理)）。
 
-服务默认监听 `127.0.0.1:8788`。远程管理建议使用 SSH 转发，在本地执行 `ssh -N -L 8788:127.0.0.1:8788 user@server`，浏览器打开 http://127.0.0.1:8788/ 。若放到反向代理后，启用 HTTPS、关闭 SSE 响应缓冲、延长读取超时并保护管理路径。
+### 首次配置与客户端接入
 
-1. 使用管理口令登录。新建数据目录或配置中缺少 `raccoon.enabled` 时，网关默认开启。已有配置中的手动暂停和「停止全部出站」会在重启后保留。
-2. 需要代理时先在「代理池」添加出口。可配置多个 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。
-3. 「账号池 → 添加账号」支持浏览器授权、微信扫码、短信登录或 JSON 导入。推荐浏览器授权。默认回调为本机 `http://127.0.0.1:8788/auth/callback`，远程使用可配 SSH 转发，回跳失败时在原会话粘贴完整回调链接。链接只用一次，10 分钟过期。扫码依赖官方页面，短信登录需本人手动通过图形验证。只添加获授权的账号。
-4. 添加可用账号后即可调用。可点击「刷新目录」「刷新积分」确认模型、代理和额度。若旧配置保存了暂停状态，只需点击一次「启用网关」，设置会自动保存。
-5. 客户端填写 Base URL `http://127.0.0.1:8788/v1` 和网关 API Key。Anthropic SDK 的基础地址通常填 `http://127.0.0.1:8788`。
+1. **登录面板**：打开 `http://127.0.0.1:8788/`，用管理口令登录。新建数据目录或旧配置缺少 `raccoon.enabled` 时网关默认启用；已有配置里的手动暂停和「停止全部出站」状态重启后会保留。
+2. **配置代理（可选）**：需要隔离出口 IP 时，先在「代理池」添加 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理，再添加账号。
+3. **添加账号**：进入「账号池 → 添加账号」，支持浏览器授权（推荐）、微信扫码、短信登录或 JSON 导入。
+   - 默认回调地址为本机 `http://127.0.0.1:8788/auth/callback`，远程部署可做 SSH 本地转发；若浏览器回跳失败，在原会话中粘贴完整回调链接提交即可。
+   - 授权链接一次性有效，10 分钟过期。扫码依赖官方页面，短信登录需手动通过图形验证。
+4. **确认可用性**：点击「刷新目录」「刷新积分」确认模型列表、代理连通和额度。若网关处于暂停状态，点击一次「启用网关」即可（设置自动保存）。
+5. **接入客户端**：
+   - OpenAI SDK：Base URL 填 `http://127.0.0.1:8788/v1`，API Key 填 `RACCOON_API_KEY`。
+   - Anthropic SDK：Base URL 填 `http://127.0.0.1:8788`（不带 `/v1` 也可），API Key 填 `RACCOON_API_KEY`。
 
-账号示例，`refresh_token` 可省略，届时过期须重新导入。`uid` 建议填写真实稳定账号 ID。`expires_at` 支持 Unix 秒或毫秒，省略时读取 JWT 的 exp 作为续期时间提示。
+JSON 导入账号示例（`refresh_token` 可省略，省略后令牌过期需重新授权）：
 
 ```json
 [
@@ -41,98 +86,326 @@ set +a
 ]
 ```
 
-## 协议与验证
+- `uid` 建议填写真实稳定的账号 ID（省略时从 JWT 或凭据哈希推导；Windows 下会拒绝设备保留名如 `nul`、`con` 等）。
+- `expires_at` 支持 Unix 秒或毫秒（也接受 RFC3339 字符串），省略时读取 JWT 的 `exp` 作为续期时间提示。
 
-| 客户端 | 上游或本地处理 |
+---
+
+## API 与协议说明
+
+### 端点映射与验证
+
+除 `/health`、`/auth/callback` 和管理页面外，所有 `/v1/*` 接口都需要携带 `Authorization: Bearer <RACCOON_API_KEY>` 或 `X-Api-Key: <RACCOON_API_KEY>`。
+
+| 客户端接口 | 上游或本地处理 |
 |---|---|
-| GET /v1/models | 各账号分别 GET /api/web/llm/v2/model_catalog，按目录合并，可列隐藏模型和图片别名 |
-| POST /v1/chat/completions | 流式、非流式均 POST /api/web/llm/v2/chat/completions |
-| POST /v1/messages | 两种模式均 POST /api/web/llm/v2/messages，保留原生 system、工具块、版本和 beta 头 |
-| POST /v1/messages/count_tokens | 本地近似估算，无上游调用 |
-| POST /v1/images/generations | POST /api/web/llm/v2/images/gen |
-| POST /v1/images/edits | POST /api/web/llm/v2/images/edits，接受 multipart 或 JSON |
-| POST /admin/accounts/credits | 按 uid 查询 /api/web/points/v1/balance，保留 data 的全部字段，附近期流水 |
+| `GET /v1/models` | 各可用账号分别 `GET /api/web/llm/v2/model_catalog`，合并目录（可列隐藏模型、别名和图片模型） |
+| `POST /v1/chat/completions` | 流式、非流式均 `POST /api/web/llm/v2/chat/completions` |
+| `POST /v1/messages` | 流式、非流式均 `POST /api/web/llm/v2/messages`，保留原生 `system`、工具块、`anthropic-version` 和 `anthropic-beta` 头 |
+| `POST /v1/messages/count_tokens` | 本地近似估算（按字节数折算），不发起上游调用，不计预算 |
+| `POST /v1/images/generations` | `POST /api/web/llm/v2/images/gen` |
+| `POST /v1/images/edits` | `POST /api/web/llm/v2/images/edits`，接受 `multipart/form-data` 或 JSON |
+| `POST /admin/accounts/credits` | 按 `uid` 查询 `/api/web/points/v1/balance`，保留 `data` 全部字段并附近期流水 |
+
+快速验证命令：
 
 ```sh
 curl -fsS http://127.0.0.1:8788/health
 curl -fsS -H "Authorization: Bearer $RACCOON_API_KEY" http://127.0.0.1:8788/v1/models
+
 curl -fsS http://127.0.0.1:8788/v1/chat/completions \
   -H "Authorization: Bearer $RACCOON_API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"raccoon-8c4485","messages":[{"role":"user","content":"你好"}],"temperature":0.25,"max_tokens":256,"stream":false}'
+
 curl -N http://127.0.0.1:8788/v1/messages \
   -H "x-api-key: $RACCOON_API_KEY" -H 'anthropic-version: 2023-06-01' -H 'Content-Type: application/json' \
   -d '{"model":"raccoon-8c4485","max_tokens":256,"stream":true,"messages":[{"role":"user","content":"你好"}]}'
+
 curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' -d '{"uid":"10001"}'
 ```
 
-- 空模型及内置别名 `raccoon-chat-ml-5-5` 解析到 `raccoon-8c4485`。支持精确别名与最长前缀通配，按接单账号目录判断 `-p` 拼写。空目录、过期后刷新失败或无可用账号返回 503；目录明确无此模型返回 400。不会向推理端发送无法验证的未知模型。默认模型为文档内置例外，仍要求账号成功获取非空目录。
-- 去掉 `reasoning_effort`、`thinking`、`raccoon_thinking_level` 等思考控制字段，包括 extra_body 里的控制值。保持历史消息内的原生内容块。保留 `temperature`、`max_tokens` 数值，含 0 温度和小输出上限，不做抬高重试。OpenAI 的 `max_completion_tokens`、`max_output_tokens` 在未给 max_tokens 时折算为该字段。
-- OpenAI 请求默认透传 `response_format`、`n`、`seed`、`presence_penalty`、`frequency_penalty`、`logit_bias`、`user`、`parallel_tool_calls`、`logprobs`、`top_logprobs` 等常用字段。最终支持程度取决于上游模型。其他扩展字段需加入 `chat_extra_fields`，未列入允许列表的字段会被忽略。请避免在 `user` 或 `metadata` 中传入敏感信息。
-- SSE 开始等待账号或上游后，默认每 15 秒无输出就发送一条注释心跳。`stream_heartbeat_seconds=0` 可关闭。首个字节发出前仍返回正常 HTTP 错误码，首个心跳或数据帧发出后 HTTP 状态已是 200，此后错误以流内事件返回。多选项输出缺少完成标记时视为中断。心跳不延长上游读取超时。
-- 非流式成功响应按原始 JSON 字节返回，保留真实模型、多项 choices、provider_specific_fields、usage 和明细。OpenAI 流以 [DONE] 结束，Anthropic 以 message_stop 结束。已写出内容后不会重放推理。上游鉴权失败会尝试刷新一次，仍失败时返回网关错误。客户端密钥无效返回 401。
-- 生图模型可用 `raccoon-image-gen`、`gpt-image-1`、`dall-e-3` 等。改图最多 16 张、默认共 12 MiB。URL 图片由网关单独拉取，只允许标准端口公网 HTTP(S)，固定已校验的解析地址，禁止跳转。该下载不带账号凭据且不走账号代理。严格限制出站的环境请使用上传或 base64。
+### 模型与请求字段处理
 
-- 已知单张成本 `image_cost_points` 和可用余额时，网关在分配图片请求前按张数预留积分，结算后更新本地余额。提交后结果不明会暂停使用该账号，请在面板核对余额。启用保留积分后若没有余额快照，需先刷新余额。成本为 0 时只能根据成功前后的余额估算，无法预先保证实际费用。
+**模型解析**
 
-## 请求限制和账号保护
+- 空模型和内置别名 `raccoon-chat-ml-5-5` 解析为默认模型 `raccoon-8c4485`。
+- `model_aliases` 支持精确别名和 `前缀*` 通配（多个通配符匹配时取最长前缀），目标拼写按接单账号的实际目录自动匹配 `-p` 后缀（例如 `foo` 与 `foo-p` 互通）。
+- 空模型别名同样支持 `-p` 互换，但**不会**把未验证的未知模型发给推理端：
+  - 账号目录明确不含该模型 → `400 model_not_found`。
+  - 目录为空、过期刷新失败、没有可用账号或出站停止 → `503`（具体错误码区分 `catalog_unavailable` 与 `outbound_stopped`）。
+- 默认模型是目录解析的例外，但仍要求至少一个账号成功拉取到非空目录。
 
-「请求限制」同时显示全局用量和每个账号的实际用量。点击「设置限制」可覆盖某个账号的默认值。多人共用一个 API Key 时共享全局额度，网关不区分不同使用人。按服务许可与实际额度设置上限，程序没有假定上游的安全阈值。
+**字段清理与透传**
 
-| 范围 | 最大并发 | 滚动 60 秒 | 北京时间每日 |
-|---|---|---|---|
-| 全局 | `global_max_concurrent` | `global_rpm` | `global_daily_limit` |
-| 每个账号默认 | `max_concurrent` | `rpm` | `daily_limit` |
-| 指定账号 | `max_concurrent` | `rpm` | `daily_limit` |
+- **思考字段移除**：自动剥离 `reasoning_effort`、`thinking`、`raccoon_thinking_level` 等思考控制字段（含 `extra_body` 内和 `output_config.effort`），保留历史消息里的原生内容块；同时移除客户端误传的 `api_key`、`access_token` 等凭据字段。
+- **数值保留**：`temperature`、`max_tokens` 原样保留（包括 `0` 温度和很小的 `max_tokens`），不做抬高重试；未指定 `max_tokens` 时，OpenAI 的 `max_completion_tokens` / `max_output_tokens` 会折算为 `max_tokens`。
+- **OpenAI 白名单**：默认透传 `model`、`messages`、`stream`、`stream_options`、`temperature`、`max_tokens`、`tools`、`tool_choice`、`stop`、`top_p`、`response_format`、`n`、`seed`、`presence_penalty`、`frequency_penalty`、`logit_bias`、`user`、`parallel_tool_calls`、`logprobs`、`top_logprobs`、`service_tier`、`store`、`metadata`、`modalities`、`audio`、`prediction`。
+  - `developer` 角色转换为 `system`，`stop` 字符串归一化为数组，函数工具 `name`/`parameters` 做基础规整。
+  - `extra_body` 保留为对象发送（剔除思考字段及 `model`/`stream`/`max_tokens`/`temperature`/`messages` 冲突键后为空则删除）。
+  - 其他自定义字段需加入 `chat_extra_fields` 才会发送，否则忽略。请避免在 `user`、`metadata` 中传入敏感信息。
+- **Anthropic 原生透传**：不做 OpenAI 字段规整，保留原生内容块与 `input_schema`。
 
-全局和默认频率、每日上限填 0 表示不限。指定账号的 0 表示继承默认值，正整数覆盖。推理共用全局并发上限，管理请求可使用单独配置的额外名额。所有出站请求仍受全局频率和每日预算限制。额度每天北京时间 00:00 重置，跨午夜仍计算最近 60 秒。设置立即生效，已有用量不会清空。
+**会话标识与亲和调度**
 
-- 在每次向上游发送 HTTP 请求前原子保存预算。目录、推理、图片、认证续期、积分、后台查询和鉴权刷新后的再次请求分别计次。失败也占用额度。首次对话可能需要先拉目录，因而占多次额度。登录前尚无账号身份的请求、代理探测、告警、飞狐平台 HTTP 请求和远程图片下载只计全局，图片下载从开始地址检查时预留。命中缓存、本地估算和被限额拒绝的请求不计次。已持久化预留的请求即使随后取消也会计次。浏览器加载的网页资源不计入网关 HTTP 预算。
-- 超限返回 HTTP 429，`Retry-After` 表示建议等待秒数。上游 429 支持秒数和 HTTP 日期。限流期间不能通过「解除冷却」提前恢复。请求预算由 `limits.json` 快照和 `limits.wal` 追加日志共同保存。并发预留合并同步，每约 128 次预留生成新快照。写入失败时拒绝出站，重启时遇到日志损坏或序号断档将拒绝启动。请从一致的备份恢复，切勿单独删除日志。对外仅支持单进程独占数据目录。
-- 「暂停网关」暂停推理及定时任务，管理人员仍可主动联网。需要断开所有网关网络请求时，在「请求限制」或「风险事件」点击「停止全部出站」。该开关会取消在途网络请求，阻止后续联网并持久化，允许查看本地设置和已有缓存。停止出站还会取消补号任务并关闭网关启动的验证浏览器，阻止新任务与飞狐连接测试。上游已经接收的任务仍可能计费。
-- 上游明确限制账号或模型权限时，包括 200108、200109、200114，立即停止该账号，当前请求失败，不换号重放。已开始的 SSE 通过错误事件结束。「风险事件」显示原因、时间、用量、续期次数和恢复记录。核实官方限制已解除后，逐个点击「确认恢复」。常规解冷却、重新登录、导入同 UID、重启服务均不会解除人工暂停。人工恢复只改变本地状态。
-- 短时限流等待上游允许时间。额度不足时需主动核对余额，余额高于保留积分后恢复。鉴权失败最多续期一次，仍失败需要重新授权。图片限流、超时、网络中断和服务错误均不会自动重发推理。旧的图像重试、登录冷却和账号限制定时恢复字段只为读取旧配置保留。
-- `audit.jsonl` 存储出站类别、后台标识、账号 UID、状态、耗时和风险事件，不保存认证头、请求正文或上游错误原文。达到 32 MiB 后轮转并保留上一份文件。风险事件页从内存读取最近最多 2000 条，启动时从这两份日志恢复。HTTP 200 业务错误会单独产生风险事件。审计和备份目录均应限制访问。
+- **显式优先**：客户端显式传入 `X-Session-ID` 请求头时，网关使用它的稳定哈希作为内部会话标识（上游 `X-Raccoon-Session-ID` 仍按原有 `sess-0-` 前缀加截断哈希格式生成）。
+- **隐式会话按消息链隔离**：未传 `X-Session-ID` 时不再简单取第一条 user 消息哈希（避免两段开场白相同但内容无关的对话在上游串到同一个会话 ID），而是按 `messages` 前缀树分配内部会话 token：
+  - 同一分支的后续轮次（`messages` 前缀延续一致）复用同一会话 token，保持多轮上下文连续。
+  - 同一前缀下出现不同续写（分叉）时，新分支分配独立随机 token 并沿该分支的后续轮次一直沿用；原分支回来继续时仍映射回原 token。只有完全相同的未分叉前缀（如两段都刚发出同一句开场白）才暂时共用前缀 token，一旦后续分叉立即拆开。
+  - 前缀树存于内存（上限 16384 节点、空闲 TTL 2 小时，不保存原始消息正文只存哈希链），写满时优先淘汰过期分支；若全为活跃分支则对该链降级使用无状态直算标识，不阻塞请求。
+- **账号亲和联动**：内部会话 token 同时作为 `sticky` 会话亲和键（粘性保持 2 小时），因此分叉后的分支在账号分配上也彼此独立。
+- **非流式响应**：按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`；上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
 
-管理 API 示例中的 0 保持频率和每日额度不限，部署前按需改为正整数。
+### 流式响应与心跳
+
+- **心跳机制**：流式请求从排队等账号、等上游响应头到接收正文全程由心跳保护。只要距离上次向客户端写数据超过 `stream_heartbeat_seconds`（默认 `15` 秒），就发送 `: keep-alive` 注释帧；设为 `0` 可关闭。
+- **状态码与错误时机**：第一条写向客户端的数据（心跳或正文帧）会将 HTTP 状态提交为 `200`。
+  - 在首次写入之前发生失败（如无可用账号、模型不存在、上游直接报错），客户端收到标准 HTTP 错误码和 JSON 错误体。
+  - 首次写入之后发生失败（如上游超时、流中断、风控拦截），网关在流内追加 `error` 事件并附带结束标记（OpenAI 为 `[DONE]`，Anthropic 为 `message_stop`），HTTP 状态保持 `200`。
+- **结束与完整性**：OpenAI 正常流以 `[DONE]` 结束，Anthropic 以 `message_stop` 结束；若上游未发结束标记但已完整收到各选项的 `finish_reason`/`stop_reason`，网关补发结束标记。多选项（`n`）输出缺少完成标记或流提前断开视为 `502 incomplete_stream`。
+- **不延长上游读取超时**：心跳只是向客户端保活，不会重置上游空闲计时器（受 `body_timeout_seconds` 限制）。已写出内容后绝不重放推理。
+
+### 生图与改图
+
+- **模型**：支持 `raccoon-image-gen`、`gpt-image-1`、`gpt-image-1-mini`、`gpt-image-2`、`gpt-image-2.5`、`dall-e-2`、`dall-e-3`。图像请求即使使用别名模型名，内部也统一按 `raccoon-image-gen` 调度。
+- **数量与体积**：`n` 取值 `1–100`（默认 `1`）；改图最多 `16` 张，输入图片合计默认不超过 `12 MiB`。支持 PNG、JPEG、GIF、WebP（尺寸自动约束到上游允许范围）。
+- **URL 图片安全策略**：改图 JSON 中传入 HTTP(S) URL 时，由网关单独下载：
+  - 仅允许标准端口（80/443）的公网地址，禁止 userinfo、内网/保留 IP 和重定向，固定已校验 IP 拨号防 DNS rebinding。
+  - 下载不带账号凭据、不走账号代理；下载请求计入全局预算（从开始检查地址时预留）。
+  - 出站环境严格受限时请改用 multipart 上传或 base64。
+- **积分预算与结算**：
+  - 配置 `image_cost_points > 0` 且账号有余额快照时，网关按张数预留积分并冻结在 `imagePending` 中，结算后扣减本地快照余额；若开启 `reserve_credits` 但账号尚无余额快照，需先刷新积分才会分配。
+  - 提交上游后若结果不明（如超时、连接中断、客户端断连），本地按预估成本扣减余额并将账号置为 `Hold=credits`（原因 `image_cost_unconfirmed`），在「积分」刷新确认余额后恢复，防止连续透支。
+  - `image_cost_points = 0`（默认）时，在已知前后余额的情况下按成功前后差额自动学习估算成本，但无法预先保证实际费用。
+  - 图像请求若返回 200 但不含有效图片数据，按 `502 unexpected_response` 处理。
+
+---
+
+## 并发与账号保护
+
+### 并发上限与控制预留
+
+「账号池」顶部可修改全局与单账号并发上限，单个账号的「管理」面板可单独覆盖。上限修改立即生效并持久化，调低时已在执行的请求继续跑完。
+
+| 范围 | 配置项 | 默认值 | 作用 |
+|---|---|---:|---|
+| 全局推理 | `global_max_concurrent` | `32` | 所有账号合计允许同时执行的推理请求数（含排队和流式读取） |
+| 单账号默认 | `max_concurrent` | `2` | 每个未单独覆盖的账号最多同时执行的推理请求数 |
+| 指定账号 | 账号 JSON 的 `max_concurrent` | `0` | `0` 继承默认，正整数覆盖（仍受全局上限约束） |
+
+- 并发取值范围为 `1–1000`（账号覆盖值可为 `0` 表示继承）。
+- 全局推理名额已满立即返回 `429`；单账号已满时优先分配其他匹配账号，全部繁忙时最多等待 `busy_wait_seconds`（默认 `10` 秒，设为 `0` 立即拒绝），超时返回 `429`（带 `Retry-After`）。
+- 模型目录、积分查询等后台或管理出站会同时受出站并发约束。本地 token 估算不占任何出站名额。独立的 HTTP 处理总数上限（`RACCOON_MAX_HANDLERS`）始终生效，建议为管理请求预留余量。
+
+**控制预留（`control_reserve`）**
+
+为防止长流占满并发后 token 无法续期，网关为续期、目录、积分及重授权等控制类请求提供额外名额：
+
+- 新建配置默认 `control_reserve = 4`（即全局最多额外 4 个控制请求）；单账号可额外借用 `1` 个出站名额。
+- 从旧版本升级、`settings.json` 中原本没有 `control_reserve` 字段时，默认沿用 `0`（保持原有聚合出站上限），需要时可在「设置 → 并发与限流」显式开启。取值范围 `0–1000`。
+- 额外名额只供控制类请求使用，不用于扩大推理并发（推理仍受 `global_max_concurrent` 与 `max_concurrent` 硬限制），也不豁免 RPM 和每日预算。
+- 控制名额满时，前台控制请求在 `busy_wait_seconds` 内等待空位，同批排队中凭据续期（`refresh`）优先落盘放行。
+
+管理示例：
 
 ```sh
 admin=http://127.0.0.1:8788/admin
 auth="Authorization: Bearer $RACCOON_ADMIN_PASSWORD"
+
+# 设置全局并发 8、单账号默认 2（同时可把 control_reserve 写为 4）
+curl -fsS "$admin/settings" -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"raccoon":{"global_max_concurrent":8,"max_concurrent":2,"control_reserve":4}}'
+
+# 覆盖指定账号并发；批量设置可用 uids 数组代替 uid
+curl -fsS "$admin/accounts/max-concurrent" -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"uid":"10001","max_concurrent":5}'
+
+# 恢复继承默认值
+curl -fsS "$admin/accounts/max-concurrent" -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"uid":"10001","max_concurrent":0}'
+```
+
+重新导入同一账号时，省略 `max_concurrent` 会保留原值。`GET /admin/state` 返回 `global_inflight`，各账号包含 `inflight`、`max_concurrent` 和 `effective_max_concurrent`。
+
+### 频率与每日预算
+
+多人共用一个 API Key 时共享全局额度，网关不区分使用人。请按服务许可与实际额度设置上限，程序不预设上游的“安全阈值”。
+
+| 范围 | 滚动 60 秒 | 北京时间每日 | 说明 |
+|---|---|---|---|
+| 全局 | `global_rpm` | `global_daily_limit` | `0` 表示不限 |
+| 单账号默认 | `rpm` | `daily_limit` | `0` 表示不限 |
+| 指定账号覆盖 | 账号 `rpm` | 账号 `daily_limit` | `0` 继承默认，正整数覆盖 |
+
+- 每日额度按北京时间 `00:00` 重置；跨午夜后仍计算最近 60 秒的滚动窗口。修改设置不清空已有计数。
+- **计次规则**：每次准备发往上游的 HTTP 请求在发送前原子预留预算——目录、推理、图片、认证续期、积分查询、后台任务、鉴权刷新后的重发分别计次；**失败也占用额度**，落盘预留后即使请求被取消或状态改变取消发送也不退还。首次对话若需先拉目录会占多次额度。
+- **只计全局、不计单账号的请求**：登录前尚无账号身份的请求（扫码、短信登录、OAuth 换码）、代理探测、告警 Webhook、飞狐平台 HTTP 请求、远程图片下载。
+- **不计次的请求**：命中本地目录缓存、`count_tokens` 本地估算、被本地限额直接拒绝（未预留预算）的请求。浏览器自身加载网页资源不占网关 HTTP 预算。
+- **超限响应**：返回 HTTP `429`，`Retry-After` 为建议等待秒数。上游返回的 `429` 支持 `Retry-After` 秒数或 HTTP 日期。
+
+预算管理示例：
+
+```sh
 curl -fsS "$admin/settings" -H "$auth" -H 'Content-Type: application/json' \
   -d '{"raccoon":{"global_rpm":0,"global_daily_limit":0,"rpm":0,"daily_limit":0}}'
 curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json' \
   -d '{"uid":"10001","max_concurrent":0,"rpm":0,"daily_limit":0}'
-curl -fsS "$admin/risks?limit=200" -H "$auth"
-curl -fsS "$admin/audit?limit=200" -H "$auth"
 ```
 
-`POST /admin/settings` 接受 `{"raccoon":{"outbound_stopped":true}}`，恢复设为 false。`POST /admin/accounts/recover` 只允许管理员逐个提交 `{"uid":"10001","confirm":true}`。`GET /admin/state` 包含 `request_usage`、账号 `usage`、`hold`、`held_at`、`rate_until`、`effective_rpm`、`effective_daily_limit`、`storage_error` 和全局 `budget_error`、`audit_error`。
+### 预算持久化与恢复
+
+为防止进程崩溃后预算超发，出站预算采用**快照 + 预写日志（WAL）**持久化：
+
+- `limits.json` 保存计数器快照，`limits.wal` 保存增量预留记录。
+- 并发到达的预留请求会合并成一批，只做一次磁盘同步落盘；全局序号每推进约 `128` 次生成一次新快照并清理 WAL。同步磁盘期间不持有账号全局互斥锁。
+- 重启时先读快照再重放 WAL（依靠单调递增序号幂等去重）。若遇到**只有 `limits.wal` 没有 `limits.json`、日志末尾不完整、内容损坏或序号断档**，网关会**拒绝启动**，以免超发。
+- 写入失败时拒绝一切出站并标记 `budget_error`（恢复写盘能力后会自动重试）。
+- **切勿单独删除 `limits.wal`**。出现异常时从一致的历史备份恢复整个数据目录。
+
+### 暂停与停止全部出站
+
+| 操作 | 推理请求 | 定时后台任务 | 管理员主动联网 | 补号任务 | 是否持久化 |
+|---|---|---|---|---|---|
+| **暂停网关**（`enabled=false`） | 拒绝（503 `disabled`） | 停止调度 | 允许 | 停止自动补号，已运行的手动任务可继续 | 是 |
+| **停止全部出站**（`outbound_stopped=true`） | 拒绝（503 `outbound_stopped`） | 停止 | 全部阻止并取消在途请求 | 取消在途任务、关闭网关拉起的验证浏览器，禁止手动/自动补号和飞狐连接测试 | 是 |
+
+- 两个开关在「请求限制」或「风险事件」页操作，也可通过 `POST /admin/settings` 设置 `{"raccoon":{"outbound_stopped":true}}`（恢复设 `false`）。
+- 停止出站会取消 `g.outbound` 中的在途 HTTP 请求和浏览器会话，但**上游已经接收的任务仍可能计费**。
+- 开启停止出站后，`/health` 仍正常返回，本地设置、`/messages/count_tokens` 与已缓存目录可继续读取（缓存读取要求非强制刷新）。重启后状态保留。
+
+### 保护状态与恢复方式
+
+| 状态标识 | 触发条件 | 行为 | 恢复方式 |
+|---|---|---|---|
+| `hold = "review"` | 上游返回 `200108`、`200109`、`200114` 或明确策略封禁文本 | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
+| `hold = "login"` | 鉴权 401 且自动刷新令牌后仍失败 | 暂停该账号推理 | 重新授权登录或导入新 `access_token`（`limits` 状态变化时带版本保护，旧刷新结果不会覆盖新登录） |
+| `hold = "credits"` | 上游 402 额度不足，或图片提交后结算结果不明 | 暂停该账号普通请求，仍允许积分查询 | 点击「刷新积分」，余额高于 `reserve_credits` 时自动恢复 |
+| `rate_until` 未到期 | 上游 429 限流 | 账号在冷却期内不被分配 | 等待 `Retry-After` 到期；期间**不能**通过「解除冷却」绕过 |
+| 冷却 `cooldown_until` | 普通网络/5xx 错误连续达到阈值（`err_threshold`） | 暂时移出候选池 | 到期自动恢复；非限流/非保护状态下可点「解除冷却」 |
+| `disabled` | 管理员手动停用 | 拒绝新分配，正在传输的流自然结束 | 点击「启用」恢复（会重新检查代理可用性） |
+
+- 「风险事件」显示触发原因、时间、近期用量、刷新次数和恢复审计记录。
+- `review` 保护同时持久化在 `limits.json`（`Review` 字段）。**常规解冷却、重新登录、导入同 UID、修改配置、重启服务都不会解除人工审核**；`recover` 也只修改本地状态，不代表上游已解封。
+- 上游的 401/403/429 业务码（如 `200103`、`200001`）与 HTTP 200 携带的业务错误都会分类处理并生成风险事件。
+
+### 审计与风险事件
+
+- `audit.jsonl` 记录出站类别、后台标识、账号 UID、状态、耗时与风险事件；**不记录认证头、请求正文或上游错误原文**。达到 `32 MiB` 后轮转为 `audit.jsonl.1`（仅保留上一份）。
+- 「风险事件」页（`/admin/risks`）直接读取内存中最近最多 `2000` 条非普通请求事件（启动时从两份日志文件重建一次），查询不会阻塞审计写入。`/admin/audit` 读取磁盘日志尾部。
+- 审计目录和备份文件都应限制访问权限。
+
+---
+
+## 账号池与代理池
+
+### 账号状态与运行约束
+
+- 数据目录由 `RACCOON_DATA_DIR`（默认 `./data`）指定。首次启动生成 `settings.json`（也可预置 `configs/settings.example.json`，发布包内为根目录 `settings.example.json`）。
+- 每个账号独立写入 `raccoon/<uid>.json`，先写临时文件并 `fsync` 再原子更名（Linux 权限 `0600`）。令牌明文存储，数据目录只对服务运行用户开放。
+- **不要在不同服务间直接覆盖同一个旧 Hub 数据目录**，也不要让两个网关共用同一份可轮换 `refresh_token`。
+- **在途请求与修改限制**：
+  - 账号有请求在跑时**仍可**：停用、启用、改备注、分组、权重、`limits`/`max-concurrent`、保留积分、禁用模型列表、任务开关、重新授权登录。
+  - 需要**等待账号无在途请求**才能执行：删除账号（不可撤销）、修改 `user-agent`、改绑代理 `proxy_slot`、人工恢复 `review` 状态。
+- **模型目录缓存**：只有凭据、UA 或代理出口变化时才会清空重拉；改备注、分组、权重、启停保留目录缓存（TTL 默认 `600` 秒）。
+
+### User-Agent 与代理绑定
+
+每个账号有固定 `user_agent`，自动生成值形如 `raccoon2api-go/1.0 (Windows; instance/<随机串>)`，不嵌入 UID 或令牌。管理页可修改（拒绝空值、控制字符、超长或与别的账号重复）。模型目录、对话、图片、积分和续期请求都使用该账号自己的 UA 与代理。
+
+代理池配置示例：
+
+```json
+{
+  "proxy_slots": [
+    {"id":"zone-a","name":"出口 A","url":"http://proxy.example.org:8080","enabled":true,"max_accounts":5},
+    {"id":"zone-b","name":"出口 B","url":"socks5h://user:password@proxy.example.org:1080","enabled":true,"max_accounts":5}
+  ]
+}
+```
+
+- **绑定规则**：无代理池时直连。有代理池时按启用账号数选负载最少且未满容量的启用代理（`max_accounts=0` 表示不限），绑定持久化到账号文件。
+- **不自动回退直连**：代理被停用、连接故障或容量不足时，账号只是不可用，**不会自动切到直连**。移除仍被账号绑定的代理前必须先重新分配这些账号。添加首个代理时必须能容纳现有未绑定账号（可一次提交完整代理列表自动分配）。
+- **字段名区别**：账号导入/JSON 手动绑定用 `proxy_slot`；面板操作 `/admin/accounts/proxy` 用 `slot_id`。
+- **地址格式要求**：代理 URL 必须显式写端口，路径只能为空或 `/`，不支持查询串或 fragment；协议限 `http`、`https`、`socks5`、`socks5h`。
+- **安全与探针**：`GET /admin/state`、`/admin/settings` 返回的代理地址会脱敏密码；提交设置时与脱敏值完全相同的地址会沿用原密码。`POST /admin/proxies/test` 可无凭据探测出口到上游首页的连通性。
+- **事务性绑定与故障恢复**：首次给未绑定账号分配代理池时，网关先写入不含凭据的待提交计划 `.binding-plan.json`，逐个写账号文件，最后以 `settings.json` 原子更名为提交点；中途失败或崩溃会在下次启动（或下次保存设置前）按摘要自动回滚或确认提交。**不要手动删除 `.binding-plan.json`**。
+
+### 后台维护与告警
+
+- 后台任务（续期 keepalive、积分刷新 credits、每日积分检查 checkin）共用一个容量 `16` 的有界队列，由单个 worker 串行执行，且跳过正忙、冷却、停用或已关闭任务（`tasks_disabled`）的账号。
+- 默认间隔：续期 `1800` 秒（同时受 `min(refresh_skew_seconds, 300)` 约束）、积分 `3600` 秒、签到检查 `21600` 秒（仅在北京时间 `08:00` 后查询）。均可由环境变量覆盖。
+- 令牌续期提前量 `refresh_skew_seconds` 默认 `300` 秒（有效窗口上限也是 `300` 秒），成功刷新后 `1` 分钟内复用有效凭据。IAM 令牌在续期后或首次使用前会做一次来源与有效期校验（`/iam/confirm`）。
+- `credits_auto_claim` **默认关闭**。开启后定期刷新余额并检查当日赠送积分状态；需要人工滑块验证时只返回官方页面链接，不在服务端自动点击。
+- 限制/风控类事件可配置 Webhook 告警：`alert_webhook_url` + `alert_webhook_kind`（`json` / `feishu` / `wecom`），告警默认 `alert_dedup_seconds = 1800` 秒内按账号去重。Webhook 请求同样计入全局预算并受「停止全部出站」约束，但不使用账号绑定的代理池（使用独立 HTTP 客户端，10 秒超时，禁止跳转）。面板设置页把地址显示为 `***`，在面板勾选清除或接口显式置空可删除 Webhook。
+- `usage.jsonl` 记录每次推理的元数据与用量（模型、账号、耗时、状态、token 用量），达到 `32 MiB` 轮转为 `usage.jsonl.1`。统计 `total_tokens` 优先于输入+输出分项，不会重复累加。
+
+---
 
 ## 飞狐接码与自动补号
 
-「自动补号」页的配置保存在数据目录的 `feihu.json`。账号与密码以明文存储，面板仅显示掩码。编辑时留空会保留已有值。环境变量 `FEIHU_API_USER`、`FEIHU_API_PASS`、`FEIHU_SMS_PROJECT_ID`、`FEIHU_SMS_BASE` 可覆盖相应配置，多个接口地址用逗号分隔。地址覆盖不写回文件。配置无效时暂停飞狐功能，其他网关功能仍可用。
+「自动补号」页对接飞狐接码平台，用于在可用账号不足时自动完成「取号 → 浏览器滑块 → 短信下发 → 收码 → 登录入库」。
 
-- 「测试飞狐连接与余额」使用独立登录会话。服务端仅在确认建立连接失败时切换备用地址。取号后遇到超时、连接重置、响应无法解析或缺少订单信息等情况，系统停止重试并关闭自动补号。请先在平台核实是否扣费，再决定是否恢复。
-- 自动补号每 30 秒检查一次。启用后，可用账号数低于 `min_accounts` 且不在冷却期时启动。单轮任务最多尝试 `max_attempts` 次（1–10）。**整轮共用 5 次取号额度，最长 15 分钟**，换号和重试均计入。普通自动任务失败后等待 `retry_interval_minutes` 分钟，手动失败不重置自动任务的冷却时间。
-- 正常结束或失败时，网关会尝试释放已知订单。停止出站、手动取消、超时、预算耗尽或网络中断均可能阻止释放。请到平台核对未完成订单。暂停网关会停止自动任务，手动任务仍可运行。
-- 使用 Chrome、Chromium 或 Edge 打开验证页面。请在弹出的窗口中手动完成必要的图形验证。可通过 `RACCOON_CHROMIUM_PATH` 指定浏览器。浏览器代理桥和短信请求使用同一代理配置。HTTPS 代理须提供受信任的证书，网关验证代理主机名并在 TLS 内发送 CONNECT。动态代理能否保持相同出口 IP 取决于代理服务。
-- 默认 `Dockerfile` 包含 Chromium、中文字体、Xvfb 和可选的 x11vnc。无需浏览器时可用 `docker build -f Dockerfile.slim -t raccoon2api-go:slim .` 构建精简镜像。若使用 VNC，请仅绑定回环地址，远程访问通过 SSH 转发。以下示例需提前配置 `.env` 中的网关密钥、管理口令、`RACCOON_VNC=1` 和 `RACCOON_VNC_PASSWORD`。
+### 配置文件与凭据
 
-```sh
-docker build -t raccoon2api-go:browser .
-docker run -d --name raccoon --env-file .env --shm-size=256m \
-  -p 127.0.0.1:8788:8788 -p 127.0.0.1:5900:5900 \
-  -v raccoon_data:/data raccoon2api-go:browser
-```
+- **存储与脱敏**：配置保存在数据目录 `feihu.json`（原子写入，0600），账号和密码**明文保存**，面板只显示掩码（密码仅显示 `*`，不回显任何字符）。编辑时账号或密码留空表示保留原值。
+- **默认参数**：项目 ID 默认 `11825`（办公小浣熊），也可改为 `10499`（商汤科技）或其他正整数。内置 7 个飞狐备用接口域名（`feihuDefaultBases`）。
+- **环境变量覆盖**：`FEIHU_API_USER`、`FEIHU_API_PASS`、`FEIHU_SMS_PROJECT_ID`、`FEIHU_SMS_BASE`（多个地址用逗号分隔）优先于面板配置。`FEIHU_SMS_BASE` 的覆盖不会写回 `feihu.json`，设置覆盖期间面板也不能改接口地址列表。
+- **无效配置降级**：若 `feihu.json` 损坏或 `FEIHU_SMS_BASE` 格式非法，网关只停用飞狐功能并在状态中标记 `config_error`，其他网关功能照常运行，日志不会输出含密码的 URL。
+- **配置热更新限制**：补号任务运行中（且新配置仍为启用状态）不能修改飞狐配置，需先点「停止当前任务」。将 `enabled` 改为 `false` 保存会直接中止正在运行的任务。
 
-相关管理 API：`GET /admin/feihu`、`POST /admin/feihu/settings`、`POST /admin/feihu/test`、`POST /admin/feihu/start`、`POST /admin/feihu/stop`。
+### 重试边界与调度策略
+
+- **备用地址切换原则（防重复扣费）**：
+  - 只有**明确 TCP 连接建立失败**（dial 阶段非超时错误）才会切换到下一个备用地址重发。
+  - 连接建立后的任何超时、连接重置、HTTP 5xx/408、响应超限/非 JSON、字段缺失，只要发生在 `getPhone` 取号上，一律视为**“取号结果未知”**：立即停止整轮重试，并**自动将 `auto_replenish` 改为 `false` 写回配置**。请先在飞狐平台核实是否已扣费、处理遗留订单后，再手动重新打开自动补号。
+  - 取号请求还会单独关闭 HTTP keep-alive，避免 Go 标准库对已复用连接做隐式重发。
+  - 明确的业务拒绝（返回明确错误码且无手机号/订单号信息）属于正常取号失败，可计入重试换号。
+  - 所有飞狐错误信息只保留错误码，不回显含 `token` 的请求链接或厂商原始敏感串。飞狐 `token` 缓存 24 小时（绑定账号、密码、接口地址哈希），仅在非取号请求遇 401/403 等鉴权失效时重登一次。
+  - 飞狐所有 HTTP 请求都计入网关**全局**频率/每日预算，并受「停止全部出站」取消约束。
+- **测试连接**：「测试飞狐连接与余额」使用独立的临时客户端会话调用 `userInfo`（不与缓存 token 互相污染），验证表单中刚填的或已保存的账号密码，返回余额和可取号额度。
+- **自动补号触发条件**：每 `30` 秒检查一次。需同时满足：飞狐 `enabled` 与 `auto_replenish` 均开启、网关未暂停（`enabled=true`）且未停止出站、当前无补号任务在跑、不在 `NextRetryAt` 冷却期、可用账号数（排除停用、`Hold` 保护中和冷却中的账号）少于 `min_accounts`（`0` 表示不触发自动补号）。
+- **单轮成本与时长硬上限**：
+  - 单轮最多尝试 `max_attempts` 次外层重试（`1–10`），且**整轮（含换号和所有重试）共享最多 `5` 次取号额度**，先用完即止。
+  - **整轮总超时 `15` 分钟**。内层单个号码滑块验证最长 `200` 秒、等待飞狐短信最长 `130` 秒（`getMessage` 轮询强制 ≥10 秒节流）。
+  - 触发以下情况会立即终止整轮剩余重试：取号结果未知、本地限制/出站停止/预算错误、上游 429 或风控限制码。号码触发天级流控（`BUSINESS_LIMIT_CONTROL` / `Permits`）时释放该号并换下一个号（受剩余取号额度约束）。
+- **冷却与释放订单**：
+  - 自动任务整轮失败后等待 `retry_interval_minutes`（默认 `10` 分钟，范围 `1–1440`）再自动重试；手动任务失败**不会**改写自动任务的冷却时间。任意一次补号成功都会清零 `NextRetryAt`。
+  - 号码使用完毕或失败时会尽力调用 `cancelRecv` 释放订单并清理缓存；但手动取消、停止出站、超时、预算耗尽或断网可能阻止释放请求送达。正常结束、失败或取消时网关都会尝试释放已知的未完结订单，仍建议定期到飞狐平台核对未完成订单。
+
+### 浏览器与滑块验证
+
+- **环境要求**：本机需安装 Chrome、Chromium 或 Edge（路径可用 `RACCOON_CHROMIUM_PATH` 指定，否则按常见安装路径和 `PATH` 自动探测）。
+- **工作方式**：网关拉起独立临时用户目录的有头浏览器打开 `/captcha.html`，通过自实现的最小 CDP WebSocket 客户端控制。**不会发送 `Runtime.enable`**（避免被阿里云验证码 SDK 识别自动化），也不使用外部 chromedriver。
+- **人工滑块**：浏览器自动点击触发验证按钮；出现滑块/拼图时需在弹出的窗口中**手动拖动完成**。之后收码、`send_sms`、`login_with_sms`、保存入库自动完成。
+- **同出口 IP 与 UA**：
+  - 阿里云验证要求浏览器验证请求与服务端 `send_sms` 使用同一出口 IP。配代理时，浏览器通过内置的本地回环 `HTTP CONNECT` 代理桥接入所选上游代理（支持 HTTP/HTTPS/SOCKS5/SOCKS5H 认证代理），服务端 `send_sms` 与 `login_with_sms` 固定走同一代理配置与同一会话 UA，账号入库后自动绑定该代理槽位。
+  - 动态轮换 IP 的代理能否让浏览器和服务端拿到相同公网 IP 取决于代理商，请使用固定出口或会话保持型代理。
+- **HTTPS 代理证书**：代理桥使用标准 TLS（TLS 1.2+，系统根证书池，校验代理主机名）连接 `https://` 代理后再发送 CONNECT。代理若使用自签名证书会握手失败，请为其配置受信任证书。
+- **无显示 Linux**：未设置 `DISPLAY` 且非 Windows/macOS 时，自动查找并拉起 `Xvfb`（自动挑选空闲显示号），任务结束回收。浏览器若由 root 运行会自动附加 `--no-sandbox`（不建议 root 运行）。
+
+### Docker 中的补号与 VNC
+
+默认 `Dockerfile` 已内置 Chromium、中文字体、Xvfb 和可选的 `x11vnc`（无需另找 `Dockerfile.browser`）；不需要浏览器的极简环境可构建 `Dockerfile.slim`。详细启动命令见 [Docker 与 Docker Compose](#docker-与-docker-compose)。
+
+---
 
 ## JSON 备份与迁移
 
-「账号池 → 导入 JSON」可选择文件或粘贴账号对象、数组、令牌、Go 备份或 codearts2api 备份。先预览再确认，默认跳过已有 UID，切换到更新可覆盖文件中提供的字段。整批校验后按账号逐个写入，磁盘故障时可能部分保存。单次上限 32 MiB。
+### 导入与导出规则
 
-「导出 JSON」可勾选单个、多个或全部账号。Go 格式保留 UA、并发、请求限制、代理 ID 和账号配置，目标服务需先创建对应代理。codearts2api 备份 v1 仅交换小浣熊账号和凭据，不携带 Go 调度设置。**导出文件包含明文令牌**，请保存在安全位置。账号导出不含代理密码、运行计数和本地审核状态。完整迁移应先停止服务，再备份整个数据目录及外部环境配置，确保 `limits.json`、存在时的 `limits.wal`、`settings.json` 和账号文件来自同一时间点。代理池首次绑定通过 `.binding-plan.json` 记录待提交操作，最后提交设置。重启时会完成恢复或撤销未提交的绑定。不要手动删除恢复文件。
+- **导入**（「账号池 → 导入 JSON」或 `/admin/accounts/import`）：
+  - 支持单个账号对象、数组、纯 `access_token` 字符串、OAuth 回调链接/授权码对象、Go 备份文件、codearts2api 备份 v1 文件。
+  - 单次上限 `32 MiB`。支持 `preview=1` 预览和 `mode=skip`（跳过已有 UID，面板默认）/ `mode=update`（覆盖文件中显式提供的字段）。
+  - 整批先做暂存校验（UID、UA 唯一性、代理容量、字段类型）再逐个落盘。若中途磁盘故障，错误信息会报告已成功保存的账号数（可能部分写入）。
+  - 不显式指定 `mode` 时默认行为等价于 `update`。
+  - 重导同 UID 不会解除人工 `review` 保护；若原状态是 `login` 且 `access_token` 已变更，会自动清除登录失效标记。重新导入省略 `max_concurrent` 保留原值。
+- **导出**（「导出 JSON」或 `/admin/accounts/export`）：
+  - 必须明确勾选 `uid`/`uids` 或 `all: true`，空选择不会导出全部。导出超过 `32 MiB` 会拒绝并要求分批。
+  - `format=go`（默认）：保留 UA、并发、请求限制、代理 ID 和账号调度配置（目标服务需先建好同名代理槽位）。单条导出为对象，多条为带 `format: "raccoon2api-go/accounts"` 的对象。
+  - `format=codearts`：生成 codearts2api `dsh-codearts-auth/backup` v1 结构（凭据 JSON 字符串放在 `credentials` 映射里），仅交换小浣熊账号和凭据，不携带 Go 调度参数。凭据引用或 ID 冲突时拒绝导出。
+  - 导出不含代理密码、运行计数、本地审核/冷却状态；**但包含明文 `access_token` 与 `refresh_token`**，请妥善保管。
+
+导入导出示例：
 
 ```sh
 umask 077
@@ -144,88 +417,24 @@ curl -fsS "$admin/accounts/import?preview=1&mode=skip" -H "$auth" -H 'Content-Ty
 curl -fsS "$admin/accounts/import?mode=skip" -H "$auth" -H 'Content-Type: application/json' --data-binary @accounts.json
 ```
 
-调用导入接口时建议明确指定 `mode=skip` 或 `mode=update`。未指定时沿用旧版更新行为。旧配置文件会保留明确写入的设置，包括自动积分检查，升级前请核对。新安装默认关闭自动积分检查。
+### 完整迁移与一致性备份
 
-## 并发限制
+- 完整迁移最稳妥的方式是**先停止服务进程**，再整体备份数据目录和外部环境变量/`.env` 文件。
+- 若在停机前拷贝文件或做在线快照，必须保证以下文件来自**同一时间点**，否则恢复时可能触发预算序号断档或代理绑定回滚：
+  - `settings.json`
+  - `limits.json` 以及存在时的 `limits.wal`
+  - `raccoon/` 下全部账号文件
+  - `feihu.json`（若使用飞狐）
+  - `.binding-plan.json`（若存在未完成的代理分配事务，原样保留给启动恢复逻辑处理）
+- 旧配置文件会保留其显式保存的设置（例如旧配置里的 `credits_auto_claim`），升级后请核对；新安装默认关闭自动积分领取检查。
 
-进入「账号池」，在顶部填写全局并发上限和单账号默认上限，点击「保存并发设置」。在某个账号右侧点击「管理」可以单独调整该账号。账号列表显示已占用的并发数、当前上限及其来源。点击「刷新」更新占用情况。
+---
 
-| 范围 | 配置 | 默认值 | 作用 |
-|---|---|---:|---|
-| 全局 | `raccoon.global_max_concurrent` | 32 | 所有账号合计允许的推理请求数 |
-| 单账号默认 | `raccoon.max_concurrent` | 2 | 每个未单独设置的账号各自可用的并发数 |
-| 指定账号 | 账号 JSON 的 `max_concurrent` | 0 | 0 继承默认值，正整数覆盖单账号默认值，仍受全局上限约束 |
+## 部署与反向代理
 
-上限均为 1 至 1000 的整数，只有账号覆盖值可为 0。修改后立即生效并持久化，调低时已有请求继续执行。例如全局设为 8，单账号默认设为 2，账号 A 单独设为 5，则 A 可同时处理 5 个请求，其他账号各自最多处理 2 个，合计最多 8 个。
+### systemd 服务
 
-OpenAI、Anthropic 对话和图片请求共用全局额度。等待账号、鉴权续期和读完流式响应期间均占用同一个全局名额。全局已满立即返回 HTTP 429。单账号已满时优先分配其他匹配账号，全部忙时最多等待 `busy_wait_seconds`（默认 10 秒，设为 0 可立即拒绝），超时返回 HTTP 429。
-
-`control_reserve` 为续期、目录、积分及账号认证等请求提供额外出站名额。新建配置默认为全局额外 4 个，每个账号最多额外 1 个。旧版配置未写此项时沿用 0，保持原有出站上限。需要在满载时仍可续期或查询余额，可到「设置 → 并发与限流」调整。额外名额不用于推理，也不豁免频率和日预算。名额用尽时，前台管理请求在 `busy_wait_seconds` 和请求超时内等待，凭据续期在同批排队请求中优先。本地 token 估算不占出站额度。独立的 HTTP 处理总数上限仍然生效，建议为管理请求预留空间。
-
-也可使用管理 API。下面依次设置全局与单账号默认值、覆盖指定账号、恢复继承。
-
-```sh
-curl -fsS http://127.0.0.1:8788/admin/settings \
-  -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' \
-  -d '{"raccoon":{"global_max_concurrent":8,"max_concurrent":2}}'
-curl -fsS http://127.0.0.1:8788/admin/accounts/max-concurrent \
-  -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' \
-  -d '{"uid":"10001","max_concurrent":5}'
-curl -fsS http://127.0.0.1:8788/admin/accounts/max-concurrent \
-  -H "Authorization: Bearer $RACCOON_ADMIN_PASSWORD" -H 'Content-Type: application/json' \
-  -d '{"uid":"10001","max_concurrent":0}'
-```
-
-批量设置可以用 `uids` 数组代替 `uid`。重新导入同一账号时，省略 `max_concurrent` 保留原值。`GET /admin/state` 返回 `global_inflight`，各账号含 `inflight`、`max_concurrent` 和 `effective_max_concurrent`。
-
-## 账号、代理与运行参数
-
-账号和配置在 `RACCOON_DATA_DIR`（默认 `./data`）。首次启动生成 `settings.json`，也可提前复制配置模板 `configs/settings.example.json`（解压发布包后为根目录的 `settings.example.json`）。每个账号独立写入 `raccoon/<uid>.json`，临时文件同步后更名，Linux 权限 0600。令牌和代理凭据为明文，数据目录只给服务用户访问。使用独立目录，避免同一份可轮换凭据被两个服务同时刷新。不直接覆盖旧 Hub 的数据目录。
-
-账号有在途请求时仍可停用、修改备注和重新授权。停用阻止后续分配，正在传输的响应可自然结束。删除账号、修改其 UA 或单独改绑出口需等请求结束。重新授权不会解除人工审核。备注、分组、权重和启停操作保留模型目录缓存。
-
-每个账号有固定的 `user_agent`。自动值带独立随机实例标识，不嵌入 uid 或令牌。管理页可修改，拒绝重复值。模型、聊天、图片、余额和续期都使用对应 UA 和代理。配置示例片段如下。
-
-```json
-{
-  "proxy_slots": [
-    {"id":"zone-a","name":"出口 A","url":"http://proxy.example.org:8080","enabled":true,"max_accounts":5},
-    {"id":"zone-b","name":"出口 B","url":"socks5h://user:password@proxy.example.org:1080","enabled":true,"max_accounts":5}
-  ]
-}
-```
-
-无代理池时直连。有池时按启用账号数选择负载最少且有容量的代理，绑定落盘；`max_accounts=0` 表示不限。添加首个代理时须容纳现有账号，可一次提交全部代理。手动绑定使用 `proxy_slot`，面板管理操作使用 `slot_id`。停用、故障或容量不足均不会自动切到直连。先重新分配账号再移除绑定的出口。面板可无凭据探测代理至上游首页的连接。管理 API 返回脱敏地址。
-
-| 参数 | 默认 | 说明 |
-|---|---:|---|
-| RACCOON_HOST / RACCOON_PORT | 127.0.0.1 / 8788 | 监听地址，另支持 --host、--port、--data-dir |
-| RACCOON_MAX_HANDLERS | 96 | 全部 HTTP 请求的处理上限 |
-| RACCOON_MAX_CONCURRENT_CHAT | 32 | 配置文件缺少 global_max_concurrent 时的初始值，已保存的设置优先 |
-| RACCOON_MAX_PAYLOAD_BYTES / RACCOON_MAX_IMAGE_PAYLOAD_BYTES | 16 / 24 MiB | 环境变量填写字节数 |
-| RACCOON_UPSTREAM_POOL | 1 | 0 禁用连接复用，默认每个出口每主机 4 个空闲连接，60 秒回收 |
-| RACCOON_CHAT_DEADLINE_SECONDS | 360 | 启动时覆盖对话总预算，0 关闭总预算 |
-| RACCOON_KEEPALIVE_INTERVAL / RACCOON_CREDITS_INTERVAL / RACCOON_CHECKIN_INTERVAL | 1800 / 3600 / 21600 | 后台任务间隔秒数 |
-| RACCOON_PUBLIC_ORIGIN | 空 | HTTPS 公网来源，用于 Secure Cookie，回调地址由 callback_base 单独配置 |
-| RACCOON_TRUSTED_PROXIES | 空 | 可信反向代理的 CIDR，多个用逗号分隔，例如 `127.0.0.1/32,::1/128`。仅可信来源可使用 `X-Forwarded-For`，从右向左取第一个非可信地址 |
-| FEIHU_API_USER / FEIHU_API_PASS / FEIHU_SMS_PROJECT_ID / FEIHU_SMS_BASE | 空 / 11825 | 飞狐账号、密码、项目 ID 与接口地址（覆盖面板配置，Base 多个用逗号分隔） |
-| RACCOON_CHROMIUM_PATH | 自动探测 | 自动补号使用的 Chrome / Chromium / Edge 可执行文件路径 |
-
-管理登录和管理接口 Bearer 口令共用按 IP 的失败次数限制。滚动 60 秒内失败 8 次后返回 HTTP 429 及 `Retry-After`。默认使用直连来源地址，部署在反向代理后请仅信任实际代理网段，并确保代理正确设置客户端地址。
-
-面板「设置」可修改 `raccoon` 配置。令牌提前续期默认 300 秒，旧配置的有效窗口也限制在 300 秒内。成功刷新后一分钟内复用有效凭据。流式空闲上限 `body_timeout_seconds=300`，心跳 `stream_heartbeat_seconds=15`。目录缓存 600 秒，单号并发 2，小时预算默认关闭，按权重、空闲情况和会话亲和调度。失败冷却持久化，限制类事件可通过 `alert_webhook_url` 和 `alert_webhook_kind` 配置 JSON、飞书或企业微信告警。
-
-`credits_auto_claim` 默认关闭。启用后定期刷新余额，并于北京时间 08:00 后查询流水、领取状态和待领提示。若需验证，返回官方页面链接供用户手动完成。图像成本可设置 `image_cost_points`，值为 0 且已知余额时尝试用前后差额估计。`usage.jsonl` 仅记请求元数据和用量，32 MiB 轮转一次。后台任务共用一个有界队列，串行执行。授权状态、旧版成功推理小时计数、会话、目录缓存和连接池驻留内存，服务只支持单进程写同一数据目录。
-
-管理请求使用独立口令作为 Bearer，或通过面板登录使用 HttpOnly Cookie，Cookie 写操作需 `X-Raccoon-Admin: 1`。可用的主要接口如下。
-
-- GET `/admin/state`、`/admin/accounts`、`/admin/models`、`/admin/usage?limit=200`、`/admin/proxies`。
-- POST `/admin/settings`、`/admin/proxies/test`、`/admin/keepalive`、`/admin/models/refresh`、`/admin/credits/refresh`。
-- POST `/admin/accounts/` 下的 `import`、`export`、`limits`、`recover`、`max-concurrent`、`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/cancel`、`oauth/start`、`oauth/poll`、`oauth/callback`、`enable`、`disable`、`set-all`、`delete`、`test`、`credits`、`checkin`、`tasks`、`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`。批量操作逐项保存。账号删除不可撤销。
-
-## systemd 与 Docker
-
-在解压目录执行以下命令。首次生成口令后妥善保管 `/etc/raccoon2api-go.env`。systemd 使用动态用户，持久目录为 `/var/lib/raccoon2api-go`。
+在发布包解压目录执行（首次生成密钥后请妥善保管 `/etc/raccoon2api-go.env`）：
 
 ```sh
 sudo install -m 0755 raccoon2api-go /usr/local/bin/
@@ -236,27 +445,170 @@ sudo systemctl enable --now raccoon2api-go
 sudo systemctl status raccoon2api-go
 ```
 
-Docker Compose 从源码目录运行 `sh deploy/create-env.sh`，然后 `docker compose up -d --build`。默认使用 `Dockerfile`（内置 Chromium + Xvfb 浏览器环境，已配置 256MB `shm_size` 以支撑 Chromium 稳定运行）。如需远程通过 VNC 拖动滑块，在 `.env` 中加入 `RACCOON_VNC=1` 和 `RACCOON_VNC_PASSWORD=你的密码`，并放开 `docker-compose.yml` 中的 `5900` 端口映射。数据写入持久卷 `raccoon_data`，宿主机仅发布回环地址。已有 `.env` 时跳过生成。反向代理务必关闭请求日志中的 OAuth 查询参数。
+systemd 单元使用 `DynamicUser=yes` 动态用户和 `0700` 权限的 `/var/lib/raccoon2api-go` 持久目录，并启用了沙箱隔离（`ProtectSystem=strict`、`NoNewPrivileges` 等）。服务停止宽限期 `35` 秒（对应网关收到 SIGTERM 后最长 `30` 秒排空连接）。
 
-## 开发与目录结构
+### Docker 与 Docker Compose
 
-Go 1.23+。项目目录按职责组织：
+源码目录下先生成 `.env`（已有则跳过）再启动：
+
+```sh
+sh deploy/create-env.sh
+docker compose up -d --build
+```
+
+- **两个镜像文件**：
+  - `Dockerfile`（默认，`docker compose` 直接使用）：基于 Debian slim，内置 Chromium、中文字体、Xvfb、x11vnc 和启动脚本，已配 `shm_size: "256mb"`，支持开箱即用的补号和手动短信滑块。容器内以 `65532` 非 root 用户运行，`read_only: true` + `/tmp` tmpfs + 数据卷 `/data`。
+  - `Dockerfile.slim`：基于 `scratch` 的极简静态二进制镜像，不含浏览器。构建命令：`docker build -f Dockerfile.slim -t raccoon2api-go:slim .`。
+- **远程 VNC 拖动滑块**（仅浏览器版镜像）：
+  1. 在 `.env` 中添加 `RACCOON_VNC=1` 和 `RACCOON_VNC_PASSWORD=你的强密码`（若 `RACCOON_VNC=1` 但未设密码，启动脚本会拒绝启动以防未授权访问）。
+  2. 放开 `docker-compose.yml` 中注释掉的 `"127.0.0.1:5900:5900"` 映射（务必只绑定回环地址）。
+  3. 本地执行 `ssh -N -L 5900:127.0.0.1:5900 user@server` 转发后，用 VNC 客户端连接 `127.0.0.1:5900`。
+- 也可不用 Compose 直接运行：
+
+```sh
+docker build -t raccoon2api-go:browser .
+docker run -d --name raccoon --env-file .env --shm-size=256m \
+  -p 127.0.0.1:8788:8788 -p 127.0.0.1:5900:5900 \
+  -v raccoon_data:/data raccoon2api-go:browser
+```
+
+### 反向代理与远程管理
+
+- **SSH 转发（最推荐的远程管理方式）**：服务保持默认 `127.0.0.1:8788` 监听，在本地执行：
+  ```sh
+  ssh -N -L 8788:127.0.0.1:8788 user@server
+  ```
+  浏览器打开 `http://127.0.0.1:8788/` 即可。
+- **反向代理要求**：
+  - 启用 HTTPS 并将 `RACCOON_PUBLIC_ORIGIN` 设为 `https://你的域名`（使管理 Cookie 带上 `Secure` 属性）。
+  - 关闭响应缓冲（网关 SSE 已发送 `X-Accel-Buffering: no` 头，Nginx 侧仍建议确认 `proxy_buffering off`），读取超时调大到大于流式空闲上限（如 `600s`），并为 `/admin/*` 管理路径配置额外访问控制。
+  - **务必在反向代理访问日志中关闭或脱敏 `/auth/callback` 的查询参数**（其中含一次性 OAuth `code` 与 `state`）。
+
+**管理鉴权与防爆破**
+
+- 管理端支持两种凭证：管理口令作为 `Authorization: Bearer`（客户端 API Key 与管理口令不能相同），或面板登录后的 `raccoon_admin` Cookie（`HttpOnly`、`SameSite=Strict`，有效期 12 小时）。
+- Cookie 请求必须满足 CSRF 防护：登录接口要求 `Content-Type: application/json`；除 `GET` 外的所有 Cookie 认证请求必须带请求头 `X-Raccoon-Admin: 1`。跨源预检不会放行 `/admin/*`（`/v1/*` 开放 CORS，但要求 Bearer Key）。
+- **失败限流**：管理登录接口和直接 Bearer 口令认证**共享**按 IP 统计的失败窗口——滚动 60 秒内失败 `8` 次后返回 `429 admin_rate_limit` 及 `Retry-After`（未携带任何口令的首次访问不计入猜测次数）。成功认证后清空该 IP 计数。
+- **可信反向代理 `RACCOON_TRUSTED_PROXIES`**：默认按直连来源 IP（`RemoteAddr`）限流。放在反向代理后时，必须配置真实代理网段（逗号分隔 CIDR，例如 `127.0.0.1/32,::1/128`）。仅当直连对端属于可信网段时，网关才会从 `X-Forwarded-For` **从右向左**提取第一个非可信地址作为客户端 IP，避免伪造请求头绕过限流或误封代理地址。
+
+---
+
+## 配置参数参考
+
+### 环境变量
+
+多数整数型环境变量仅在大于 `0` 时生效（`RACCOON_CHAT_DEADLINE_SECONDS` 允许 `0` 表示关闭对话总预算）。已保存进 `settings.json` 的显式配置优先级高于同名初始环境变量。
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `RACCOON_HOST` / `RACCOON_PORT` | `127.0.0.1` / `8788` | 监听地址；Docker 镜像内默认设为 `0.0.0.0` |
+| `RACCOON_DATA_DIR` | `./data` | 数据目录（`--local` 模式下强制为 `%LOCALAPPDATA%\raccoon2api-go`） |
+| `RACCOON_API_KEY` / `RACCOON_ADMIN_PASSWORD` | 空 | API 密钥与管理口令，两者均必填且必须不同（`--local` 模式由本地密钥文件提供） |
+| `RACCOON_MAX_HANDLERS` | `96` | 全部 HTTP 请求的最大并发处理数，超出立即返回 `503 busy` |
+| `RACCOON_MAX_CONCURRENT_CHAT` | `32` | 配置文件缺少 `global_max_concurrent` 时的初始全局推理并发 |
+| `RACCOON_MAX_PAYLOAD_BYTES` | `16777216`（16 MiB） | 普通 JSON 请求体上限（字节数） |
+| `RACCOON_MAX_IMAGE_PAYLOAD_BYTES` | `25165824`（24 MiB） | 图像请求体上限（字节数） |
+| `RACCOON_MAX_TOTAL_INPUT_IMAGE_BYTES` | `12582912`（12 MiB） | 改图输入图片解码后合计字节上限 |
+| `RACCOON_UPSTREAM_POOL` | `1` | 设为 `"0"` 时禁用上游连接复用（`DisableKeepAlives`） |
+| `RACCOON_UPSTREAM_POOL_MAX_IDLE` | `4` | 每个出口主机最大空闲连接数 |
+| `RACCOON_UPSTREAM_POOL_IDLE_SECONDS` | `60` | 空闲连接回收秒数 |
+| `RACCOON_CHAT_DEADLINE_SECONDS` | 不覆盖（配置默认 `360`） | 启动时强制覆盖对话总预算秒数，`0` 表示关闭总预算 |
+| `RACCOON_KEEPALIVE_INTERVAL` | `1800` | 后台续期检查间隔（秒），实际还会与 `min(skew,300)` 取小 |
+| `RACCOON_CREDITS_INTERVAL` | `3600` | 自动积分刷新间隔（秒），仅 `credits_auto_claim` 开启时生效 |
+| `RACCOON_CHECKIN_INTERVAL` | `21600` | 自动签到检查间隔（秒），仅 `credits_auto_claim` 开启且北京时间 8 点后执行 |
+| `RACCOON_PUBLIC_ORIGIN` | 空 | HTTPS 公网来源；以 `https://` 开头时强制管理 Cookie 带 `Secure` |
+| `RACCOON_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR（逗号分隔），决定 `X-Forwarded-For` 是否被信任 |
+| `RACCOON_CHROMIUM_PATH` | 自动探测 | 自动补号使用的 Chrome / Chromium / Edge 可执行文件路径 |
+| `RACCOON_LOCAL_ORIGIN` | `http://127.0.0.1:<回调端口>` | 补号浏览器访问本机验证页的 origin（一般无需修改） |
+| `FEIHU_API_USER` / `FEIHU_API_PASS` | 空 | 飞狐平台 API 账号/密码（覆盖面板值） |
+| `FEIHU_SMS_PROJECT_ID` | `11825` | 飞狐项目 ID（覆盖面板值） |
+| `FEIHU_SMS_BASE` | 内置 7 个域名 | 飞狐接口地址列表（逗号分隔，覆盖面板值且不写回文件） |
+| `RACCOON_VNC` / `RACCOON_VNC_PASSWORD` | 空 | 仅浏览器版 Docker 入口脚本使用：设为 `"1"` 并配置密码后启动 x11vnc |
+
+### 命令行参数
+
+`--local`、`--host`、`--port`、`--data-dir`、`--api-key`、`--admin-password`（命令行直接传密钥可能留在 shell 历史中，生产环境优先用环境变量）。
+
+### `raccoon` 常用配置项
+
+可在「设置」页修改或通过 `POST /admin/settings` 以 `{"raccoon":{...}}` 局部更新（只更新提交的字段）。完整模板见 `configs/settings.example.json`。
+
+| 字段 | 默认 | 说明 |
+|---|---:|---|
+| `enabled` / `outbound_stopped` | `true` / `false` | 网关启用开关 / 停止全部出站开关 |
+| `global_max_concurrent` / `max_concurrent` | `32` / `2` | 全局 / 单账号默认推理并发 |
+| `control_reserve` | `4`（新装） | 控制类请求额外全局并发名额（单账号最多借 1 个），旧配置未写默认 `0` |
+| `busy_wait_seconds` | `10` | 单账号满载或前台控制名额满时的最长等待秒数 |
+| `models_ttl_seconds` | `600` | 账号模型目录缓存有效期（秒） |
+| `include_upstream_hidden` | `true` | `/v1/models` 是否列出上游标记为隐藏的模型 |
+| `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
+| `model_aliases` | `{}` | 模型别名映射，支持 `前缀*` 通配 |
+| `chat_extra_fields` | `[]` | OpenAI 白名单之外额外放行的请求字段名 |
+| `timeout_seconds` | `30` | 普通上游控制请求（目录、积分、续期）超时秒数；同时作为拨号超时 |
+| `chat_deadline_seconds` | `360` | 非流式与流式对话的总预算（排队、刷新、流读取合计），`0` 关闭 |
+| `body_timeout_seconds` / `stream_timeout_seconds` | `300` / `600` | 上游响应体读取超时；`body_timeout_seconds` 非 0 时优先，作为流式空闲超时 |
+| `image_timeout_seconds` | `300` | 图像上游请求超时（秒） |
+| `stream_heartbeat_seconds` | `15` | SSE 客户端心跳间隔秒数，`0` 关闭 |
+| `refresh_skew_seconds` | `300` | 令牌提前续期窗口（秒），实际有效窗口限制在 `300` 内 |
+| `image_cost_points` | `0` | 单张图片预估积分成本，`0` 时在成功后按余额差自动估算 |
+| `hourly_limit` | `0` | 单账号滚动小时推理预算（`0` 关闭） |
+| `callback_base` | 空 | OAuth 回调基础地址（默认 `http://127.0.0.1:<端口>`） |
+| `alert_webhook_url` / `alert_webhook_kind` | 空 / `json` | 告警地址与格式（`json`、`feishu`、`wecom`） |
+
+部分旧版字段（如 `image_timeout_retries`、`image_limiter_retries`、`auth_cooldown_seconds`、`restrict_ttl_seconds` 等）仅为兼容读取旧配置保留，不再触发图像自动重发或风控自动解封。
+
+---
+
+## 管理 API 速查
+
+管理请求认证方式：`Authorization: Bearer <管理口令>`，或登录后的 Cookie + `X-Raccoon-Admin: 1`（非 GET 请求）。除特别说明外，写接口均为 `POST`，请求体为 JSON。
+
+- **无需管理认证**：`GET /health`、`GET /`（面板）、`GET /captcha.html`（沙箱隔离的验证码页）、`GET /auth/callback`（OAuth 回跳）；`POST /admin/login`、`POST /admin/logout`。
+- **状态与查询（GET）**：
+  - `/admin/state`（总状态与脱敏配置；`/admin/accounts`、`/admin/proxies`、`/admin/settings` 当前同样返回完整状态对象）
+  - `/admin/models`、`/admin/usage?limit=200`（上限 `2000`）、`/admin/audit?limit=200`、`/admin/risks?limit=200`（上限均为 `2000`）、`/admin/feihu`
+- **设置与通用操作（POST `/admin/...`）**：
+  - `settings`（支持局部更新 `raccoon` 和 `proxy_slots`；`proxy_slots` 省略时保留原代理池）
+  - `proxies/test`、`models/refresh`、`keepalive`、`test`、`credits/refresh`
+  - `feihu/settings`、`feihu/test`、`feihu/start`、`feihu/stop`
+- **账号相关（POST `/admin/accounts/...`）**：
+  - 导入导出与限制：`import`、`export`、`limits`、`max-concurrent`、`recover`（仅支持单 `uid` + `confirm:true`）
+  - 交互登录：`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/start`、`oauth/poll`、`oauth/callback`、`oauth/cancel`
+  - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`tasks`
+  - 属性修改：`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`
+  - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断返回错误。
+
+账号字段校验注意：`weight` 须为 `1–100` 整数；`reserve_credits` 须为非负数；`disabled_models` 须为字符串数组且元素不能为空（传 `[]` 清空，不支持 `null`）。
+
+---
+
+## 开发与构建
+
+要求 **Go 1.23+**（Docker 构建镜像使用 `golang:1.25`）。项目目录结构：
 
 ```text
 .
 ├── cmd/raccoon2api-go/    # 程序入口（main）
-├── internal/gateway/      # 网关核心逻辑、HTTP 路由、配置与测试（package gateway）
+├── internal/gateway/      # 网关核心：HTTP、调度、限流持久化（budget.go）、代理事务（bindings.go）、登录、补号与测试
 ├── web/                   # 管理面板静态资源（panel.html、accounts.js、qr.js、captcha.html）与 go:embed
 ├── configs/               # 配置模板 settings.example.json
 ├── licenses/              # 第三方参考代码许可证
-├── deploy/                # systemd 单元与 .env 生成脚本
+├── deploy/                # systemd 单元、.env 生成脚本与浏览器容器入口脚本
 └── scripts/pack/          # 跨平台发布打包工具（Go 编写）
 ```
 
-- `make test`：运行 `go vet ./...` 和全部本地模拟上游测试。
-- `make linux` / `make windows`：构建静态二进制到 `dist/`。
-- `make package`（或 `go run ./scripts/pack`）：交叉编译 linux/amd64、linux/arm64、windows/amd64 三个目标，并生成对应的 `.tar.gz` / `.zip`、源码包 `raccoon2api-go-source.tar.gz` 和 `SHA256SUMS`。
+常用命令：
 
-可通过 `WB_RACCOON_ORIGIN`、`WB_RACCOON_LLM_BASE`、`WB_RACCOON_AUTH_BASE`、`WB_RACCOON_POINTS_BASE`、`WB_RACCOON_POINTS_V2_BASE` 指向可信测试服务，勿将真实令牌发送给不可信地址。
+- `make test`：运行 `go vet ./...` 和全部本地模拟上游测试（默认超时 `60s`，无需真实上游账号）。
+- `make linux` / `make windows`：交叉编译 `CGO_ENABLED=0` 静态二进制到 `dist/`。
+- `make package`（或 `go run ./scripts/pack`）：交叉编译 `linux/amd64`、`linux/arm64`、`windows/amd64` 三个目标，生成 `.tar.gz` / `.zip`、源码包 `raccoon2api-go-source.tar.gz` 和 `SHA256SUMS`。打包脚本会自动把 `.sh` 脚本换行归一化为 LF，仓库 `.gitattributes` 同样约束 `*.sh text eol=lf`，避免 Windows 检出导致 Linux 容器/脚本无法执行。
 
-协议依据本地 raccoon2api 的 c163a97，服务端行为参考 raccoon2api-hub 的 cca8651。登录流程和备份结构参考 codearts2api 锁定的 dsh-providers-hub 75c33e8，二维码组件来自该项目。许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录）。没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件。没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 max_tokens 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。真实服务的原生 /messages、浏览器授权和代理连通性需在获授权的部署环境验收。
+测试与联调环境变量：`WB_RACCOON_ORIGIN`、`WB_RACCOON_LLM_BASE`、`WB_RACCOON_AUTH_BASE`、`WB_RACCOON_POINTS_BASE`、`WB_RACCOON_POINTS_V2_BASE` 可将上游指向可信测试服务。**勿将真实令牌发送到不可信的覆盖地址**（这些地址同样不能带 userinfo）。
+
+### 参考来源与行为边界
+
+- 协议依据本地 `raccoon2api` 的 `c163a97`，服务端行为参考 `raccoon2api-hub` 的 `cca8651`。
+- 登录流程和备份结构参考 `codearts2api` 锁定的 `dsh-providers-hub` `75c33e8`（二维码组件亦来自该项目）；飞狐补号协议参考 `codearts2api` 的 `feihu-sms.service.ts` 与 `raccoon-replenish.service.ts`。
+- 许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录，`Dockerfile.slim` 也将其复制到镜像根目录）。
+- 与上游生态的差异：没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件；没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 `max_tokens` 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。
+- 真实服务的原生 `/messages`、浏览器授权和代理连通性需在获授权的部署环境中验收。

@@ -97,9 +97,6 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 		if m == nil || str(m["role"]) == "" {
 			return nil, fail(400, "messages", "invalid message")
 		}
-		if session == "" && m["role"] == "user" {
-			session = string(encode(m["content"]))
-		}
 	}
 	if session != "" {
 		x.session = digest(session)
@@ -171,6 +168,11 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 	if p != nil {
 		writeProblem(w, p, anth)
 		return
+	}
+	if !x.image && x.session == "" {
+		// Implicit conversation token from message-prefix chain; drives both
+		// account stickiness (x.session in acquire) and the upstream session header.
+		x.session = g.sessionToken(list(x.data["messages"]))
 	}
 	if !g.enterInference() {
 		writeProblem(w, rateError("busy", 1), anth)
