@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -223,6 +224,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path = strings.TrimPrefix(path, "/v1")
+	// Tolerate client Base URLs that already include /v1 or trailing slashes.
 	if strings.HasPrefix(path, "/v1/") {
 		path = strings.TrimPrefix(path, "/v1")
 	}
@@ -258,7 +260,17 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeProblem(w, fail(503, "disabled", "gateway disabled"), false)
 				return
 			}
-			g.retrieveModel(w, r.Context(), strings.TrimPrefix(path, "/models/"))
+			id, err := url.PathUnescape(strings.TrimPrefix(path, "/models/"))
+			if err != nil {
+				writeProblem(w, fail(404, "model_not_found", "model not found"), false)
+				return
+			}
+			model, p := g.model(r.Context(), id)
+			if p != nil {
+				writeProblem(w, p, false)
+				return
+			}
+			writeJSON(w, 200, model)
 			return
 		}
 		writeProblem(w, fail(404, "not_found", "unknown endpoint"), anth)

@@ -102,7 +102,7 @@ JSON 导入账号示例（`refresh_token` 可省略，省略后令牌过期需�
 |---|---|
 | `GET /v1/models` | 各可用账号分别 `GET /api/web/llm/v2/model_catalog`，合并目录（可列隐藏模型、别名和图片模型） |
 | `POST /v1/chat/completions` | 流式、非流式均 `POST /api/web/llm/v2/chat/completions` |
-| `POST /v1/messages` | 流式、非流式均 `POST /api/web/llm/v2/messages`，保留原生 `system`、工具块、`anthropic-version` 和 `anthropic-beta` 头 |
+| `POST /v1/messages` | 流式、非流式均转换为上游 `POST /api/web/llm/v2/chat/completions`，再返回 Anthropic Messages 格式；支持 `system`、工具块、图像块和 `anthropic-version` / `anthropic-beta` 兼容头 |
 | `POST /v1/messages/count_tokens` | 本地近似估算（按字节数折算），不发起上游调用，不计预算 |
 | `POST /v1/images/generations` | `POST /api/web/llm/v2/images/gen` |
 | `POST /v1/images/edits` | `POST /api/web/llm/v2/images/edits`，接受 `multipart/form-data` 或 JSON |
@@ -145,7 +145,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   - `developer` 角色转换为 `system`，`stop` 字符串归一化为数组，函数工具 `name`/`parameters` 做基础规整。
   - `extra_body` 保留为对象发送（剔除思考字段及 `model`/`stream`/`max_tokens`/`temperature`/`messages` 冲突键后为空则删除）。
   - 其他自定义字段需加入 `chat_extra_fields` 才会发送，否则忽略。请避免在 `user`、`metadata` 中传入敏感信息。
-- **Anthropic 原生透传**：不做 OpenAI 字段规整，保留原生内容块与 `input_schema`。
+- **Anthropic 协议转换**：客户端的 Messages 请求会转换为上游 Chat Completions 请求，响应和 SSE 事件再转换回 Anthropic 格式。工具调用、思考块、图像块和 `input_schema` 会保留对应语义。上游没有原生 `/messages` 端点，因此不会把该路径直接转发给上游。
 
 **会话标识与亲和调度**
 
@@ -173,7 +173,7 @@ curl -fsS http://127.0.0.1:8788/admin/accounts/credits \
   - 在首次写入之前发生失败（如无可用账号、模型不存在、上游直接报错），客户端收到标准 HTTP 错误码和 JSON 错误体。
   - 首次写入之后发生失败（如上游超时、流中断、风控拦截），网关在流内追加 `error` 事件并附带结束标记（OpenAI 为 `[DONE]`，Anthropic 为 `message_stop`），HTTP 状态保持 `200`。
 - **结束与完整性**：OpenAI 正常流以 `[DONE]` 结束，Anthropic 以 `message_stop` 结束；若上游未发结束标记但已完整收到各选项的 `finish_reason`/`stop_reason`，网关补发结束标记。多选项（`n`）输出缺少完成标记或流提前断开视为 `502 incomplete_stream`。
-- **流式兼容**。OpenAI 工具参数分片中的空函数名会被移除，调用索引、参数和 SSE 事件元数据保留。可用 `json_stream_fallback` 将上游误回的完整 OpenAI JSON 转为一个数据帧和 `[DONE]`。要求每个候选均有 `message` 和非空 `finish_reason`，不会补造完成状态或另发请求。原生 Anthropic 流不做此转换。
+- **流式兼容**。OpenAI 工具参数分片中的空函数名会被移除，调用索引、参数和 SSE 事件元数据保留。Anthropic Messages 流会把上游 Chat Completions 增量转换为 `message_start`、`content_block_*`、`message_delta` 和 `message_stop` 事件。可用 `json_stream_fallback` 将上游误回的完整 JSON 转为流式响应。
 - **不延长上游读取超时**：心跳只是向客户端保活，不会重置上游空闲计时器（受 `body_timeout_seconds` 限制）。已写出内容后绝不重放推理。
 
 ### 生图与改图
@@ -667,4 +667,4 @@ git push origin refs/tags/v1.2.1
 - 登录流程和备份结构参考 `codearts2api` 锁定的 `dsh-providers-hub` `75c33e8`（二维码组件亦来自该项目）；飞狐补号协议参考 `codearts2api` 的 `feihu-sms.service.ts` 与 `raccoon-replenish.service.ts`。
 - 许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录，`Dockerfile.slim` 也将其复制到镜像根目录）。
 - 与上游生态的差异：没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件；没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 `max_tokens` 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。
-- 真实服务的原生 `/messages`、浏览器授权和代理连通性需在获授权的部署环境中验收。
+- 真实服务的 Chat Completions 目录、Anthropic Messages 转换效果、浏览器授权和代理连通性需在获授权的部署环境中验收。

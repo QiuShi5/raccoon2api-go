@@ -20,6 +20,7 @@ var anthStopReasons = map[string]string{
 	"content_filter": "end_turn",
 }
 
+// anthStr extracts a string without trimming whitespace (critical for SSE deltas).
 func anthStr(v any) string {
 	s, _ := v.(string)
 	return s
@@ -109,7 +110,7 @@ func toolResultContent(block obj) string {
 	if l := list(c); l != nil {
 		return anthTextOf(l)
 	}
-	return anthStr(c)
+	return str(c)
 }
 
 func anthToOpenAI(payload obj) (obj, *problem) {
@@ -133,7 +134,7 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 		blocks := list(m["content"])
 		if blocks == nil {
 			if m["content"] != nil {
-				blocks = []any{obj{"type": "text", "text": anthStr(m["content"])}}
+				blocks = []any{obj{"type": "text", "text": str(m["content"])}}
 			}
 		}
 		var toolCalls []any
@@ -273,7 +274,7 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 }
 
 func parseToolInput(raw any) obj {
-	text := anthStr(raw)
+	text := str(raw)
 	if text == "" {
 		return obj{}
 	}
@@ -538,6 +539,12 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 			}
 			choices := list(m["choices"])
 			if len(choices) == 0 {
+				// Commit the Anthropic stream even when the upstream sends a
+				// non-content ping. This lets the normal stream timeout/error
+				// path produce an SSE error instead of a late HTTP 504.
+				if !sendMessageStart() {
+					return
+				}
 				continue
 			}
 			choice := object(choices[0])
@@ -548,14 +555,21 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 				pendingFinish = fin
 			}
 			delta := object(choice["delta"])
+			if delta == nil || len(delta) == 0 {
+				if !sendMessageStart() {
+					return
+				}
+				continue
+			}
 			if !sendMessageStart() {
 				return
 			}
-			if delta == nil {
-				continue
-			}
 
-			if reasoning := anthStr(first(delta, "reasoning_content", "reasoning")); reasoning != "" {
+			reasoning := anthStr(delta["reasoning_content"])
+			if reasoning == "" {
+				reasoning = anthStr(delta["reasoning"])
+			}
+			if reasoning != "" {
 				if !openTextOrThinking("thinking", obj{"type": "thinking", "thinking": ""}) {
 					return
 				}
@@ -586,7 +600,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 				fn := object(callObj["function"])
 				name := anthStr(fn["name"])
 				args := anthStr(fn["arguments"])
-				id := anthStr(callObj["id"])
+				id := str(callObj["id"])
 				slot, exists := toolSlots[key]
 				if !exists {
 					if !closeBlock() {

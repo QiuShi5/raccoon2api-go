@@ -133,17 +133,16 @@ func TestNativeProtocols(t *testing.T) {
 				}
 				if anth {
 					if stream && (!strings.Contains(got, "message_start") || !strings.Contains(got, "text_delta") || !strings.Contains(got, "message_stop")) {
-						t.Fatalf("expected translated Anthropic SSE, got %q", got)
+						t.Fatalf("expected translated Anthropic SSE stream, got %q", got)
 					}
 					if !stream && (!strings.Contains(got, `"type":"message"`) || !strings.Contains(got, `"text":"hello"`)) {
-						t.Fatalf("expected translated Anthropic JSON, got %q", got)
+						t.Fatalf("expected translated Anthropic message JSON, got %q", got)
 					}
 				}
 			})
 		}
 	}
 }
-
 func TestStrictCatalog(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -343,16 +342,11 @@ func TestStreamAbort(t *testing.T) {
 			}
 		})
 		g.cfg.Config.Deadline = 1
-		start := time.Now()
-		if anth {
-			w := request(g, "/v1/messages", strings.Replace(sample, "{", `{"stream":true,`, 1))
-			check(t, w, 504)
-			if time.Since(start) > 2500*time.Millisecond || !strings.Contains(w.Body.String(), "timeout") {
-				t.Fatalf("bad anthropic pre-content timeout: %s", w.Body.String())
-			}
-			continue
-		}
 		path, term := "/v1/chat/completions", "[DONE]"
+		if anth {
+			path, term = "/v1/messages", "event: message_stop"
+		}
+		start := time.Now()
 		out := check(t, request(g, path, strings.Replace(sample, "{", `{"stream":true,`, 1)), 200)
 		if time.Since(start) > 2500*time.Millisecond || !strings.Contains(out, "timeout") || strings.Count(out, term) != 1 {
 			t.Fatalf("bad stream deadline %s", out)

@@ -164,6 +164,8 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 		x.headers.Set("X-Raccoon-Title", title)
 	}
 	if anth {
+		// Upstream only implements OpenAI /chat/completions; translate Anthropic
+		// Messages into an OpenAI payload and translate the response back.
 		converted, p := anthToOpenAI(data)
 		if p != nil {
 			return nil, p
@@ -456,6 +458,8 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	}
 	raw, m, p := readJSONBounded(ctx, resp, 64<<20, timeout, cancel)
 	if p != nil {
+		// Only an explicit pre-generation billing rejection is safe to replay.
+		// Never retry rate limits, policy refusals, partial output or ambiguous POSTs.
 		return result{p: p, retryable: resp.StatusCode == 402 && p.Status == 402 && m["choices"] == nil && m["content"] == nil && m["usage"] == nil && (p.Code == "1000007" || p.Code == "14018")}
 	}
 	if x.image && !validImageResponse(m) {

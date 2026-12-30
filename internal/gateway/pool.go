@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"maps"
-	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -203,6 +202,64 @@ func (g *gateway) models(ctx context.Context, force bool) ([]obj, *problem) {
 	}
 	return out, nil
 }
+
+// model returns the OpenAI-compatible representation for one model ID. The
+// list endpoint and this endpoint deliberately share the same catalog and
+// alias resolution, so clients that probe /models/{id} see the same answer as
+// a subsequent chat request.
+func (g *gateway) model(ctx context.Context, requested string) (obj, *problem) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" || strings.Contains(requested, "/") {
+		return nil, fail(404, "model_not_found", "model not found")
+	}
+	all, p := g.models(ctx, false)
+	if p != nil {
+		return nil, p
+	}
+	byID := make(map[string]obj, len(all))
+	for _, m := range all {
+		if id := str(m["id"]); id != "" {
+			byID[strings.ToLower(id)] = m
+		}
+	}
+	if m := byID[strings.ToLower(requested)]; m != nil {
+		return modelDetails(m, requested, ""), nil
+	}
+	resolved := alias(requested, g.config().Aliases)
+	actual := resolve(resolved, byID)
+	if actual == "" {
+		return nil, fail(404, "model_not_found", "model not found")
+	}
+	m := byID[strings.ToLower(actual)]
+	if m == nil {
+		return nil, fail(404, "model_not_found", "model not found")
+	}
+	if strings.EqualFold(requested, actual) {
+		return modelDetails(m, requested, ""), nil
+	}
+	return modelDetails(m, requested, str(m["id"])), nil
+}
+
+// modelDetails includes the fields expected by both OpenAI-compatible clients
+// and Anthropic clients probing GET /v1/models/{id}. Extra fields are harmless
+// for OpenAI clients, while type/display_name keep the Anthropic response
+// compatible with its model schema.
+func modelDetails(m obj, requested, aliasOf string) obj {
+	out := maps.Clone(m)
+	if requested != "" {
+		out["id"] = requested
+	}
+	out["object"] = "model"
+	out["type"] = "model"
+	if out["display_name"] == nil || str(out["display_name"]) == "" {
+		out["display_name"] = out["id"]
+	}
+	if aliasOf != "" {
+		out["alias_of"] = aliasOf
+	}
+	return out
+}
+
 func (g *gateway) candidates(session string) []*account {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -423,37 +480,4 @@ func (g *gateway) release(a *account, p *problem) {
 			_ = g.saveLocked(a, d)
 		}
 	}
-}
-
-func (g *gateway) retrieveModel(w http.ResponseWriter, ctx context.Context, requested string) {
-	models, p := g.models(ctx, false)
-	if p != nil {
-		writeProblem(w, p, true)
-		return
-	}
-	byID := map[string]obj{}
-	for _, m := range models {
-		if id := str(m["id"]); id != "" {
-			byID[strings.ToLower(id)] = m
-		}
-	}
-	requested = strings.TrimSpace(requested)
-	if requested == "" || strings.Contains(requested, "/") {
-		writeJSON(w, 404, obj{"type": "error", "error": obj{"type": "not_found_error", "message": "model not found"}})
-		return
-	}
-	if m := byID[strings.ToLower(requested)]; m != nil {
-		writeJSON(w, 200, obj{"id": m["id"], "type": "model", "object": "model", "display_name": m["id"]})
-		return
-	}
-	target := alias(requested, g.config().Aliases)
-	if m := byID[strings.ToLower(target)]; m != nil {
-		writeJSON(w, 200, obj{"id": requested, "type": "model", "object": "model", "display_name": requested, "alias_of": m["id"]})
-		return
-	}
-	if r2 := resolve(target, byID); r2 != "" {
-		writeJSON(w, 200, obj{"id": requested, "type": "model", "object": "model", "display_name": requested, "alias_of": r2})
-		return
-	}
-	writeJSON(w, 404, obj{"type": "error", "error": obj{"type": "not_found_error", "message": "model not found: " + requested}})
 }
