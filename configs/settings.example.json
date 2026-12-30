@@ -31,6 +31,8 @@
     "credits_auto_claim": false,
     "json_stream_fallback": false,
     "chat_failover": false,
+    "chat_failover_5xx": false,
+    "chat_failover_retries": 1,
     "context_soft_limit_pct": 80,
     "context_soft_limit_tokens": 0,
     "activity_uid": "",

@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ func classifyText(status int, text string) *problem {
 }
 
 var (
+	serviceErrorCodes   = []string{"200901", "200902", "200903", "200904", "200905"}
 	contextLimitPhrases = []string{
 		"exceeds the context limit", "range of input length", "windowexceedederror",
 		"maximum context length", "context length exceeded", "context length exceeds",
@@ -29,7 +31,7 @@ var (
 		"prompt is too long", "input is too long", "context_length_exceeded",
 		"超出上下文", "上下文长度超", "上下文超限", "上下文窗口超", "输入过长",
 	}
-	contentFilterCodes = []string{"common_sensitive_words", "sensitive_words_error", "new_sensitive", "100041"}
+	contentFilterCodes = []string{"common_sensitive_words", "sensitive_words_error", "new_sensitive", "100041", "content_blocked"}
 	rejectionPhrases   = []string{
 		"content blocked", "content moderation", "moderation", "sensitive content",
 		"unsafe content", "prohibited content", "policy violation", "violates policy",
@@ -48,14 +50,14 @@ func contextLimitSignal(text string) bool {
 	return false
 }
 
-func contentFilterSignal(code string, text string) bool {
+func contentFilterSignal(codes []string, text string) bool {
 	lower := strings.ToLower(text)
 	for _, s := range contentFilterCodes {
-		if strings.Contains(lower, s) || code == s {
+		if strings.Contains(lower, s) || slices.Contains(codes, s) {
 			return true
 		}
 	}
-	if code == "1026" || strings.Contains(lower, "1026") {
+	if slices.Contains(codes, "1026") || strings.Contains(lower, "1026") {
 		for _, w := range []string{"sensitive", "audit", "审核", "敏感", "内容"} {
 			if strings.Contains(lower, w) {
 				return true
@@ -116,15 +118,13 @@ func classify(status int, m obj) *problem {
 			return nil
 		}
 	}
-	// Collect business codes from error, data and top-level envelopes (numeric codes first).
+	// Wrappers may carry a generic code alongside a more specific error_code.
 	codes := []string{}
-	for _, c := range []string{
-		first(e, "code", "error_code"),
-		first(d, "code", "error_code"),
-		first(m, "code", "error_code"),
-	} {
-		if c != "" && c != "0" {
-			codes = append(codes, c)
+	for _, part := range []obj{e, d, m} {
+		for _, key := range []string{"code", "error_code"} {
+			if c := str(part[key]); c != "" && c != "0" {
+				codes = append(codes, c)
+			}
 		}
 	}
 	code := first(e, "code", "error_code", "type")
@@ -142,11 +142,9 @@ func classify(status int, m obj) *problem {
 		msg = v
 	}
 	hasCode := func(vals ...string) bool {
-		for _, c := range codes {
-			for _, v := range vals {
-				if c == v || strings.Contains(msg, "["+v+"]") {
-					return true
-				}
+		for _, v := range vals {
+			if slices.Contains(codes, v) || strings.Contains(msg, "["+v+"]") {
+				return true
 			}
 		}
 		return false
@@ -156,37 +154,29 @@ func classify(status int, m obj) *problem {
 			return fail(403, v, "上游限制了账号或模型服务，已暂停并等待人工确认")
 		}
 	}
-	if restrictedMessage(msg) {
+	if hasCode("policy_block") || restrictedMessage(msg) {
 		return fail(403, "policy_block", "上游明确限制账号使用，需人工确认")
 	}
-	// Upstream service faults must never be read as auth failures or content issues.
-	for _, v := range []string{"200901", "200902", "200903", "200904", "200905"} {
-		if hasCode(v) {
-			return fail(502, v, "upstream service unavailable")
-		}
-	}
-	// Non-account failures: fixed status/message, never penalize or trigger replay.
-	if contentFilterSignal(code, msg) || (status == 403 && rejectionPhraseSignal(msg) && !sessionDeadText(msg)) || code == "81011" {
+	// Explicit refusals must not be replayed as generic service faults. Only
+	// business codes (not type labels) qualify as billing rejections below.
+	signals := append(codes, str(e["type"]), str(d["type"]), str(m["type"]))
+	if contentFilterSignal(signals, msg) || slices.Contains(signals, "81011") || (status == 403 && rejectionPhraseSignal(msg) && !sessionDeadText(msg)) {
 		return fail(400, "content_blocked", "上游内容审核拒答（账号未受影响）")
 	}
-	if contextLimitSignal(msg) {
+	if slices.Contains(signals, "context_length_exceeded") || contextLimitSignal(msg) {
 		return fail(400, "context_length_exceeded", "请求输入超过模型的上下文上限，请缩短输入或减少对话历史后重试")
 	}
 	if hasCode("200035") {
 		return fail(400, "200035", "授权码已失效，请重新发起登录")
 	}
-	if hasCode("200103", "200113") || code == "rate_limit_error" || code == "limiter_request_error" || strings.Contains(strings.ToLower(msg), "request exceed max time") {
+	if hasCode("200103", "200113") || slices.Contains(signals, "rate_limit") ||
+		slices.Contains(signals, "rate_limit_error") || slices.Contains(signals, "limiter_request_error") ||
+		strings.Contains(strings.ToLower(msg), "request exceed max time") {
 		return fail(429, "rate_limit", "upstream rate limit")
 	}
-	if hasCode("200001", "200003", "200009") {
-		return fail(401, code, "upstream authorization failed")
-	}
-	// HTTP 401 must stay 401 so single-token refresh/reauth logic can react.
-	if status == 401 {
-		return fail(401, "auth", "upstream authorization failed")
-	}
-	// Quota exhaustion wins over 5xx and generic 429 envelopes.
-	if status == 402 || quotaSignal(codes, msg) {
+	// Quota exhaustion wins over 5xx and generic 429 envelopes, while HTTP 401
+	// keeps its refresh flow unless an explicit service code is present.
+	if status != 401 && (status == 402 || quotaSignal(codes, msg)) {
 		qc := "credits"
 		for _, c := range codes {
 			if c == "1000007" || c == "14018" {
@@ -195,6 +185,20 @@ func classify(status int, m obj) *problem {
 			}
 		}
 		return fail(402, qc, "insufficient credits")
+	}
+	// Service codes stay distinct from auth errors even in generic envelopes,
+	// after explicit rate limit, content, and quota signals have been checked.
+	for _, v := range serviceErrorCodes {
+		if hasCode(v) {
+			return fail(502, v, "upstream service unavailable")
+		}
+	}
+	if hasCode("200001", "200003", "200009") {
+		return fail(401, code, "upstream authorization failed")
+	}
+	// HTTP 401 must stay 401 so single-token refresh/reauth logic can react.
+	if status == 401 {
+		return fail(401, "auth", "upstream authorization failed")
 	}
 	switch {
 	case status == 429:

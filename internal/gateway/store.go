@@ -143,6 +143,8 @@ type Config struct {
 	Restrict               int               `json:"restrict_ttl_seconds"`
 	JSONStream             bool              `json:"json_stream_fallback"`
 	Failover               bool              `json:"chat_failover"`
+	FailoverRetries        int               `json:"chat_failover_retries"`
+	Failover5xx            bool              `json:"chat_failover_5xx"`
 	Guard                  bool              `json:"loop_guard"`
 	ContextSoftLimitPct    int               `json:"context_soft_limit_pct"`
 	ContextSoftLimitTokens int               `json:"context_soft_limit_tokens"`
@@ -168,6 +170,7 @@ type Settings struct {
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
 		Enabled:          true,
+		FailoverRetries:  1,
 		GlobalConcurrent: 32, ControlReserve: 4,
 		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, LogMaxEntries: 5000, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{}, DisabledModels: []string{},
 	}}
@@ -182,6 +185,9 @@ func (s Settings) validate() error {
 	}
 	if c.ControlReserve < 0 || c.ControlReserve > 1000 {
 		return errors.New("control_reserve must be an integer from 0 to 1000")
+	}
+	if c.FailoverRetries < 0 || c.FailoverRetries > 10 {
+		return errors.New("chat_failover_retries must be an integer from 0 to 10")
 	}
 	if c.GlobalConcurrent < 1 || c.GlobalConcurrent > 1000 || c.Concurrent < 1 || c.Concurrent > 1000 {
 		return errors.New("global_max_concurrent and max_concurrent must be integers from 1 to 1000")

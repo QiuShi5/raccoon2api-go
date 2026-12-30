@@ -72,8 +72,27 @@ func TestChatFailoverBoundary(t *testing.T) {
 		status int
 		code   string
 		on     bool
+		on5xx  bool
 		want   int
-	}{{402, "1000007", true, 200}, {402, "1000007", false, 402}, {402, "unknown", true, 402}, {403, "200109", true, 403}, {429, "200103", true, 429}, {503, "200905", true, 502}} {
+	}{
+		{402, "1000007", true, false, 200},
+		{402, "1000007", false, true, 402},
+		{402, "unknown", true, true, 402},
+		{403, "200109", true, true, 403},
+		{429, "200103", true, true, 429},
+		{503, "200905", false, true, 502},
+		{503, "200905", true, false, 502},
+		{503, "200905", true, true, 200},
+		{500, "unknown", true, false, 500},
+		{500, "unknown", true, true, 200},
+		{504, "unknown", true, false, 504},
+		{504, "unknown", true, true, 200},
+		{503, "200103", true, true, 429},
+		{503, "200109", true, true, 403},
+		{503, "100041", true, true, 400},
+		{403, "200905", true, true, 502},
+		{401, "200905", true, true, 502},
+	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			var posts atomic.Int32
 			g := setup(t, func(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +114,7 @@ func TestChatFailoverBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			g.cfg.Config.Failover = tc.on
+			g.cfg.Config.Failover5xx = tc.on5xx
 			check(t, request(g, "/v1/chat/completions", sample), tc.want)
 			want := int32(1)
 			if tc.want == 200 {
@@ -105,8 +125,12 @@ func TestChatFailoverBoundary(t *testing.T) {
 			}
 			if want == 2 {
 				log := check(t, request(g, "/admin/usage", nil), 200)
-				if !strings.Contains(log, `"upstream_posts":2`) || !strings.Contains(log, `"previous_account":"one"`) || g.accounts["one"].Hold != "credits" {
+				if !strings.Contains(log, `"upstream_posts":2`) || !strings.Contains(log, `"previous_account":"one"`) {
 					t.Fatal(log)
+				}
+				a := g.accounts["one"]
+				if tc.status == 402 && a.Hold != "credits" || tc.status >= 500 && (a.Hold != "" || a.Failures != 1) {
+					t.Fatalf("unexpected failure state: hold=%q failures=%d", a.Hold, a.Failures)
 				}
 			}
 		})

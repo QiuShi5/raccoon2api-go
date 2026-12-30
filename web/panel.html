@@ -193,11 +193,15 @@ pre.inspect-json{font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-w
 .f-item input[type=number],.f-item input[type=text],.f-item select{margin-top:9px;width:100%}
 .f-item.span-all{grid-column:1 / -1}
 .switch-card{flex-direction:row!important;align-items:flex-start;justify-content:space-between;gap:12px}
+.switch-card>div:first-child{flex:1;min-width:0}
+.sub-switch{margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);display:flex;align-items:flex-start;justify-content:space-between;gap:12px;width:100%}
+.sub-switch.disabled .f-label,.sub-switch.disabled .f-key,.sub-switch.disabled .f-desc{opacity:.6}
 .switch{position:relative;display:inline-block;width:40px;height:22px;flex:none;margin-top:2px}
 .switch input{opacity:0;width:0;height:0;position:absolute}
 .switch .track{position:absolute;inset:0;background:#d2dce1;border-radius:999px;transition:background .2s;cursor:pointer}
 .switch .track::before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:transform .2s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
 .switch input:checked+.track{background:var(--brand)}
+.switch input:disabled+.track{opacity:.45;cursor:not-allowed}
 .switch input:checked+.track::before{transform:translateX(18px)}
 .switch input:focus-visible+.track{box-shadow:0 0 0 3px rgba(11,138,110,.22)}
 
@@ -605,9 +609,9 @@ const DEFAULT_RACCOON={
  models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
- json_stream_fallback:false,chat_failover:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
+ json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
  soft_cooldown_seconds:60,soft_cooldown_max_seconds:600,auth_cooldown_seconds:60,auth_cooldown_max_seconds:1800,
- err_cooldown_seconds:600,err_threshold:3,credit_cooldown_seconds:43200,restrict_ttl_seconds:14400,
+ err_cooldown_seconds:600,err_threshold:3,chat_failover:false,chat_failover_5xx:false,chat_failover_retries:1,credit_cooldown_seconds:43200,restrict_ttl_seconds:14400,
  chat_extra_fields:[],alert_webhook_url:'',alert_webhook_kind:'json',alert_dedup_seconds:1800
 }
 const SET_GROUPS=[
@@ -617,7 +621,6 @@ const SET_GROUPS=[
   {k:'include_upstream_hidden',t:'bool',label:'包含上游隐藏模型',desc:'拉取目录时包含上游标记为隐藏的模型'},
   {k:'credits_auto_claim',t:'bool',label:'自动检查积分',desc:'定期查询余额，北京时间 08:00 后检查每日领取状态'},
   {k:'json_stream_fallback',t:'bool',label:'完整 JSON 转 SSE',desc:'仅在 OpenAI 上游返回完整候选时转换，不会重新请求模型'},
-  {k:'chat_failover',t:'bool',label:'对话故障切换',desc:'拨号失败或明确拒绝扣费时，最多换一个授权账号。限流、风控和结果未知时停止'},
   {k:'loop_guard',t:'bool',label:'循环输出保护',desc:'检测上游重复循环输出并中断返回 502'},
   {k:'log_max_entries',t:'int',min:100,max:100000,label:'日志最大存储条数',desc:'用量日志、审计/风险日志及自动补号日志的最大保留条数（默认 5000，范围 100–100000）'},
   {k:'chat_extra_fields',t:'tags',label:'透传额外请求字段',desc:'允许客户端传入白名单外的请求字段，回车或逗号添加'}
@@ -646,6 +649,9 @@ const SET_GROUPS=[
   {k:'soft_cooldown_max_seconds',t:'int',min:0,max:31536000,label:'软冷却上限 (秒)',desc:'指数退避的最大冷却时间'},
   {k:'err_cooldown_seconds',t:'int',min:0,max:31536000,label:'错误冷却时长 (秒)',desc:'连续错误达到阈值后的冷却时间'},
   {k:'err_threshold',t:'int',min:1,max:31536000,label:'错误触发阈值',desc:'≥1，连续多少次错误后触发冷却'},
+  {k:'chat_failover',t:'bool',label:'对话故障切换',desc:'拨号未发出或明确的 402 积分不足拒绝时可换号。限流、风控、内容审核、已输出内容和图像请求不换号。',
+   sub:{k:'chat_failover_5xx',t:'bool',label:'普通 5xx 换号重试',desc:'允许上游 HTTP 5xx 服务故障换号。上游在 5xx 前可能已开始生成或扣费，开启后重试可能导致重复生成或扣费。'}},
+  {k:'chat_failover_retries',t:'int',min:0,max:10,label:'错误换号重试次数',desc:'开启对话故障切换后生效。每个请求最多额外换号 0–10 次，首次尝试不计。设为 0 时不换号。'},
  ]},
  {id:'image',title:'图像生成参数',icon:'image',desc:'超时或限流时不会自动重放图片请求',cols:3,fields:[
   {k:'image_timeout_seconds',t:'int',min:1,max:31536000,label:'图像生成超时 (秒)',desc:'≥1，单张图像生成最长等待时间'},
@@ -668,7 +674,7 @@ function markInvalid(input,msg){
 }
 function buildSetPayload(){
  const out={}
- for(const g of SET_GROUPS)for(const f of g.fields){
+ for(const g of SET_GROUPS)for(const f0 of g.fields)for(const f of (f0.sub?[f0,f0.sub]:[f0])){
   const item=setDraft[f.k]
   if(!item)continue
   if(f.t==='bool'){out[f.k]=!!item.checked;continue}
@@ -773,8 +779,17 @@ function renderSettingsForm(){
     left.append(node('div',f.label,'f-label'),node('div',f.k,'f-key'),node('div',f.desc,'f-desc'))
     const lab=node('label',null,'switch'),cb=node('input');cb.type='checkbox';cb.checked=!!r[f.k]
     lab.append(cb,node('span',null,'track'))
+    cb.dataset.k=f.k
     cb.onchange=()=>setDirty(true)
     item.append(left,lab);setDraft[f.k]=cb
+    if(f.sub){
+     const sf=f.sub,box=node('div',null,'sub-switch'),sl=node('div')
+     sl.append(node('div',sf.label,'f-label'),node('div',sf.k,'f-key'),node('div',sf.desc,'f-desc'))
+     const slab=node('label',null,'switch'),scb=node('input');scb.type='checkbox';scb.checked=!!r[sf.k];scb.dataset.k=sf.k
+     slab.append(scb,node('span',null,'track'))
+     scb.onchange=()=>setDirty(true)
+     box.append(sl,slab);left.append(box);setDraft[sf.k]=scb
+    }
     grid.append(item);continue
    }
    item.append(node('div',f.label,'f-label'),node('div',f.k,'f-key'))
@@ -797,6 +812,19 @@ function renderSettingsForm(){
    }
    setDraft[f.k]=input
    grid.append(item)
+  }
+  if(g.id==='cooldown'){
+   const syncFailoverSub=()=>{
+    const master=setDraft.chat_failover,sub=setDraft.chat_failover_5xx,retries=setDraft.chat_failover_retries
+    if(!master||!sub)return
+    const off=!master.checked||(retries&&Number(retries.value)===0)
+    sub.disabled=!!off
+    const box=sub.closest('.sub-switch')
+    if(box){box.classList.toggle('disabled',!!off);box.title=off?'开启「对话故障切换」且换号重试次数大于 0 后生效':''}
+   }
+   grid.addEventListener('input',syncFailoverSub)
+   grid.addEventListener('change',syncFailoverSub)
+   syncFailoverSub()
   }
   card.append(grid)
   container.append(card)
@@ -1915,7 +1943,9 @@ async function render(){
     const tok=extractUsageTokens(r)
     const tokCell=tok.has?[node('span',tok.total.toLocaleString(),'mono strong'),sub('入 '+tok.input.toLocaleString()+' / 出 '+tok.output.toLocaleString())]:'—'
     const cacheCell=tok.has?(tok.cached>0?[badge(tok.cached.toLocaleString(),'green'),sub('命中率 '+tok.hitRate.toFixed(1)+'%')]:node('span','0','muted mono')):'—'
-    return [[sub(time.toLocaleDateString()),sub(time.toLocaleTimeString())],[sub(r.kind||'—'),sub(r.account||'—')],...modelRouteCells(r),
+    const accountCell=[sub(r.kind||'—'),sub(r.account||'—')]
+    if(r.attempts>1)accountCell.push(sub(`换号 ${r.attempts-1} 次`))
+    return [[sub(time.toLocaleDateString()),sub(time.toLocaleTimeString())],accountCell,...modelRouteCells(r),
      tokCell,cacheCell,
      [sb,sub((r.elapsed_ms??'—')+' ms')],[sub((r.http_status??'—')+' / '+(r.upstream_status||'—')),sub('提交 '+(r.upstream_posts??'—')+' 次')],
      [sub(session),limited],btn('详情',()=>inspect('请求诊断 · '+(r.request_id||'历史记录'),r),'sm')]
