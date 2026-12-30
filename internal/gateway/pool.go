@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"maps"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -422,4 +423,37 @@ func (g *gateway) release(a *account, p *problem) {
 			_ = g.saveLocked(a, d)
 		}
 	}
+}
+
+func (g *gateway) retrieveModel(w http.ResponseWriter, ctx context.Context, requested string) {
+	models, p := g.models(ctx, false)
+	if p != nil {
+		writeProblem(w, p, true)
+		return
+	}
+	byID := map[string]obj{}
+	for _, m := range models {
+		if id := str(m["id"]); id != "" {
+			byID[strings.ToLower(id)] = m
+		}
+	}
+	requested = strings.TrimSpace(requested)
+	if requested == "" || strings.Contains(requested, "/") {
+		writeJSON(w, 404, obj{"type": "error", "error": obj{"type": "not_found_error", "message": "model not found"}})
+		return
+	}
+	if m := byID[strings.ToLower(requested)]; m != nil {
+		writeJSON(w, 200, obj{"id": m["id"], "type": "model", "object": "model", "display_name": m["id"]})
+		return
+	}
+	target := alias(requested, g.config().Aliases)
+	if m := byID[strings.ToLower(target)]; m != nil {
+		writeJSON(w, 200, obj{"id": requested, "type": "model", "object": "model", "display_name": requested, "alias_of": m["id"]})
+		return
+	}
+	if r2 := resolve(target, byID); r2 != "" {
+		writeJSON(w, 200, obj{"id": requested, "type": "model", "object": "model", "display_name": requested, "alias_of": r2})
+		return
+	}
+	writeJSON(w, 404, obj{"type": "error", "error": obj{"type": "not_found_error", "message": "model not found: " + requested}})
 }

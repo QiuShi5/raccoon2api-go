@@ -223,6 +223,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path = strings.TrimPrefix(path, "/v1")
+	if strings.HasPrefix(path, "/v1/") {
+		path = strings.TrimPrefix(path, "/v1")
+	}
+	if len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = strings.TrimSuffix(path, "/")
+	}
 	anth := strings.HasPrefix(path, "/messages")
 	if !equal(bearer(r), g.key) && !equal(r.Header.Get("X-Api-Key"), g.key) {
 		writeProblem(w, fail(401, "invalid_api_key", "invalid gateway key"), anth)
@@ -247,6 +253,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /messages", "POST /messages/count_tokens", "POST /chat/completions", "POST /images/generations", "POST /images/edits":
 		g.infer(w, r, path)
 	default:
+		if r.Method == "GET" && strings.HasPrefix(path, "/models/") {
+			if !g.config().Enabled {
+				writeProblem(w, fail(503, "disabled", "gateway disabled"), false)
+				return
+			}
+			g.retrieveModel(w, r.Context(), strings.TrimPrefix(path, "/models/"))
+			return
+		}
 		writeProblem(w, fail(404, "not_found", "unknown endpoint"), anth)
 	}
 }

@@ -81,15 +81,13 @@ func TestNativeProtocols(t *testing.T) {
 	for _, anth := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("anthropic_%t_stream_%t", anth, stream), func(t *testing.T) {
-				path, up, output := "/v1/chat/completions", chatPath, complete
+				path, up := "/v1/chat/completions", chatPath
 				if anth {
-					path, up, output = "/v1/messages", msgPath, `{"type":"message","model":"real","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":7,"output_tokens":1}}`
+					path = "/v1/messages"
 				}
+				output := complete
 				if stream {
 					output = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n"
-					if anth {
-						output = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-					}
 				}
 				var ua string
 				var mu sync.Mutex
@@ -112,9 +110,6 @@ func TestNativeProtocols(t *testing.T) {
 					if r.URL.Path != up || r.Method != "POST" {
 						t.Errorf("bad path %s", r.URL.Path)
 					}
-					if anth && r.Header.Get("Anthropic-Version") == "" {
-						t.Error("missing version")
-					}
 					var m obj
 					b, _ := io.ReadAll(r.Body)
 					_ = decode(b, &m)
@@ -132,13 +127,23 @@ func TestNativeProtocols(t *testing.T) {
 					fmt.Fprint(w, output)
 				})
 				body := obj{"model": "sn-ok", "messages": []obj{{"role": "user", "content": "hi"}}, "stream": stream, "temperature": 0.25, "max_tokens": 16, "reasoning_effort": "low", "reasoning": obj{"effort": "high"}, "extra_body": obj{"thinking": true}, "thinking": obj{"type": "enabled"}, "raccoon_thinking_level": "level_2", "output_config": obj{"effort": "high"}, "tools": []obj{{"name": "test"}}}
-				if got := check(t, request(g, path, body), 200); got != output {
-					t.Fatalf("altered response %q", got)
+				got := check(t, request(g, path, body), 200)
+				if !anth && got != output {
+					t.Fatalf("altered OpenAI response %q", got)
+				}
+				if anth {
+					if stream && (!strings.Contains(got, "message_start") || !strings.Contains(got, "text_delta") || !strings.Contains(got, "message_stop")) {
+						t.Fatalf("expected translated Anthropic SSE, got %q", got)
+					}
+					if !stream && (!strings.Contains(got, `"type":"message"`) || !strings.Contains(got, `"text":"hello"`)) {
+						t.Fatalf("expected translated Anthropic JSON, got %q", got)
+					}
 				}
 			})
 		}
 	}
 }
+
 func TestStrictCatalog(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -338,11 +343,16 @@ func TestStreamAbort(t *testing.T) {
 			}
 		})
 		g.cfg.Config.Deadline = 1
-		path, term := "/v1/chat/completions", "[DONE]"
-		if anth {
-			path, term = "/v1/messages", "event: message_stop"
-		}
 		start := time.Now()
+		if anth {
+			w := request(g, "/v1/messages", strings.Replace(sample, "{", `{"stream":true,`, 1))
+			check(t, w, 504)
+			if time.Since(start) > 2500*time.Millisecond || !strings.Contains(w.Body.String(), "timeout") {
+				t.Fatalf("bad anthropic pre-content timeout: %s", w.Body.String())
+			}
+			continue
+		}
+		path, term := "/v1/chat/completions", "[DONE]"
 		out := check(t, request(g, path, strings.Replace(sample, "{", `{"stream":true,`, 1)), 200)
 		if time.Since(start) > 2500*time.Millisecond || !strings.Contains(out, "timeout") || strings.Count(out, term) != 1 {
 			t.Fatalf("bad stream deadline %s", out)

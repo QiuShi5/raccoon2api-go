@@ -158,7 +158,7 @@ func TestSessionUpstreamHeadersEndToEnd(t *testing.T) {
 		name, path, up, reply string
 	}{
 		{"openai", "/v1/chat/completions", chatPath, complete},
-		{"anthropic", "/v1/messages", msgPath, `{"type":"message","model":"real","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":7,"output_tokens":1}}`},
+		{"anthropic", "/v1/messages", chatPath, complete},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex

@@ -14,16 +14,16 @@ import (
 )
 
 type call struct {
-	path, kind, model, ct, session, sessionSource string
-	data                                          obj
-	raw                                           []byte
-	stream, anth, image                           bool
-	count                                         int
-	headers                                       http.Header
-	output                                        *streamOutput
-	imageCharge                                   float64
-	imageSubmitted                                bool
-	exclude                                       string
+	path, kind, model, ct, session, sessionSource, clientModel string
+	data                                                       obj
+	raw                                                        []byte
+	stream, anth, image                                        bool
+	count                                                      int
+	headers                                                    http.Header
+	output                                                     *streamOutput
+	imageCharge                                                float64
+	imageSubmitted                                             bool
+	exclude                                                    string
 }
 type result struct {
 	p         *problem
@@ -145,19 +145,7 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	if slices.Contains(images, id) || len(id) > 256 {
 		return nil, fail(400, "model_not_found", "invalid chat model")
 	}
-	x := &call{model: id, ct: "application/json", data: data, stream: data["stream"] == true, anth: anth, path: "/chat/completions", kind: "chat", headers: http.Header{}}
-	if anth {
-		x.path = "/messages"
-		x.kind = "messages"
-		version := r.Header.Get("Anthropic-Version")
-		if version == "" {
-			version = "2023-06-01"
-		}
-		x.headers.Set("Anthropic-Version", version)
-		if beta := r.Header.Get("Anthropic-Beta"); beta != "" {
-			x.headers.Set("Anthropic-Beta", beta)
-		}
-	}
+	x := &call{model: id, ct: "application/json", data: data, stream: data["stream"] == true, anth: anth, path: "/chat/completions", kind: "chat", clientModel: str(data["model"]), headers: http.Header{}}
 	if x.stream {
 		x.headers.Set("Accept", "text/event-stream")
 	}
@@ -172,6 +160,23 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 		x.session = digest(session)
 		x.sessionSource = sessionSource
 	}
+	if title, ok := data["title"].(string); ok && len(title) < 256 && !strings.ContainsAny(title, "\r\n") {
+		x.headers.Set("X-Raccoon-Title", title)
+	}
+	if anth {
+		converted, p := anthToOpenAI(data)
+		if p != nil {
+			return nil, p
+		}
+		cleanThinking(converted)
+		if p := normalizeToolHistory(converted); p != nil {
+			return nil, p
+		}
+		normalizeOpenAI(converted, c)
+		x.data = converted
+		x.kind = "messages"
+		return x, nil
+	}
 	cleanThinking(data)
 	if extra := object(data["extra_body"]); extra != nil {
 		cleanThinking(extra)
@@ -182,11 +187,8 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 			delete(data, "extra_body")
 		}
 	}
-	if title, ok := data["title"].(string); ok && len(title) < 256 && !strings.ContainsAny(title, "\r\n") {
-		x.headers.Set("X-Raccoon-Title", title)
-	}
 	delete(data, "title")
-	if !anth && data["max_tokens"] == nil {
+	if data["max_tokens"] == nil {
 		for _, k := range []string{"max_completion_tokens", "max_output_tokens"} {
 			if data[k] != nil {
 				data["max_tokens"] = data[k]
@@ -196,12 +198,10 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 	}
 	delete(data, "max_completion_tokens")
 	delete(data, "max_output_tokens")
-	if !anth {
-		if p := normalizeToolHistory(data); p != nil {
-			return nil, p
-		}
-		normalizeOpenAI(data, c)
+	if p := normalizeToolHistory(data); p != nil {
+		return nil, p
 	}
+	normalizeOpenAI(data, c)
 	return x, nil
 }
 func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
@@ -433,7 +433,7 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 			if p != nil {
 				return result{p: p}
 			}
-			if c.JSONStream && !x.anth {
+			if c.JSONStream {
 				stream = completionStream(m, x.output.expected)
 			} else {
 				stream = nil
@@ -442,30 +442,35 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 				return result{p: fail(502, "unexpected_response", "upstream did not return a complete SSE-compatible response")}
 			}
 		}
-		res := relay(ctx, x.output, stream, c, func(issue *problem) {
+		observe := func(issue *problem) {
 			applyRetryAfter(resp, issue)
 			if b, ok := resp.Body.(*accountedBody); ok {
 				b.ticket.observe(issue)
 			}
-		})
+		}
+		if x.anth {
+			return relayAnthropic(ctx, x.output, stream, c, x.clientModel, observe)
+		}
+		res := relay(ctx, x.output, stream, c, observe)
 		return res
 	}
 	raw, m, p := readJSONBounded(ctx, resp, 64<<20, timeout, cancel)
 	if p != nil {
-		// Only an explicit pre-generation billing rejection is safe to replay.
-		// Never retry rate limits, policy refusals, partial output or ambiguous POSTs.
 		return result{p: p, retryable: resp.StatusCode == 402 && p.Status == 402 && m["choices"] == nil && m["content"] == nil && m["usage"] == nil && (p.Code == "1000007" || p.Code == "14018")}
 	}
 	if x.image && !validImageResponse(m) {
 		return result{p: fail(502, "unexpected_response", "upstream returned no image data")}
 	}
 	if !x.image {
-		if !x.anth && len(list(m["choices"])) == 0 || x.anth && m["content"] == nil {
+		if len(list(m["choices"])) == 0 {
 			return result{p: fail(502, "unexpected_response", "invalid upstream completion")}
 		}
 		if c.Guard && looping(outputText(m)) {
 			return result{p: fail(502, "loop_guard", "repetitive upstream output")}
 		}
+	}
+	if x.anth {
+		raw = encode(openAIRespToAnthropic(m, x.clientModel))
 	}
 	// Preserve all choices, actual model, provider-specific fields and token details byte for byte.
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
