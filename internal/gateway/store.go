@@ -98,6 +98,7 @@ type Config struct {
 	ActivityUID      string            `json:"activity_uid"`
 	AutoDraw         bool              `json:"activity_auto_draw"`
 	GlobalRPM        int               `json:"global_rpm"`
+	GlobalHourly     int               `json:"global_hourly_limit"`
 	GlobalDaily      int               `json:"global_daily_limit"`
 	RPM              int               `json:"rpm"`
 	Daily            int               `json:"daily_limit"`
@@ -165,7 +166,7 @@ func (s Settings) validate() error {
 	if c.ActivityUID != "" && !validID.MatchString(c.ActivityUID) || c.AutoDraw && c.ActivityUID == "" {
 		return errors.New("请选择有效的活动账号")
 	}
-	if min(c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
+	if min(c.GlobalHourly, c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
 		return errors.New("request limits must be non-negative integers")
 	}
 	if c.ControlReserve < 0 || c.ControlReserve > 1000 {

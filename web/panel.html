@@ -561,7 +561,7 @@ function slot(i){
 /* ---------- Settings schema & form ---------- */
 const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},
- global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,
+ global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,global_hourly_limit:0,
  models_ttl_seconds:600,refresh_skew_seconds:300,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
@@ -586,7 +586,8 @@ const SET_GROUPS=[
   {k:'max_concurrent',t:'int',min:1,max:1000,label:'单账号默认并发',desc:'1–1000，未被单独覆盖的账号使用此值'},
   {k:'control_reserve',t:'int',min:0,max:1000,label:'管理请求额外并发',desc:'供续期、模型目录、积分等请求使用。全局额外名额为此值，每账号最多增加 1 个。设为 0 时共用原上限。'},
   {k:'busy_wait_seconds',t:'int',min:0,max:31536000,label:'账号忙时等待 (秒)',desc:'全部账号繁忙时最长排队秒数，0 为立即拒绝'},
-  {k:'hourly_limit',t:'int',min:0,max:31536000,label:'单账号小时预算',desc:'每账号每小时最大请求次数，0 为不限制'}
+  {k:'global_hourly_limit',t:'int',min:0,max:31536000,label:'全局每小时请求上限',desc:'滚动 60 分钟内所有出站 HTTP 请求上限，0 为不限制（和每分钟/每日预算同口径）'},
+  {k:'hourly_limit',t:'int',min:0,max:31536000,label:'单账号小时预算',desc:'每账号每小时最大成功推理次数，0 为不限制'}
  ]},
  {id:'timeout',title:'超时与缓存',icon:'clock',desc:'请求超时、流式心跳、令牌刷新与模型目录缓存',cols:3,fields:[
   {k:'timeout_seconds',t:'int',min:1,max:31536000,label:'连接 / 普通超时 (秒)',desc:'≥1，上游普通请求超时'},
@@ -1028,13 +1029,16 @@ async function renderFeihu(v){
 const fmtTime=ts=>ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}):'—'
 const used=(n,limit)=>(n||0)+' / '+(limit||'不限')
 function budgetForm(host,account,global=false){
- const src=account||state.raccoon,prefix=global?'global_':''
+ const src=account||state.raccoon
  const box=node('div',null,'limits'),bar=node('div',null,'bar')
  box.append(bar)
  const readers={}
- for(const [name,label] of [['max_concurrent','最大并发'],['rpm','每分钟请求上限'],['daily_limit','每日请求上限']]){
-  const key=prefix+name,wrap=node('label',label),field=node('input')
-  Object.assign(field,{type:'number',min:!account&&name==='max_concurrent'?1:0,max:name==='max_concurrent'?1000:Number.MAX_SAFE_INTEGER,step:1,required:true,value:src[key]||0})
+ const defs=global
+  ? [['global_max_concurrent','最大并发'],['global_rpm','每分钟请求上限'],['global_hourly_limit','每小时请求上限'],['global_daily_limit','每日请求上限']]
+  : [['max_concurrent','最大并发'],['rpm','每分钟请求上限'],['daily_limit','每日请求上限']]
+ for(const [key,label] of defs){
+  const wrap=node('label',label),field=node('input'),isConc=key==='global_max_concurrent'||key==='max_concurrent'
+  Object.assign(field,{type:'number',min:!account&&isConc?1:0,max:isConc?1000:Number.MAX_SAFE_INTEGER,step:1,required:true,value:src[key]||0})
   readers[key]=()=>{if(!field.reportValidity())throw Error('请检查'+label);return field.valueAsNumber}
   wrap.append(field);bar.append(wrap)
  }
@@ -1058,7 +1062,7 @@ function renderBudgets(v){
  v.append(pageHeader('请求限制','请按上游授权额度填写。全局和默认频率、每日上限填 0 表示不限。',[outboundButton()]))
  const top=cardShell('全局限制','globe','所有账号及登录、管理和后台请求合并计算').card
  const now=node('div',null,'bar mb10')
- for(const label of ['出站并发 '+used(state.active_requests,cfg.global_max_concurrent+(cfg.control_reserve||0)),'近 60 秒 '+used(u.minute,cfg.global_rpm),'今日 '+used(u.today,cfg.global_daily_limit)])
+ for(const label of ['出站并发 '+used(state.active_requests,cfg.global_max_concurrent+(cfg.control_reserve||0)),'近 60 秒 '+used(u.minute,cfg.global_rpm),'近 60 分钟 '+used(u.hour,cfg.global_hourly_limit),'今日 '+used(u.today,cfg.global_daily_limit)])
   now.append(badge(label,'gray'))
  top.append(now)
  if(cfg.control_reserve)top.append(node('small','出站上限含管理请求专用名额。全局额外 '+cfg.control_reserve+' 个，单账号额外 1 个。可在设置页调整。'))

@@ -27,13 +27,14 @@ func agentName(label string) string {
 }
 
 type counter struct {
-	Sequence uint64  `json:"sequence,omitempty"`
-	Day      string  `json:"day"`
-	Today    int     `json:"today"`
-	Refresh  int     `json:"refreshes"`
-	Recent   []int64 `json:"recent_ms"`
-	Review   string  `json:"review,omitempty"`
-	Since    int64   `json:"since,omitempty"`
+	Sequence   uint64  `json:"sequence,omitempty"`
+	Day        string  `json:"day"`
+	Today      int     `json:"today"`
+	Refresh    int     `json:"refreshes"`
+	Recent     []int64 `json:"recent_ms"`
+	RecentHour []int64 `json:"recent_hour_ms,omitempty"`
+	Review     string  `json:"review,omitempty"`
+	Since      int64   `json:"since,omitempty"`
 }
 
 func (g *gateway) loadLimits() error {
@@ -51,7 +52,7 @@ func (g *gateway) loadLimits() error {
 		return errors.New("invalid limits.json")
 	}
 	for _, c := range g.limits {
-		if c == nil || c.Today < 0 || !slices.IsSorted(c.Recent) {
+		if c == nil || c.Today < 0 || !slices.IsSorted(c.Recent) || !slices.IsSorted(c.RecentHour) {
 			return errors.New("invalid limit counter")
 		}
 	}
@@ -78,6 +79,9 @@ func (g *gateway) countLocked(id string, now time.Time) *counter {
 	for len(c.Recent) > 0 && c.Recent[0] <= now.UnixMilli()-60000 {
 		c.Recent = c.Recent[1:]
 	}
+	for len(c.RecentHour) > 0 && c.RecentHour[0] <= now.UnixMilli()-3600000 {
+		c.RecentHour = c.RecentHour[1:]
+	}
 	return c
 }
 func (c *counter) charge(now time.Time, kind string) {
@@ -89,10 +93,14 @@ func (c *counter) charge(now time.Time, kind string) {
 	if n := len(c.Recent); n > 0 {
 		ms = max(ms, c.Recent[n-1])
 	}
+	if n := len(c.RecentHour); n > 0 {
+		ms = max(ms, c.RecentHour[n-1])
+	}
 	c.Recent = append(c.Recent, ms)
+	c.RecentHour = append(c.RecentHour, ms)
 }
 func (c *counter) view() obj {
-	return obj{"day": c.Day, "today": c.Today, "minute": len(c.Recent), "refreshes": c.Refresh}
+	return obj{"day": c.Day, "today": c.Today, "minute": len(c.Recent), "hour": len(c.RecentHour), "refreshes": c.Refresh}
 }
 func rateError(code string, wait int64) *problem {
 	p := fail(429, code, "request limit reached")
@@ -115,6 +123,13 @@ func (c *counter) check(now time.Time, rpm, day int, scope string) *problem {
 	}
 	return p
 }
+func (c *counter) checkHour(now time.Time, hourLimit int, scope string) *problem {
+	if hourLimit <= 0 || len(c.RecentHour) < hourLimit {
+		return nil
+	}
+	ms := c.RecentHour[len(c.RecentHour)-hourLimit] + 3600000 - now.UnixMilli()
+	return rateError(scope+"_hourly", (ms+999)/1000)
+}
 func (a *account) rates(cfg Config) (int, int) {
 	rpm, day := a.RPM, a.Daily
 	if rpm == 0 {
@@ -127,7 +142,11 @@ func (a *account) rates(cfg Config) (int, int) {
 }
 func (g *gateway) quotaLocked(a *account, now time.Time) *problem {
 	cfg := g.cfg.Config
-	p := g.countLocked("", now).check(now, cfg.GlobalRPM, cfg.GlobalDaily, "global")
+	gc := g.countLocked("", now)
+	p := gc.check(now, cfg.GlobalRPM, cfg.GlobalDaily, "global")
+	if h := gc.checkHour(now, cfg.GlobalHourly, "global"); h != nil && (p == nil || h.Wait > p.Wait) {
+		p = h
+	}
 	if a != nil {
 		rpm, day := a.rates(cfg)
 		q := g.countLocked(a.UID, now).check(now, rpm, day, "account")

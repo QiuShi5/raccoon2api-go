@@ -238,17 +238,19 @@ curl -fsS "$admin/accounts/max-concurrent" -H "$auth" -H 'Content-Type: applicat
 
 重新导入同一账号时，省略 `max_concurrent` 会保留原值。`GET /admin/state` 返回 `global_inflight`，各账号包含 `inflight`、`max_concurrent` 和 `effective_max_concurrent`。
 
-### 频率与每日预算
+### 频率、每小时与每日预算
 
 多人共用一个 API Key 时共享全局额度，网关不区分使用人。请按服务许可与实际额度设置上限，程序不预设上游的“安全阈值”。
 
-| 范围 | 滚动 60 秒 | 北京时间每日 | 说明 |
-|---|---|---|---|
-| 全局 | `global_rpm` | `global_daily_limit` | `0` 表示不限 |
-| 单账号默认 | `rpm` | `daily_limit` | `0` 表示不限 |
-| 指定账号覆盖 | 账号 `rpm` | 账号 `daily_limit` | `0` 继承默认，正整数覆盖 |
+| 范围 | 滚动 60 秒 | 滚动 60 分钟 | 北京时间每日 | 说明 |
+|---|---|---|---|---|
+| 全局 | `global_rpm` | `global_hourly_limit` | `global_daily_limit` | `0` 表示不限 |
+| 单账号默认 | `rpm` | — | `daily_limit` | `0` 表示不限 |
+| 指定账号覆盖 | 账号 `rpm` | — | 账号 `daily_limit` | `0` 继承默认，正整数覆盖 |
 
-- 每日额度按北京时间 `00:00` 重置；跨午夜后仍计算最近 60 秒的滚动窗口。修改设置不清空已有计数。
+- 每小时限制（`global_hourly_limit`）位于「请求限制 → 全局限制」卡片（也可在「设置 → 并发与限流」修改），统计窗口为**滚动 60 分钟**，与每分钟/每日预算同口径：所有出站 HTTP 请求合并计次。超限返回 HTTP `429`，`code=global_hourly` 并带 `Retry-After` 秒数。它的用量和计数时间戳随 `limits.json` / `limits.wal` 一起持久化，重启后窗口剩余额度不丢失。
+- 每日额度按北京时间 `00:00` 重置；跨午夜后仍计算最近 60 秒和最近 60 分钟的滚动窗口。修改设置不清空已有计数。
+- **与旧字段 `hourly_limit` 的区别**：`hourly_limit` 是原有的“单账号滚动 1 小时成功推理次数”内存预算（仅成功推理后计一次，重启清零）；新增的 `global_hourly_limit` 是出站 HTTP 请求层面的全局滚动小时预算（失败也计、持久化保存）。两者互不影响，可按需同时开启。
 - **计次规则**：每次准备发往上游的 HTTP 请求在发送前原子预留预算——目录、推理、图片、认证续期、积分查询、后台任务、鉴权刷新后的重发分别计次；**失败也占用额度**，落盘预留后即使请求被取消或状态改变取消发送也不退还。首次对话若需先拉目录会占多次额度。
 - **只计全局、不计单账号的请求**：登录前尚无账号身份的请求（扫码、短信登录、OAuth 换码）、代理探测、告警 Webhook、飞狐平台 HTTP 请求、远程图片下载。
 - **不计次的请求**：命中本地目录缓存、`count_tokens` 本地估算、被本地限额直接拒绝（未预留预算）的请求。浏览器自身加载网页资源不占网关 HTTP 预算。
@@ -574,6 +576,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `global_max_concurrent` / `max_concurrent` | `32` / `2` | 全局 / 单账号默认推理并发 |
 | `control_reserve` | `4`（新装） | 控制类请求额外全局并发名额（单账号最多借 1 个），旧配置未写默认 `0` |
 | `busy_wait_seconds` | `10` | 单账号满载或前台控制名额满时的最长等待秒数 |
+| `global_hourly_limit` | `0` | 全局滚动 60 分钟出站请求上限（0 不限），所有出站 HTTP 计次并持久化 |
 | `models_ttl_seconds` | `600` | 账号模型目录缓存有效期（秒） |
 | `include_upstream_hidden` | `true` | `/v1/models` 是否列出上游标记为隐藏的模型 |
 | `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
