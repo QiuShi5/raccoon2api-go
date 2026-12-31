@@ -383,3 +383,28 @@ func TestMaintenanceScheduleConfigAndAPI(t *testing.T) {
 		t.Fatalf("maintenance schedule did not persist: %+v", restarted.config())
 	}
 }
+
+func TestBillBeijingDateAndGranted(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"2026-12-31T00:00:21+08:00", "2026-12-31"},
+		{"2026-12-30T16:00:21Z", "2026-12-31"}, // UTC 16:00:21 == Beijing next day 00:00:21
+		{"2026-12-30T20:41:08+08:00", "2026-12-30"},
+		{"2026-12-31", "2026-12-31"},
+		{"1798646421", "2026-12-31"},    // 2026-12-31 00:00:21 +08:00
+		{"1798646421000", "2026-12-31"}, // milliseconds
+	}
+	for _, tc := range cases {
+		if got := billBeijingDate(tc.raw); got != tc.want {
+			t.Fatalf("billBeijingDate(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	items := []any{
+		obj{"biz_type": "daily_grant", "points": 300, "created_at": "2026-12-30T16:00:21Z"},
+	}
+	if !granted(items, "2026-12-31") {
+		t.Fatal("UTC daily_grant crossing midnight into Beijing today should count as granted")
+	}
+}

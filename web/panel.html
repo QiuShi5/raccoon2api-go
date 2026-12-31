@@ -1490,14 +1490,33 @@ function balanceText(x){
  b.title=x.credit_at?'余额更新于 '+new Date(x.credit_at*1000).toLocaleString():'更新时间未知'
  return b
 }
+function fmtBillTime(raw){
+ if(raw==null||raw==='')return '—'
+ const s=String(raw).trim()
+ if(!s)return '—'
+ if(/^\d{10,13}$/.test(s)){
+  const n=Number(s)
+  const d=new Date(n>1e11?n:n*1000)
+  if(!Number.isNaN(d.getTime()))return d.toLocaleString('zh-CN',{hour12:false})
+ }
+ if(/^\d{4}-\d{2}-\d{2}$/.test(s))return s.replace(/-/g,'/')
+ const d=new Date(s)
+ if(!Number.isNaN(d.getTime()))return d.toLocaleString('zh-CN',{hour12:false})
+ return s
+}
 async function showBills(x){
  const r=await api('accounts/credits',{uid:x.uid})
  await load()
  if(!r.bills_summary)return inspect('积分查询',r)
  const f=modal('积分 · '+x.uid),s=r.bills_summary
  f.append(node('div','可用 '+(r.data?.available_points??'—')+' · 最近 '+s.count+' 笔 · 收入 '+s.income+' · 支出 '+s.expense+' · 净变化 '+Number(s.net.toFixed(4)),'strong mb10'))
- f.append(node('div',(r.bills_stale?'查询失败，显示上次成功记录':r.bills_cached?'账单缓存':'最新账单')+' · '+new Date(r.bills_at*1000).toLocaleString(),r.bills_stale?'caution':'muted'))
- f.append(buildTable(['时间','类型','积分'],r.bills.items.map(b=>[b.created_at||b.grant_at,b.biz_type||b.type,b.points]),'暂无账单。'),btn('完整数据',()=>inspect('积分查询',r),'sm'))
+ f.append(node('div',(r.bills_stale?'查询失败，显示上次成功记录':r.bills_cached?'账单缓存':'最新账单')+' · '+fmtTime(r.bills_at),r.bills_stale?'caution':'muted'))
+ f.append(buildTable(['时间','类型','积分'],(r.bills?.items||[]).map(b=>{
+  const raw=b.created_at||b.grant_at
+  const t=node('span',fmtBillTime(raw),'mono')
+  if(raw!=null&&raw!=='')t.title=String(raw)
+  return [t,b.biz_type||b.type,b.points]
+ }),'暂无账单。'),btn('完整数据',()=>inspect('积分查询',r),'sm mt10'))
 }
 function extractUsageTokens(r){
  const u=r?.usage

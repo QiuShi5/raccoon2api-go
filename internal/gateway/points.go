@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,10 +23,29 @@ func businessDay(m obj) string {
 	}
 	return ""
 }
+func billBeijingDate(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		if n > 1e11 {
+			n /= 1000
+		}
+		return time.Unix(n, 0).In(beijing).Format(time.DateOnly)
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.In(beijing).Format(time.DateOnly)
+	}
+	if len(raw) >= 10 {
+		return raw[:10]
+	}
+	return ""
+}
 func granted(items []any, today string) bool {
 	for _, raw := range items {
 		row := object(raw)
-		if row["biz_type"] == "daily_grant" && number(row["points"]) > 0 && strings.HasPrefix(first(row, "created_at", "grant_at"), today) {
+		if row["biz_type"] == "daily_grant" && number(row["points"]) > 0 && billBeijingDate(first(row, "created_at", "grant_at")) == today {
 			return true
 		}
 	}
