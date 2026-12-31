@@ -690,7 +690,7 @@ func TestReplenishRoundSafety(t *testing.T) {
 			rs.cfg.User, rs.cfg.Pass, rs.cfg.AutoReplenish, rs.cfg.MaxAttempts = "demo", "private", true, 10
 			started := make(chan struct{})
 			rs.browserRunner = func(ctx context.Context, _ string, run func(browserDriver) error) error {
-				if until, ok := ctx.Deadline(); !ok || time.Until(until) > 15*time.Minute {
+				if until, ok := ctx.Deadline(); !ok || time.Until(until) < 59*time.Minute || time.Until(until) > time.Hour {
 					t.Error("missing deadline")
 				}
 				if scenario == "cancel" {
@@ -735,6 +735,12 @@ func TestReplenishRoundSafety(t *testing.T) {
 					t.Fatal("not started")
 				}
 				check(t, request(g, "/admin/settings", obj{"outbound_stopped": true}), 200)
+			} else if scenario == "eof" || scenario == "malformed" {
+				deadline := time.Now().Add(2 * time.Second)
+				for orders.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				g.stopReplenish()
 			}
 			end := time.Now().Add(4 * time.Second)
 			for {
@@ -751,16 +757,12 @@ func TestReplenishRoundSafety(t *testing.T) {
 							t.Fatal("purchase after cancellation")
 						}
 					case "rejected":
-						if orders.Load() != 5 {
+						if orders.Load() != 10 {
 							t.Fatal("round order cap", orders.Load())
 						}
 					default:
-						if orders.Load() != 1 || auto {
-							t.Fatal("unknown purchase replayed or auto still enabled", orders.Load())
-						}
-						restarted, e := newGateway(g.dir)
-						if e != nil || restarted.feihuState().cfg.AutoReplenish {
-							t.Fatal("unsafe restart", e)
+						if orders.Load() != 1 || !auto {
+							t.Fatal("order retry must preserve auto replenish", orders.Load())
 						}
 					}
 					break

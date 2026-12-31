@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -93,6 +94,58 @@ func TestFeihuClientProtocolAndFallback(t *testing.T) {
 		t.Fatalf("expected 1 cancelRecv, got %d", cancels.Load())
 	}
 	_ = saved
+}
+
+func TestFeihuStartOrderAcceptsCompatibleSuccessEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			fmt.Fprint(w, `{"code":200,"data":{"token":"tok"}}`)
+		case "/getPhone":
+			fmt.Fprint(w, `{"code":0,"data":{"phone_num":"13800138000","orderId":"order-compat"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	fc := newFeihuClient()
+	fc.bases = []string{server.URL}
+	order, err := fc.startOrder(context.Background(), "user", "pass", 11825)
+	if err != nil {
+		t.Fatalf("compatible success envelope was rejected: %v", err)
+	}
+	if order == nil || order.Phone != "13800138000" || order.OrderID != "order-compat" {
+		t.Fatalf("unexpected order: %+v", order)
+	}
+}
+
+func TestFeihuStartOrderReportsExplicitNoNumberSeparately(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			fmt.Fprint(w, `{"code":200,"data":{"token":"tok"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"msg":"暂无可用号码","data":{}}`)
+	}))
+	defer server.Close()
+	fc := newFeihuClient()
+	fc.bases = []string{server.URL}
+	_, err := fc.startOrder(context.Background(), "user", "pass", 11825)
+	if !errors.Is(err, errNoPhoneAvailable) {
+		t.Fatalf("expected explicit no-number error, got %v", err)
+	}
+}
+
+func TestReplenishOrderRetryPolicy(t *testing.T) {
+	if !isReplenishOrderRetryable(errOrderUnknown) || !isReplenishOrderRetryable(errNoPhoneAvailable) {
+		t.Fatal("order availability failures must be retryable")
+	}
+	if isReplenishOrderRetryable(errors.New("invalid credentials")) {
+		t.Fatal("unrelated errors must not enter order retry loop")
+	}
+	if replenishRoundTimeout != time.Hour || replenishOrderRetryInterval != time.Minute {
+		t.Fatalf("retry policy is %v round / %v interval, want 1h / 1m", replenishRoundTimeout, replenishOrderRetryInterval)
+	}
 }
 
 func TestFeihuTimeoutNeverRetriesOtherBase(t *testing.T) {

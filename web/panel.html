@@ -1000,7 +1000,7 @@ async function renderFeihu(v){
  act.append(start)
  if(st.running)act.append(btn('停止当前任务',async()=>{await api('feihu/stop',{});notice('已发送停止指令');setTimeout(()=>{if(tab==='feihu')render().catch(()=>{})},400)},'danger'))
  act.append(node('span',`当前可用账号 ${d.usable_accounts||0} 个 · 自动补号目标最低 ${cfg.min_accounts} 个`,'muted fs12'))
- scard.append(bar,act,node('div','每轮最多取号 5 次，最长 15 分钟。取号结果不确定时会停止重试并关闭自动补号，请核对平台订单。','muted fs12 mt16'))
+ scard.append(bar,act,node('div','每轮最多消耗 5 个已成功取到的号码。暂时无号或取号响应异常时每分钟自动重试，最长持续 1 小时，不会关闭自动补号。','muted fs12 mt16'))
  const meta=node('div',null,'muted fs12 mt16')
  const renderMeta=cur=>{
   const parts=[]
@@ -1077,7 +1077,7 @@ async function renderFeihu(v){
  addField('失败重试间隔（分钟，1–1440）','retry_interval_minutes',cfg.retry_interval_minutes||10,'number')
  fields.retry_interval_minutes.min=1;fields.retry_interval_minutes.max=1440
  addField('最低可用账号数（低于此值自动补号）','min_accounts',cfg.min_accounts??5,'number')
- addField('单轮任务尝试上限（1–10，共用 5 次取号额度）','max_attempts',cfg.max_attempts||3,'number')
+ addField('普通失败的单轮尝试上限（1–10；无号或取号异常每分钟重试，最长 1 小时）','max_attempts',cfg.max_attempts||3,'number')
 
  const proxySel=field(grid,'补号使用的代理出口（浏览器与 send_sms 必须同一出口 IP）','','select')
  proxySel.append(new Option('自动选择已启用的代理（推荐）',''))

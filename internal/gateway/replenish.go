@@ -18,7 +18,8 @@ import (
 
 const feihuConfigFile = "feihu.json"
 const replenishmentMaxOrders = 5
-const replenishRoundTimeout = 15 * time.Minute
+const replenishRoundTimeout = time.Hour
+const replenishOrderRetryInterval = time.Minute
 
 // feihuConfig persists Feihu credentials, project and replenishment policy.
 type feihuConfig struct {
@@ -621,6 +622,10 @@ func isDailyLimitError(err error) bool {
 		regexp.MustCompile(`Permits\s*[:：]?\s*\d+`).MatchString(s)
 }
 
+func isReplenishOrderRetryable(err error) bool {
+	return errors.Is(err, errOrderUnknown) || errors.Is(err, errNoPhoneAvailable)
+}
+
 // --- Single replenishment round ---
 
 func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPhase func(string)) (string, string, error) {
@@ -671,11 +676,11 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 				return ctx.Err()
 			}
 			onPhase(fmt.Sprintf("正在从飞狐取号（项目 %d）…", rs.pidValue()))
-			(*remaining)--
 			order, oerr := fc.startOrder(ctx, user, pass, rs.pidValue())
 			if oerr != nil {
 				return oerr
 			}
+			(*remaining)--
 			masked := maskPhone(order.Phone)
 			release := func() {
 				fc.releaseOrder(ctx, user, pass, order.OrderID)
@@ -846,16 +851,22 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 		var lastErr error
 		uid, phone := "", ""
 		remaining := replenishmentMaxOrders
-		for attempt := 1; attempt <= maxAttempts && remaining > 0; attempt++ {
+		for attempt := 1; remaining > 0; attempt++ {
 			if ctx.Err() != nil {
-				lastErr = errors.New("任务已取消")
+				if lastErr == nil || !isReplenishOrderRetryable(lastErr) {
+					lastErr = errors.New("任务已取消")
+				}
 				break
+			}
+			attemptLabel := fmt.Sprintf("第 %d/%d 次", attempt, maxAttempts)
+			if attempt > maxAttempts {
+				attemptLabel = fmt.Sprintf("取号重试第 %d 次", attempt-maxAttempts)
 			}
 			rs.mu.Lock()
 			rs.status.Attempt = attempt
 			rs.status.MaxAttempts = maxAttempts
 			if attempt > 1 {
-				rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: false, Reason: fmt.Sprintf("开始第 %d/%d 次尝试…", attempt, maxAttempts)})
+				rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: "开始" + attemptLabel + "…"})
 			}
 			rs.mu.Unlock()
 
@@ -863,7 +874,7 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			uid, phone, err = g.runReplenishAttempt(ctx, &remaining, func(p string) {
 				rs.mu.Lock()
 				if rs.status.Running {
-					msg := fmt.Sprintf("[第 %d/%d 次] %s", attempt, maxAttempts, p)
+					msg := fmt.Sprintf("[%s] %s", attemptLabel, p)
 					rs.status.Message = msg
 					rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: msg})
 				}
@@ -874,16 +885,40 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 				break
 			}
 			lastErr = err
-			log.Printf("[feihu-replenish] attempt %d/%d failed", attempt, maxAttempts)
+			log.Printf("[feihu-replenish] %s failed", attemptLabel)
 			rs.mu.Lock()
 			if rs.status.Running {
-				failMsg := fmt.Sprintf("[第 %d/%d 次] 失败：%s", attempt, maxAttempts, err.Error())
+				failMsg := fmt.Sprintf("[%s] 失败：%s", attemptLabel, err.Error())
 				rs.status.Message = failMsg
 				rs.appendLogLocked(replenishLogEntry{OK: false, Reason: failMsg, Kind: "log"})
 			}
 			rs.mu.Unlock()
+			if isReplenishOrderRetryable(err) {
+				msg := fmt.Sprintf("取号暂时不可用：%s，1 分钟后自动重试（最长 1 小时）", err.Error())
+				rs.mu.Lock()
+				if rs.status.Running {
+					rs.status.Message = msg
+					rs.status.NextRetryAt = time.Now().Add(replenishOrderRetryInterval).Unix()
+					rs.appendLogLocked(replenishLogEntry{OK: true, Reason: msg, Kind: "log"})
+				}
+				rs.mu.Unlock()
+				timer := time.NewTimer(replenishOrderRetryInterval)
+				select {
+				case <-ctx.Done():
+					if errors.Is(ctx.Err(), context.Canceled) {
+						lastErr = ctx.Err()
+					}
+					_ = timer.Stop()
+					continue
+				case <-timer.C:
+				}
+				continue
+			}
 			var p *problem
-			if errors.Is(err, errOrderUnknown) || errors.As(err, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+			if errors.As(err, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+				break
+			}
+			if attempt >= maxAttempts {
 				break
 			}
 		}
@@ -891,12 +926,9 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 		rs.mu.Lock()
 		rs.status.Running = false
 		rs.cancel = nil
-		if errors.Is(lastErr, errOrderUnknown) {
-			rs.cfg.AutoReplenish = false
-			if err := atomicSave(rs.path(g), rs.cfg); err != nil {
-				rs.configErr = err
-			}
-		} else if lastErr != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			lastErr = ctx.Err()
+		} else if lastErr != nil && ctx.Err() != nil && !isReplenishOrderRetryable(lastErr) {
 			lastErr = ctx.Err()
 		}
 		rs.status.LastRunAt = time.Now().Unix()
@@ -915,6 +947,9 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.appendLogLocked(replenishLogEntry{OK: true, UID: uid, Phone: phone, Reason: "补号成功", Kind: "summary"})
 		} else {
 			msg := lastErr.Error()
+			if isReplenishOrderRetryable(lastErr) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				msg = "1 小时内仍未获取到号码，本轮已结束，自动补号保持开启"
+			}
 			if errors.Is(lastErr, context.Canceled) {
 				msg = "任务已取消"
 			} else if errors.Is(lastErr, context.DeadlineExceeded) {

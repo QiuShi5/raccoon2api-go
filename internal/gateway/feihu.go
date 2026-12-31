@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -121,8 +122,9 @@ func validateFeihuBases(bases []string) ([]string, error) {
 }
 
 var (
-	errFeihuDial    = errors.New("飞狐连接失败")
-	errOrderUnknown = errors.New("取号结果未知，已停止重试，请人工核对订单后再启用自动补号")
+	errFeihuDial        = errors.New("飞狐连接失败")
+	errOrderUnknown     = errors.New("取号结果暂时无法确认")
+	errNoPhoneAvailable = errors.New("飞狐当前暂无可用号码")
 )
 
 // Never expose url.Error or vendor messages: request URLs contain secrets.
@@ -290,6 +292,12 @@ func codeNum(v any) int {
 			return -1
 		}
 		return int(x)
+	case string:
+		x, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil {
+			return -1
+		}
+		return x
 	}
 	return -1
 }
@@ -370,16 +378,34 @@ func (fc *feihuClient) startOrder(ctx context.Context, user, pass string, pid in
 		return nil, err
 	}
 	d := mapFromAny(body["data"])
-	phone := str(d["phone"])
-	orderID := str(d["order_id"])
+	phone := firstFeihuField(d, "phone", "phone_num", "mobile", "mobile_phone", "number")
+	orderID := firstFeihuField(d, "order_id", "orderId", "orderid", "id")
 	code := codeNum(body["code"])
-	if code <= 0 || code == 408 || code >= 500 && code < 600 || code == 200 && (phone == "" || orderID == "") || code != 200 && (phone != "" || orderID != "") {
+	if phone != "" || orderID != "" {
+		if phone == "" || orderID == "" || code != 0 && code != 200 {
+			return nil, errOrderUnknown
+		}
+		return &feihuOrder{OrderID: orderID, Phone: phone}, nil
+	}
+	if code == 0 || code == 200 {
+		return nil, errNoPhoneAvailable
+	}
+	if code == 408 || code >= 500 && code < 600 {
 		return nil, errOrderUnknown
 	}
 	if code != 200 {
 		return nil, fmt.Errorf("飞狐取号失败 (code=%d)", code)
 	}
-	return &feihuOrder{OrderID: orderID, Phone: phone}, nil
+	return nil, errNoPhoneAvailable
+}
+
+func firstFeihuField(data map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value := str(data[key]); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (fc *feihuClient) pollMessage(ctx context.Context, user, pass, orderID string) (feihuSMSResult, error) {
