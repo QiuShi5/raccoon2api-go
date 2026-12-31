@@ -206,7 +206,11 @@ curl -N http://127.0.0.1:8788/v1/responses \
   - 摘要映射以脱敏 `sessions.jsonl` 追加日志保存，重启后恢复未过期会话。文件只含摘要、随机内部 token 和时间，不保存消息正文、访问令牌或原始客户端标识。
 - **账号亲和联动**：内部会话 token 同时作为 `sticky` 会话亲和键（粘性保持 2 小时），因此分叉后的分支在账号分配上也彼此独立。
 - **工具调用历史**。OpenAI 的每个 `tool_calls[].id` 应唯一，下一轮对话前必须有且只有一条匹配的 `role=tool` 结果。相邻且不含正文和其他元数据的工具声明会合并。缺少结果、重复 ID、孤立结果均返回 `400 tool_history`，不丢弃历史消息。
-- **有限故障切换**。启用 `chat_failover` 后，对话仅在拨号未成功，或收到 HTTP `402` 且业务码为 `1000007` 或 `14018` 的积分不足拒绝时，才会排除原账号并重新匹配一次模型、并发和预算。两个账号共享原请求的截止时间和全局推理名额。限流、风控、权限拒绝、一般性服务错误、结果不明、已经收到生成内容以及图像请求均不触发换号。
+- **对话故障切换**。在「服务设置 → 失败冷却与调度」开启 `chat_failover`，用 `chat_failover_retries` 设置单个请求最多换号几次。设为 `2` 时，首个账号失败后最多再试两个不同账号。每次换号都重新检查模型、冷却、并发和预算，所有尝试共用原请求的截止时间和全局推理名额。没有其他可用账号时提前结束。`err_threshold` 单独控制每个账号连续失败多少次后冷却。
+  - Chat Completions、Messages 和 Responses 默认在两类错误下换号：网关确认请求尚未发出的拨号失败，以及上游 HTTP `402` 且业务码为 `1000007` 或 `14018` 的明确积分拒绝。
+  - **普通 5xx 换号（`chat_failover_5xx`）** 是「对话故障切换」卡片内的独立子开关，默认 `false`。只有主开关开启、换号重试次数大于 `0` 且子开关开启时，上游实际返回并分类为服务故障的 HTTP `5xx` 才会触发换号。旧配置即使已开启 `chat_failover`，升级后也不会自动启用 5xx 换号。**5xx 返回前上游可能已开始生成或扣费，网关无法提供跨账号幂等保证，重试可能导致重复生成或扣费。** 请求进行中关闭子开关会立即停止后续换号；请求开始后才打开子开关不会扩大该请求的换号范围。
+  - 限流、风控、权限拒绝、内容审核、上下文超限、连接建立后超时或中断、SSE 错误帧以及图像请求均不换号。已收到生成内容或用量，或已向客户端写出心跳或正文时也停止换号。原账号刷新令牌不占换号次数。
+  - 用量日志中的 `attempts` 记录尝试过的账号数，`previous_account` 和 `failover_reason` 记录最后一次换号前的账号及原因。`upstream_posts` 单独统计实际提交次数。
 - **Chat Completions 非流式响应**按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`。上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
 - **细分错误分类（不罚号与换号边界）**：上游 HTTP 和 SSE 错误帧统一按以下优先级归类，业务码支持从顶层、`error` 和 `data` 嵌套容器提取（`code` / `error_code`）：
   - `context_length_exceeded`（输入超模型上下文，如 `maximum context length`、`prompt is too long`、`超出上下文` 等）：固定返回 HTTP `400`、`type=invalid_request_error`、`code=context_length_exceeded` 和固定文案（不回显上游阈值或请求 ID），方便 Claude Code 等客户端触发自动压缩上下文；**不冷却、不罚账号、不触发换号**。
@@ -632,7 +636,9 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
 | `model_aliases` | `{}` | 模型别名映射，支持 `前缀*` 通配 |
 | `json_stream_fallback` | `false` | 将完整 OpenAI JSON 响应转成 SSE |
-| `chat_failover` | `false` | 对话拨号失败或指定的余额拒绝时最多换一个账号 |
+| `chat_failover` | `false` | 允许对话在未发出的拨号失败或指定积分拒绝（402 + `1000007`/`14018`）时换号重试 |
+| `chat_failover_5xx` | `false` | 「对话故障切换」子开关。需主开关开启且 `chat_failover_retries > 0`，允许普通上游 HTTP 5xx 换号，可能导致重复生成或扣费 |
+| `chat_failover_retries` | `1` | 开启对话故障切换后，每个请求最多额外换号 `0–10` 次，首次尝试不计。`0` 表示不换号，旧配置未填写时沿用 `1` 次 |
 | `activity_uid` | 空 | 启用社区活动日历核对的授权账号，留空关闭 |
 | `activity_auto_draw` | `false` | 签到确认后每天至多抽奖一次 |
 | `chat_extra_fields` | `[]` | OpenAI 白名单之外额外放行的请求字段名 |

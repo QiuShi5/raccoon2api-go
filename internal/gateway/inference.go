@@ -27,13 +27,24 @@ type call struct {
 	output                                                     *streamOutput
 	imageCharge                                                float64
 	imageSubmitted                                             bool
-	exclude                                                    string
+	excluded                                                   []string
+	serviceFailover                                            bool
 }
+
+type retryKind uint8
+
+const (
+	retryNone retryKind = iota
+	retryUnsent
+	retryCredits
+	retryService
+)
+
 type result struct {
-	p         *problem
-	sent      bool
-	usage     obj
-	retryable bool
+	p     *problem
+	sent  bool
+	usage obj
+	retry retryKind
 }
 
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, *problem) {
@@ -345,11 +356,21 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		defer x.output.stop()
 	}
 	for {
-		a, model, err := g.acquire(ctx, x)
+		a, model, err := g.acquire(ctx, x, res.p)
 		if err != nil {
 			if attempts == 0 || ctx.Err() != nil || err.Code == "outbound_stopped" || restricted(err.Code) || err.Status == 429 {
 				res.p = err
 			}
+			break
+		}
+		estTokens, textBytes, prepErr := g.checkContextSoftLimit(a, x, model, c)
+		if prepErr == nil {
+			prepErr = g.token(ctx, a, "")
+		}
+		// A cached catalog can leave a blocking token refresh until this point.
+		// Keep the previous failure and release the unused slot without charging it.
+		if attempts > 0 && prepErr == nil && !x.canFailover(g.config()) {
+			g.release(a, localFailure(409, "changed", "failover stopped before submission"))
 			break
 		}
 		if attempts > 0 {
@@ -357,17 +378,14 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		uid, served = a.UID, model
 		attempts++
-		estTokens, textBytes, limitErr := g.checkContextSoftLimit(a, x, model, c)
-		if limitErr != nil {
-			res.p = limitErr
-			g.release(a, res.p)
-			break
-		}
 		g.mu.Lock()
 		prior := a.Balance
 		g.mu.Unlock()
 		before := tr.posts
-		res = g.attempt(ctx, w, a, x, model, c)
+		res = result{p: prepErr}
+		if prepErr == nil {
+			res = g.attempt(ctx, w, a, x, model, c)
+		}
 		if tr.posts > before {
 			postedModel = model
 		}
@@ -383,18 +401,17 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 			g.learnCost(ctx, a, prior, x.count)
 		}
 		g.release(a, res.p)
-		if attempts >= 2 || !c.Failover || x.image || ctx.Err() != nil || !res.retryable || res.sent || !g.config().Failover {
+		// The initial settings cap this request even if the limit is raised mid-flight.
+		if res.retry == retryNone || res.sent || x.image || ctx.Err() != nil || !c.Failover || attempts > c.FailoverRetries {
 			break
 		}
-		if x.output != nil {
-			x.output.mu.Lock()
-			committed := x.output.sent
-			x.output.mu.Unlock()
-			if committed {
-				break
-			}
+		if res.retry == retryService {
+			x.serviceFailover = true
 		}
-		x.exclude = a.UID
+		x.excluded = append(x.excluded, a.UID)
+		if !x.canFailover(g.config()) {
+			break
+		}
 	}
 	if x.output != nil {
 		x.output.finish(&res)
@@ -403,14 +420,25 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		writeProblem(w, res.p, anth)
 	}
 }
+
+// Check the live limit and any committed heartbeat before selecting a replacement.
+func (x *call) canFailover(c Config) bool {
+	if !c.Enabled || !c.Failover || len(x.excluded) > c.FailoverRetries || (x.serviceFailover && !c.Failover5xx) {
+		return false
+	}
+	if x.output == nil {
+		return true
+	}
+	x.output.mu.Lock()
+	defer x.output.mu.Unlock()
+	return !x.output.sent
+}
+
 func estimate(m obj) int {
 	b := encode(obj{"system": m["system"], "tools": m["tools"], "messages": m["messages"]})
 	return max(1, (len(b)+3)/4)
 }
 func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, a *account, x *call, model string, c Config) result {
-	if p := g.token(ctx, a, ""); p != nil {
-		return result{p: p}
-	}
 	raw := x.raw
 	if !x.image {
 		x.data["model"] = model
@@ -438,10 +466,38 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, a *account
 			}
 			continue
 		}
-		// A timeout or server error does not prove that the POST was rejected.
 		return res
 	}
 }
+
+func chatRetryKind(resp *http.Response, m obj, p *problem, allow5xx bool) retryKind {
+	// Check the original HTTP response as well as the classified error. Local
+	// read failures and protected errors can also surface as 502 or 503.
+	if p.Local || resp.Header.Get("X-TT-System-Error") != "" ||
+		strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return retryNone
+	}
+	for _, part := range []obj{m, object(m["data"]), object(m["error"])} {
+		if part["choices"] != nil || part["content"] != nil || part["usage"] != nil || part["output"] != nil ||
+			part["tool_calls"] != nil || part["delta"] != nil || object(part["message"])["content"] != nil {
+			return retryNone
+		}
+	}
+	if resp.StatusCode == 402 {
+		if p.Status == 402 && (p.Code == "1000007" || p.Code == "14018") {
+			return retryCredits
+		}
+		return retryNone
+	}
+	// Initial settings decide whether a 5xx may enter failover; canFailover also
+	// stops an in-flight 5xx chain if an administrator disables it mid-flight.
+	if allow5xx && resp.StatusCode >= 500 && resp.StatusCode < 600 && p.Status >= 500 &&
+		(p.Code == "upstream_error" || slices.Contains(serviceErrorCodes, p.Code)) {
+		return retryService
+	}
+	return retryNone
+}
+
 func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt route, x *call, b []byte, c Config) result {
 	timeout := c.BodyTimeout
 	if timeout == 0 {
@@ -463,7 +519,10 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 		if ctx.Err() != nil && parent.Err() == nil {
 			p = netProblem(context.DeadlineExceeded)
 		}
-		return result{p: p, retryable: p.unsent && !p.Local}
+		if p.unsent && !p.Local {
+			return result{p: p, retry: retryUnsent}
+		}
+		return result{p: p}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 300 && x.stream {
@@ -499,9 +558,7 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	}
 	raw, m, p := readJSONBounded(ctx, resp, 64<<20, timeout, cancel)
 	if p != nil {
-		// Only an explicit pre-generation billing rejection is safe to replay.
-		// Never retry rate limits, policy refusals, partial output or ambiguous POSTs.
-		return result{p: p, retryable: resp.StatusCode == 402 && p.Status == 402 && m["choices"] == nil && m["content"] == nil && m["usage"] == nil && (p.Code == "1000007" || p.Code == "14018")}
+		return result{p: p, retry: chatRetryKind(resp, m, p, c.Failover5xx)}
 	}
 	if x.image && !validImageResponse(m) {
 		return result{p: fail(502, "unexpected_response", "upstream returned no image data")}

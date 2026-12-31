@@ -360,7 +360,7 @@ func (a *account) concurrencyLimit(c Config) int {
 	return c.Concurrent
 }
 
-func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *problem) {
+func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*account, string, *problem) {
 	id, session, image, units := x.model, x.session, x.image, x.count
 	cfg := g.config()
 	if isModelDisabled(cfg.DisabledModels, x.clientModel, id) {
@@ -371,11 +371,14 @@ func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *prob
 		busy, unknown, missing := false, false, false
 		var last *problem
 		for _, a := range g.candidates(session) {
-			if a.UID == x.exclude {
+			if slices.Contains(x.excluded, a.UID) {
 				continue
 			}
 			if ctx.Err() != nil {
 				return nil, "", netProblem(ctx.Err())
+			}
+			if previous != nil && !x.canFailover(g.config()) {
+				return nil, "", previous
 			}
 			g.mu.Lock()
 			if g.cfg.Config.Stop {
@@ -422,6 +425,11 @@ func (g *gateway) acquire(ctx context.Context, x *call) (*account, string, *prob
 				}
 				if isModelDisabled(g.config().DisabledModels, x.clientModel, id, model) {
 					return nil, "", fail(403, "model_disabled", "model disabled")
+				}
+				// Catalog lookup may have blocked long enough to commit a heartbeat
+				// or for an administrator to disable further retries.
+				if previous != nil && !x.canFailover(g.config()) {
+					return nil, "", previous
 				}
 			}
 			g.mu.Lock()
