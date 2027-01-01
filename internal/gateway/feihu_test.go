@@ -137,8 +137,8 @@ func TestFeihuStartOrderReportsExplicitNoNumberSeparately(t *testing.T) {
 }
 
 func TestReplenishOrderRetryPolicy(t *testing.T) {
-	if !isReplenishOrderRetryable(errOrderUnknown) || !isReplenishOrderRetryable(errNoPhoneAvailable) {
-		t.Fatal("order availability failures must be retryable")
+	if isReplenishOrderRetryable(errOrderUnknown) || !isReplenishOrderRetryable(errNoPhoneAvailable) {
+		t.Fatal("only a definite lack of numbers may enter the order retry loop")
 	}
 	if isReplenishOrderRetryable(errors.New("invalid credentials")) {
 		t.Fatal("unrelated errors must not enter order retry loop")

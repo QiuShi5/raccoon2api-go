@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -84,12 +85,16 @@ func (g *gateway) prizeHistory() ([]drawRecord, error) {
 }
 
 func (g *gateway) saveDrawOutcome(record drawRecord) error {
-	prizes, err := g.prizeHistory()
-	if err != nil {
-		return err
-	}
 	if record.At == 0 {
 		record.At = time.Now().Unix()
+	}
+	if err := atomicSave(g.drawPath(record.UID), record); err != nil {
+		return err
+	}
+	prizes, err := g.prizeHistory()
+	if err != nil {
+		log.Printf("winter-prizes.json: %v", err)
+		return nil
 	}
 	for index, prize := range prizes {
 		if prize.UID == record.UID && prize.Request == record.Request {
@@ -100,9 +105,9 @@ func (g *gateway) saveDrawOutcome(record drawRecord) error {
 	}
 	prizes = append([]drawRecord{record}, prizes[:min(len(prizes), maxPrizes-1)]...)
 	if err := atomicSave(filepath.Join(g.dir, "winter-prizes.json"), prizes); err != nil {
-		return err
+		log.Printf("winter-prizes.json: %v", err)
 	}
-	return atomicSave(g.drawPath(record.UID), record)
+	return nil
 }
 
 func (g *gateway) activityView() obj {
@@ -326,6 +331,10 @@ func (g *gateway) checkActivity(ctx context.Context, uid string) (obj, error) {
 	if status["status"] == "inactive" {
 		return finish(nil)
 	}
+	rt, p = g.routeFor(ctx, a)
+	if p != nil {
+		return finish(p)
+	}
 	assets, p := g.communityCall(ctx, rt, "/me/assets", nil)
 	if p != nil {
 		return finish(p)
@@ -339,6 +348,10 @@ func (g *gateway) checkActivity(ctx context.Context, uid string) (obj, error) {
 	status["nuts"] = number(assets["nut_balance"])
 	if status["status"] != "checked" || left == 0 || !cfg.AutoDraw {
 		return finish(nil)
+	}
+	rt, p = g.routeFor(ctx, a)
+	if p != nil {
+		return finish(p)
 	}
 	limit := 1
 	if cfg.ActivityAutoDrawAll {
@@ -423,7 +436,12 @@ func (g *gateway) submitDraw(ctx context.Context, rt route, previous, order draw
 }
 
 // Unlike ordinary control calls, never automatically resubmit a draw on a 401.
-func (g *gateway) communityCall(ctx context.Context, rt route, path string, in obj) (obj, *problem) {
+func (g *gateway) communityCall(ctx context.Context, rt route, path string, in obj) (out obj, issue *problem) {
+	defer func() {
+		if rt.owner != nil && issue != nil && !issue.Local && (issue.Status == 401 || issue.Status == 403 || issue.Status == 429 || issue.Status >= 500) {
+			g.penalize(rt.owner, issue)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, seconds(g.config().Timeout))
 	defer cancel()
 	var body []byte
@@ -431,16 +449,29 @@ func (g *gateway) communityCall(ctx context.Context, rt route, path string, in o
 		body = encode(in)
 	}
 	h := http.Header{"Referer": {activityPage}, "Origin": {"https://community.xiaohuanxiong.com"}}
-	resp, p := g.send(ctx, rt, g.community+activityPath+path, "application/json", body, h)
-	if p != nil {
-		return nil, p
+	readOnly := in == nil && (path == "/checkin/calendar" || path == "/me/assets")
+	for attempt := 0; ; attempt++ {
+		resp, p := g.send(ctx, rt, g.community+activityPath+path, "application/json", body, h)
+		if p != nil {
+			return nil, p
+		}
+		_, m, p := readJSON(resp, 2<<20)
+		if p == nil {
+			if m["biz_code"] != "success" || object(m["data"]) == nil {
+				return nil, fail(502, "activity_response", "活动接口未确认成功，请在官方页面核对")
+			}
+			return object(m["data"]), nil
+		}
+		if !readOnly || attempt != 0 || p.Status != 401 || p.Handled || rt.owner == nil {
+			return nil, p
+		}
+		if p = g.token(ctx, rt.owner, rt.access); p != nil {
+			return nil, p
+		}
+		fresh, p := g.routeFor(ctx, rt.owner)
+		if p != nil {
+			return nil, p
+		}
+		rt = fresh
 	}
-	_, m, p := readJSON(resp, 2<<20)
-	if p != nil {
-		return nil, p
-	}
-	if m["biz_code"] != "success" || object(m["data"]) == nil {
-		return nil, fail(502, "activity_response", "活动接口未确认成功，请在官方页面核对")
-	}
-	return object(m["data"]), nil
 }

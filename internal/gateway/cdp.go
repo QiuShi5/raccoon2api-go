@@ -39,7 +39,7 @@ type cdpReply struct {
 
 func dialCDP(ctx context.Context, wsURL string) (*cdpClient, error) {
 	u, err := url.Parse(wsURL)
-	if err != nil || u.Scheme != "ws" {
+	if err != nil || u.Scheme != "ws" || u.User != nil || (u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost") {
 		return nil, errors.New("无效的 CDP WebSocket 地址")
 	}
 	port := u.Port()
@@ -47,7 +47,7 @@ func dialCDP(ctx context.Context, wsURL string) (*cdpClient, error) {
 		port = "80"
 	}
 	d := net.Dialer{Timeout: 10 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", port))
 	if err != nil {
 		return nil, err
 	}
@@ -326,13 +326,21 @@ func parseCDPList(raw []byte, port int) (string, error) {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return "", err
 	}
+	var fallback string
 	for _, item := range list {
-		if item.Type == "page" && item.WebSocketDebuggerURL != "" {
+		u, err := url.Parse(item.WebSocketDebuggerURL)
+		if err != nil || u.Scheme != "ws" || u.User != nil || u.Hostname() != "127.0.0.1" || u.Port() != strconv.Itoa(port) {
+			continue
+		}
+		if item.Type == "page" {
 			return item.WebSocketDebuggerURL, nil
 		}
+		if fallback == "" {
+			fallback = item.WebSocketDebuggerURL
+		}
 	}
-	if len(list) > 0 && list[0].WebSocketDebuggerURL != "" {
-		return list[0].WebSocketDebuggerURL, nil
+	if fallback != "" {
+		return fallback, nil
 	}
 	return "", errors.New("未找到 page 调试目标")
 }

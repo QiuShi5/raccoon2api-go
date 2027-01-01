@@ -251,17 +251,17 @@ func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Val
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if isFeihuPreRequestError(err) && req.Context().Err() == nil {
-			return nil, errFeihuDial
-		}
-		if path == "/getPhone" {
-			return nil, fmt.Errorf("%w（%s）", errOrderUnknown, feihuTransportLabel(err))
-		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if req.Context().Err() != nil {
 			return nil, localFailure(503, "outbound_stopped", "出站请求已取消")
+		}
+		if isFeihuPreRequestError(err) {
+			return nil, errFeihuDial
+		}
+		if path == "/getPhone" {
+			return nil, fmt.Errorf("%w（%s）", errOrderUnknown, feihuTransportLabel(err))
 		}
 		return nil, errors.New("飞狐请求失败或超时")
 	}
@@ -271,6 +271,14 @@ func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Val
 	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}))
 	var body obj
 	decodedOK := err == nil && len(raw) <= 4<<20 && decode(raw, &body) == nil && body != nil
+	if path == "/getPhone" && (!decodedOK || status >= 300) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if req.Context().Err() != nil {
+			return nil, localFailure(503, "outbound_stopped", "出站请求已取消")
+		}
+	}
 	if !decodedOK || status >= 500 || status < 200 || status >= 300 && status < 400 {
 		if path == "/getPhone" {
 			if decodedOK {
@@ -436,7 +444,7 @@ func (fc *feihuClient) authed(ctx context.Context, user, pass, path string, extr
 		}
 		code := codeNum(body["code"])
 		msg := strings.ToLower(feihuMsg(body))
-		if code == 401 || code == 403 || (code != 200 && path != "/getPhone" && strings.Contains(msg, "token")) {
+		if code == 401 || code == 403 || (code != 200 && strings.Contains(msg, "token")) {
 			fc.mu.Lock()
 			if fc.token == tk {
 				fc.token = ""
@@ -539,25 +547,16 @@ func (fc *feihuClient) startOrder(ctx context.Context, user, pass string, pid in
 	if noPhone {
 		return nil, fmt.Errorf("%w（code=%d：%s）", errNoPhoneAvailable, code, reason)
 	}
-	if code == 0 || code == 200 {
-		if reason != "" {
-			return nil, fmt.Errorf("%w（%s）", errNoPhoneAvailable, reason)
-		}
-		return nil, errNoPhoneAvailable
-	}
-	if code == 408 || code >= 500 && code < 600 {
+	if code <= 0 || code == 200 || code == 408 || code >= 500 && code < 600 {
 		if reason != "" {
 			return nil, fmt.Errorf("%w（code=%d：%s）", errOrderUnknown, code, reason)
 		}
 		return nil, fmt.Errorf("%w（code=%d）", errOrderUnknown, code)
 	}
-	if code != 200 {
-		if reason != "" {
-			return nil, fmt.Errorf("飞狐取号失败 (code=%d：%s)", code, reason)
-		}
-		return nil, fmt.Errorf("飞狐取号失败 (code=%d)", code)
+	if reason != "" {
+		return nil, fmt.Errorf("飞狐取号失败 (code=%d：%s)", code, reason)
 	}
-	return nil, errNoPhoneAvailable
+	return nil, fmt.Errorf("飞狐取号失败 (code=%d)", code)
 }
 
 func firstFeihuField(data map[string]any, keys ...string) string {
@@ -609,7 +608,7 @@ func (fc *feihuClient) releaseOrder(ctx context.Context, user, pass, orderID str
 	fc.mu.Lock()
 	delete(fc.pollState, orderID)
 	fc.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	_, _ = fc.authed(ctx, user, pass, "/cancelRecv", url.Values{"order_id": {orderID}})
 }

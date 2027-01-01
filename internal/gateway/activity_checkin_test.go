@@ -41,6 +41,19 @@ func TestCheckinHistoryRestartAndRetention(t *testing.T) {
 	service.markCheckinDoneLocked("one", now)
 	service.mu.Unlock()
 	check(t, request(service, "/admin/settings", obj{"checkin_history_days": 2, "checkin_daily_time": "08:30"}), 200)
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		service.checkinWriter.Lock()
+		raw, err := os.ReadFile(filepath.Join(service.dir, "checkin-history.json"))
+		service.checkinWriter.Unlock()
+		var history checkinHistoryFile
+		if err == nil && decode(raw, &history) == nil && len(history.Days) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("retention change not persisted", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	service = restartForCheckin(t, service)
 	if track = service.checkinTrack["one"]; !track.done || track.tries != 2 || service.checkinDueLocked("one", now) {
 		t.Fatalf("lost completion: %+v", track)

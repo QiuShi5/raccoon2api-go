@@ -145,50 +145,54 @@ func desktopPlatform() string {
 // @raccoon/office-desktop v1.4.0 (fetchWithAuth/createHeaders). It returns the
 // unwrapped data object (or the envelope if data is not an object), the non-zero
 // business code if the envelope rejected the call, or a transport/HTTP problem.
-func (g *gateway) dailyCall(ctx context.Context, a *account, path string, body obj) (obj, int, *problem) {
+func (g *gateway) dailyCall(ctx context.Context, a *account, path string, body obj) (out obj, code int, issue *problem) {
+	defer func() { g.penalize(a, issue) }()
 	if p := g.token(ctx, a, ""); p != nil {
 		return nil, 0, p
 	}
-	rt, p := g.routeFor(ctx, a)
-	if p != nil {
-		return nil, 0, p
-	}
-	g.mu.Lock()
-	office := a.Office
-	g.mu.Unlock()
-	// Official createHeaders (module 64832) for /points requests from the
-	// raccoon-desktop://shell renderer: X-Client-Platform is "web" (UA has no
-	// Raccoon-Platform token), version/deviceId are unset, language is zh.
-	// g.send (applyOfficialHeaders) sets X-Client-Platform: web and X-Raccoon-Language: zh.
-	h := http.Header{}
-	if office != "" && office != "personal" {
-		h.Set("X-Org-Code", office)
-	}
-
-	ctxCall, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var payload []byte
 	if body != nil {
 		payload = encode(body)
 	}
-	resp, p := g.send(ctxCall, rt, path, "application/json", payload, h)
-	if p != nil {
-		return nil, 0, p
-	}
-	raw, m, p := readJSON(resp, 8<<20)
-	if p != nil {
-		if v := envelopeCode(raw); v != 0 {
+	prepare := path == g.points2+"/daily-claim/prepare"
+	for attempt := 0; ; attempt++ {
+		rt, p := g.routeFor(ctx, a)
+		if p != nil {
+			return nil, 0, p
+		}
+		resp, p := g.send(ctx, rt, path, "application/json", payload, nil)
+		if p != nil {
+			return nil, 0, p
+		}
+		raw, m, p := readJSON(resp, 8<<20)
+		v := envelopeCode(raw)
+		if v >= 1000201 && v <= 1000207 && resp.StatusCode < 500 && (p == nil || !p.Handled && p.Status != 401 && p.Status != 429 && !restricted(p.Code)) {
 			return nil, v, nil
 		}
-		return nil, 0, p
+		if p == nil && v != 0 {
+			p = classify(resp.StatusCode, obj{"code": v})
+		}
+		if p == nil {
+			if data := object(m["data"]); data != nil {
+				m = data
+			}
+			return m, 0, nil
+		}
+		if attempt != 0 || p.Handled || recoveryFrom(ctx) != nil || !prepare && resp.StatusCode != http.StatusUnauthorized {
+			return nil, 0, p
+		}
+		switch {
+		case p.Status == http.StatusUnauthorized:
+			p = g.token(ctx, a, rt.access)
+		case p.Code == "200901" && isIAM(rt.access):
+			p = g.reconfirmIAM(ctx, rt)
+		}
+		if p != nil {
+			return nil, 0, p
+		}
 	}
-	if c := envelopeCode(raw); c != 0 {
-		return nil, c, nil
-	}
-	if data := object(m["data"]); data != nil {
-		return data, 0, nil
-	}
-	return m, 0, nil
 }
 
 func envelopeCode(raw []byte) int {
