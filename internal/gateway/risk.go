@@ -241,15 +241,18 @@ func accountSuspended(msg string) bool {
 		strings.Contains(msg, "账号已被临时限制") || strings.Contains(msg, "账号已被封禁") ||
 		strings.Contains(lower, "account has been suspended") || strings.Contains(lower, "account is temporarily restricted")
 }
+
+const maxRetryAfterSeconds = 86400
+
 func applyRetryAfter(resp *http.Response, p *problem) {
 	if p == nil || p.Status != 429 {
 		return
 	}
 	s := strings.TrimSpace(resp.Header.Get("Retry-After"))
-	if n, e := strconv.ParseInt(s, 10, 64); e == nil && n >= 0 {
-		p.Wait = min(n, 253402300799-time.Now().Unix())
+	if n, e := strconv.ParseInt(s, 10, 64); n >= 0 && (e == nil || errors.Is(e, strconv.ErrRange)) {
+		p.Wait = min(n, maxRetryAfterSeconds)
 	} else if t, e := http.ParseTime(s); e == nil {
-		p.Wait = max(1, t.Unix()-time.Now().Unix())
+		p.Wait = min(maxRetryAfterSeconds, max(1, t.Unix()-time.Now().Unix()))
 	}
 }
 func (g *gateway) penalize(a *account, p *problem) {
@@ -262,6 +265,12 @@ func (g *gateway) penalizeModel(a *account, model string, p *problem) {
 		return
 	}
 	p.Handled = true
+	event := ""
+	defer func() {
+		if event != "" {
+			g.audit(obj{"event": event, "account": a.UID, "status": p.Status, "code": p.Code, "retry_after": p.Wait})
+		}
+	}()
 	if restricted(p.Code) {
 		g.budgetMu.Lock()
 		defer g.budgetMu.Unlock()
@@ -274,10 +283,7 @@ func (g *gateway) penalizeModel(a *account, model string, p *problem) {
 	c := g.cfg.Config
 	d := a.Account
 	now := time.Now()
-	event := "error"
-	defer func() {
-		g.audit(obj{"event": event, "account": a.UID, "status": p.Status, "code": p.Code, "retry_after": p.Wait})
-	}()
+	event = "error"
 	if d.Hold == "review" {
 		return
 	}
@@ -367,6 +373,6 @@ func (g *gateway) recoverLocked(a *account, m obj) error {
 		g.persistLimitsLocked()
 		return err
 	}
-	g.audit(obj{"event": "recovered", "account": a.UID, "code": "manual"})
+	g.auditAfterUnlock(&g.budgetMu, obj{"event": "recovered", "account": a.UID, "code": "manual"})
 	return nil
 }

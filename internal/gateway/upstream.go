@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -66,6 +67,42 @@ type route struct {
 	version                  uint64
 }
 
+func (g *gateway) slotURLLocked(slot string) string {
+	for _, proxy := range g.cfg.Slots {
+		if proxy.ID == slot && proxy.Enabled {
+			return proxy.URL
+		}
+	}
+	return ""
+}
+
+func (g *gateway) slotAvailableLocked(slot string) bool {
+	return slot == "" && len(g.cfg.Slots) == 0 || g.slotURLLocked(slot) != ""
+}
+
+func (g *gateway) evictAccountClientsLocked(uid string) []*http.Client {
+	var removed []*http.Client
+	token := proxyTemplateToken(uid)
+	for _, slot := range g.cfg.Slots {
+		expanded, err := expandProxyUserinfo(slot.URL, token)
+		if err != nil || expanded == slot.URL {
+			continue
+		}
+		key := slot.ID + "\x00" + expanded
+		if client := g.clients[key]; client != nil {
+			delete(g.clients, key)
+			removed = append(removed, client)
+		}
+	}
+	return removed
+}
+
+func closeIdleClients(list []*http.Client) {
+	for _, client := range list {
+		client.CloseIdleConnections()
+	}
+}
+
 func (g *gateway) clientLocked(slot string, uids ...string) (*http.Client, error) {
 	seed := slot
 	if seed == "" {
@@ -77,13 +114,7 @@ func (g *gateway) clientLocked(slot string, uids ...string) (*http.Client, error
 	var proxy *url.URL
 	key := slot
 	if slot != "" || len(g.cfg.Slots) > 0 {
-		rawURL := ""
-		for _, p := range g.cfg.Slots {
-			if p.ID == slot && p.Enabled {
-				rawURL = p.URL
-				break
-			}
-		}
+		rawURL := g.slotURLLocked(slot)
 		if rawURL == "" {
 			return nil, errors.New("proxy unavailable")
 		}
@@ -521,13 +552,13 @@ func (g *gateway) balanceForce(ctx context.Context, a *account, force bool) (obj
 	cfg := g.cfg.Config
 	if !force {
 		if cfg.BalanceCacheTTLSeconds > 0 && a.Balance != nil && a.CreditAt > 0 && time.Since(time.Unix(a.CreditAt, 0)) < seconds(cfg.BalanceCacheTTLSeconds) {
-			m := a.Balance
+			m := maps.Clone(a.Balance)
 			g.mu.Unlock()
 			return m, nil
 		}
 		if !a.balanceBackoff.IsZero() && time.Now().Before(a.balanceBackoff) {
 			p := cloneProblem(a.balanceFailure)
-			m := a.Balance
+			m := maps.Clone(a.Balance)
 			g.mu.Unlock()
 			if m != nil {
 				return m, nil
@@ -546,7 +577,7 @@ func (g *gateway) balanceForce(ctx context.Context, a *account, force bool) (obj
 			g.mu.Lock()
 			a.balanceBackoff = time.Now().Add(60 * time.Second)
 			a.balanceFailure = cloneProblem(p)
-			cached := a.Balance
+			cached := maps.Clone(a.Balance)
 			g.mu.Unlock()
 			if !force && cached != nil {
 				return cached, nil
@@ -596,7 +627,7 @@ func (g *gateway) balanceForce(ctx context.Context, a *account, force bool) (obj
 	} else if d.Hold == "credits" {
 		a.recoveryFailed(g.cfg.Config, time.Now(), "credits")
 	}
-	return m, nil
+	return maps.Clone(m), nil
 }
 func (g *gateway) alert(c Config, id, code string) {
 	m := obj{"uid": id, "code": code}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -30,31 +31,37 @@ var uaRecent struct {
 	next int
 }
 
-func randomElectronUA() string {
+func rememberRecentUA(ua string) bool {
 	uaRecent.Lock()
 	defer uaRecent.Unlock()
 	if uaRecent.seen == nil {
 		uaRecent.seen = map[string]struct{}{}
 	}
+	if _, dup := uaRecent.seen[ua]; dup {
+		return false
+	}
+	const maxRecent = 8192
+	if len(uaRecent.list) < maxRecent {
+		uaRecent.list = append(uaRecent.list, ua)
+	} else {
+		old := uaRecent.list[uaRecent.next]
+		delete(uaRecent.seen, old)
+		uaRecent.list[uaRecent.next] = ua
+		uaRecent.next = (uaRecent.next + 1) % maxRecent
+	}
+	uaRecent.seen[ua] = struct{}{}
+	return true
+}
+
+func randomElectronUA() string {
 	for attempt := 0; attempt < 100; attempt++ {
 		major := 7680 + rand.IntN(200)
 		build := rand.IntN(10000)
 		ua := fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/%s Chrome/146.0.%d.%d Electron/%s Safari/537.36",
 			desktopAppVersion, major, build, desktopElectronVer)
-		if _, dup := uaRecent.seen[ua]; dup {
-			continue
+		if rememberRecentUA(ua) {
+			return ua
 		}
-		const maxRecent = 8192
-		if len(uaRecent.list) < maxRecent {
-			uaRecent.list = append(uaRecent.list, ua)
-		} else {
-			old := uaRecent.list[uaRecent.next]
-			delete(uaRecent.seen, old)
-			uaRecent.list[uaRecent.next] = ua
-			uaRecent.next = (uaRecent.next + 1) % maxRecent
-		}
-		uaRecent.seen[ua] = struct{}{}
-		return ua
 	}
 	// Practically unreachable; fallback appends nothing non-standard, uses entropy in build.
 	return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/%s Chrome/146.0.%d.%d Electron/%s Safari/537.36",
@@ -65,12 +72,21 @@ func isLegacyGatewayUA(ua string) bool {
 	return strings.HasPrefix(ua, "raccoon2api-go/") || strings.Contains(ua, "instance/")
 }
 
+var chromeMajor = regexp.MustCompile(`\bChrome/([0-9]+)\b`)
+
 func uaPlatform(ua string) (secPlatform, secCH string) {
+	major := "146"
+	if match := chromeMajor.FindStringSubmatch(ua); match != nil {
+		major = match[1]
+	}
+	secCH = `"Not_A Brand";v="8", "Chromium";v="` + major + `"`
 	switch {
 	case strings.Contains(ua, "Macintosh") || strings.Contains(ua, "Mac OS X"):
-		return "macOS", `"Not_A Brand";v="8", "Chromium";v="146"`
+		return "macOS", secCH
+	case strings.Contains(ua, "Linux"):
+		return "Linux", secCH
 	default:
-		return "Windows", `"Not_A Brand";v="8", "Chromium";v="146"`
+		return "Windows", secCH
 	}
 }
 
@@ -85,7 +101,10 @@ func applyOfficialHeaders(req *http.Request, rt route) {
 	// devices_current_bind runs in the Electron main process (DesktopTrustedDeviceApi),
 	// which only sends platform/device/version/request-id headers.
 	isNativeBind := strings.HasSuffix(req.URL.Path, "/devices_current_bind")
-	if !isNativeBind && req.Header.Get("X-Raccoon-Language") == "" {
+	if isNativeBind {
+		return
+	}
+	if req.Header.Get("X-Raccoon-Language") == "" {
 		req.Header.Set("X-Raccoon-Language", "zh")
 	}
 	// Origin / Referer only if caller did not set them (e.g. community calls set their own).

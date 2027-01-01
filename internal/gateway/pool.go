@@ -84,7 +84,7 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	if p != nil {
 		g.penalize(a, p)
 		g.mu.Lock()
-		if a.version == version {
+		if a.version == version && ctx.Err() == nil && p.Status != 499 {
 			copy := *p
 			a.catalogFinished = time.Now()
 			a.catalogErr = &copy
@@ -154,27 +154,41 @@ func resolve(id string, m map[string]obj) string {
 	}
 	return str(m[k]["id"])
 }
+func isPoolStopProblem(p *problem) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Code {
+	case "outbound_stopped", "budget_storage", "paused":
+		return true
+	case "global_rpm", "global_hourly", "global_daily", "global_busy":
+		return p.Status == 429
+	}
+	return restricted(p.Code) || p.Status == 429 && !p.Local
+}
+
 func (g *gateway) mergedCatalog(ctx context.Context, force bool, c Config) (map[string]obj, *problem) {
 	all := map[string]obj{}
 	available := false
 	var last *problem
 	for _, a := range g.all() {
+		if ctx.Err() != nil {
+			return nil, netProblem(ctx.Err())
+		}
 		if _, p := g.route(a); p != nil {
-			if p.Status == 429 {
-				last = p
+			if isPoolStopProblem(p) {
+				return nil, p
 			}
+			last = p
 			continue
 		}
 		cat, p := g.catalog(ctx, a, force)
 		if p != nil {
 			g.penalize(a, p)
-			if !force && p.Code == "outbound_stopped" {
-				last = p
-				continue
-			}
-			if restricted(p.Code) || p.Status == 429 || p.Status == 403 || p.Local {
+			if isPoolStopProblem(p) && (force || p.Code != "outbound_stopped") {
 				return nil, p
 			}
+			last = p
 			continue
 		}
 		available = true
@@ -212,17 +226,12 @@ func isModelDisabled(disabled []string, ids ...string) bool {
 		return false
 	}
 	for _, id := range ids {
-		id = strings.TrimSpace(id)
+		id = modelKey(id)
 		if id == "" {
 			continue
 		}
-		baseID := strings.TrimSuffix(id, "-p")
 		for _, b := range disabled {
-			b = strings.TrimSpace(b)
-			if b == "" {
-				continue
-			}
-			if strings.EqualFold(b, id) || strings.EqualFold(strings.TrimSuffix(b, "-p"), baseID) {
+			if modelKey(b) == id {
 				return true
 			}
 		}
@@ -384,26 +393,24 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 			}
 			g.mu.Unlock()
 			if pre != nil {
-				if last == nil || pre.Status == 429 {
-					last = pre
+				if isPoolStopProblem(pre) {
+					return nil, "", pre
 				}
+				last = pre
 				continue
 			}
 			model := id
 			if !image {
 				m, p := g.catalog(ctx, a, false)
 				if p != nil {
-					if p.Local && p.Code == "account_busy" {
-						busy = true
-						continue
-					}
-					if p.Code != "changed" {
-						g.penalize(a, p)
-					}
-					if restricted(p.Code) || p.Status == 429 || p.Status == 403 || p.Local {
+					if isPoolStopProblem(p) {
 						return nil, "", p
 					}
-					missing = true
+					if p.Local || p.Status < 500 {
+						last = p
+					} else {
+						missing = true
+					}
 					continue
 				}
 				model = resolve(id, m)
@@ -422,7 +429,13 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 			}
 			g.mu.Lock()
 			now := time.Now()
-			if g.accounts[a.UID] != a || a.blocked(now.Unix(), false) != nil || (!image && a.models == nil) {
+			if g.accounts[a.UID] != a || (!image && a.models == nil) {
+				last = localFailure(409, "changed", "账号已变更")
+				g.mu.Unlock()
+				continue
+			}
+			if issue := a.blocked(now.Unix(), false); issue != nil {
+				last = issue
 				g.mu.Unlock()
 				continue
 			}
@@ -431,13 +444,7 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 				g.mu.Unlock()
 				continue
 			}
-			blocked := false
-			for _, b := range a.Block {
-				if strings.EqualFold(strings.TrimSuffix(b, "-p"), strings.TrimSuffix(model, "-p")) {
-					blocked = true
-				}
-			}
-			if blocked {
+			if isModelDisabled(a.Block, model) {
 				last = fail(403, "model_disabled", "model disabled for account")
 				g.mu.Unlock()
 				continue
@@ -485,16 +492,7 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 			a.busy++
 			a.picks++
 			if session != "" {
-				if len(g.sticky) >= 8192 {
-					for k, t := range g.sticky {
-						if time.Now().After(t.until) {
-							delete(g.sticky, k)
-						}
-					}
-				}
-				if len(g.sticky) < 8192 {
-					g.sticky[session] = affinity{a.UID, time.Now().Add(2 * time.Hour)}
-				}
+				g.rememberSessionLocked(session, a.UID, now)
 			}
 			g.mu.Unlock()
 			return a, model, nil
@@ -530,6 +528,28 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 		return nil, "", fail(503, "no_accounts", "no available account or proxy")
 	}
 }
+func (g *gateway) rememberSessionLocked(session, uid string, now time.Time) {
+	const capacity = 8192
+	if _, exists := g.sticky[session]; !exists && len(g.sticky) >= capacity {
+		if now.Sub(g.stickySweepAt) < time.Minute {
+			return
+		}
+		g.stickySweepAt = now
+		var oldest string
+		for key, entry := range g.sticky {
+			if !entry.until.After(now) {
+				delete(g.sticky, key)
+			} else if oldest == "" || entry.until.Before(g.sticky[oldest].until) {
+				oldest = key
+			}
+		}
+		if len(g.sticky) >= capacity {
+			delete(g.sticky, oldest)
+		}
+	}
+	g.sticky[session] = affinity{uid, now.Add(2 * time.Hour)}
+}
+
 func (g *gateway) release(a *account, x *call, p *problem) {
 	if p != nil {
 		g.penalizeModel(a, x.model, p)
@@ -541,8 +561,13 @@ func (g *gateway) release(a *account, x *call, p *problem) {
 	g.signalCapacityLocked()
 	if p == nil {
 		now := time.Now()
-		delete(a.modelCooldowns, modelKey(x.model))
-		a.rateErrCount = 0
+		key := modelKey(x.model)
+		if until := a.modelCooldowns[key]; until != 0 && until <= now.Unix() {
+			delete(a.modelCooldowns, key)
+		}
+		if x.modelStart.After(a.lastModelLimit) {
+			a.rateErrCount = 0
+		}
 		a.lastUsed = now
 		a.calls = append(a.calls, now)
 		if a.Hold == "" && !a.storageError && a.Until <= now.Unix() && a.Failures != 0 {

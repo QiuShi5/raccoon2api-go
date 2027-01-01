@@ -20,6 +20,7 @@ func TestModelRoutingBackoffAndSuccess(t *testing.T) {
 	account := g.accounts["one"]
 	account.recent429 = []time.Time{time.Now().Add(-11 * time.Minute)}
 	g.cfg.Config.Soft, g.cfg.Config.SoftMax = 100, 350
+	started := time.Now()
 	for index, want := range []int64{0, 200, 350} {
 		issue := fail(429, "rate_limit", "busy")
 		g.penalizeModel(account, "OTHER-P", issue)
@@ -28,9 +29,16 @@ func TestModelRoutingBackoffAndSuccess(t *testing.T) {
 		}
 	}
 	account.busy++
-	g.release(account, &call{model: "other"}, nil)
-	if account.lastUsed.IsZero() || account.rateErrCount != 0 || len(account.recent429) != 3 || len(account.modelCooldowns) != 0 || account.RateUntil == 0 {
-		t.Fatal("late success should only clear model state")
+	g.release(account, &call{model: "other", modelStart: started}, nil)
+	if account.lastUsed.IsZero() || account.rateErrCount != 3 || len(account.recent429) != 3 || account.modelCooldowns["other"] != account.RateUntil || account.RateUntil == 0 {
+		t.Fatal("late success cleared newer rate limits")
+	}
+	past := time.Now().Unix() - 1
+	account.Until, account.RateUntil, account.modelCooldowns["other"] = past, past, past
+	account.busy++
+	g.release(account, &call{model: "other", modelStart: time.Now()}, nil)
+	if account.rateErrCount != 0 || len(account.modelCooldowns) != 0 {
+		t.Fatal("fresh success did not reset expired model state")
 	}
 	g.cfg.Config.ModelLimits = map[string]ModelLimit{"other": {CooldownSeconds: 7}}
 	issue := fail(429, "rate_limit", "busy")

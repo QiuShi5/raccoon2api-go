@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -116,7 +117,9 @@ func (g *gateway) recentBills(ctx context.Context, a *account, row obj) *problem
 		if expiry := object(row["earliest_expiry"]); expiry != nil {
 			g.mu.Lock()
 			if g.accounts[a.UID] == a && a.Balance != nil {
-				a.Balance["earliest_expiry"] = expiry
+				next := maps.Clone(a.Balance)
+				next["earliest_expiry"] = expiry
+				a.Balance = next
 			}
 			g.mu.Unlock()
 		}
