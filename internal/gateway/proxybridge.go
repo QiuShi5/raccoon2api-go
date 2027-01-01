@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +29,50 @@ type proxyBridge struct {
 	conns  map[net.Conn]struct{}
 	closed bool
 	srv    *http.Server
+	cancel context.CancelFunc
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (conn *bufferedConn) Read(data []byte) (int, error) {
+	if conn.reader.Buffered() > 0 {
+		return conn.reader.Read(data)
+	}
+	return conn.Conn.Read(data)
+}
+
+func withBufferedBytes(conn net.Conn, reader *bufio.Reader) net.Conn {
+	if reader.Buffered() == 0 {
+		return conn
+	}
+	return &bufferedConn{conn, reader}
+}
+
+func bridgeDestinationAllowed(host, proxyHost string) bool {
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if host == "localhost" {
+		return strings.EqualFold(host, proxyHost)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return publicIP(ip) || ip.IsLoopback() && host == proxyHost
+	}
+	if host == "" || strings.HasSuffix(host, ".localhost") || strings.ContainsAny(host, "[]:%") {
+		return false
+	}
+	for _, part := range strings.Split(host, ".") {
+		if strings.HasPrefix(part, "0x") {
+			part = part[2:]
+			if strings.Trim(part, "0123456789abcdef") != "" {
+				return true
+			}
+		} else if strings.Trim(part, "0123456789") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
@@ -66,12 +111,16 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 		}
 		host, portStr, err := net.SplitHostPort(authority)
 		if err != nil {
-			host = authority
+			host = strings.TrimSuffix(strings.TrimPrefix(authority, "["), "]")
 			portStr = "443"
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 1 || port > 65535 {
 			http.Error(w, "bad port", http.StatusBadRequest)
+			return
+		}
+		if !bridgeDestinationAllowed(host, u.Hostname()) {
+			http.Error(w, "destination forbidden", http.StatusForbidden)
 			return
 		}
 		b.mu.Lock()
@@ -91,13 +140,14 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 			http.Error(w, "Hijacking unsupported", http.StatusInternalServerError)
 			return
 		}
-		client, _, err := hj.Hijack()
+		client, brw, err := hj.Hijack()
 		if err != nil {
 			upstream.Close()
 			return
 		}
 		b.track(upstream)
 		b.track(client)
+		source := withBufferedBytes(client, brw.Reader)
 		_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		defer func() {
 			upstream.Close()
@@ -109,7 +159,7 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 		}()
 		go func() {
 			defer upstream.Close()
-			_, _ = io.Copy(upstream, client)
+			_, _ = io.Copy(upstream, source)
 		}()
 		_, _ = io.Copy(client, upstream)
 	})
@@ -117,6 +167,9 @@ func startProxyBridge(rawProxyURL string) (*proxyBridge, error) {
 	if err != nil {
 		return nil, err
 	}
+	base, cancel := context.WithCancel(context.Background())
+	srv.BaseContext = func(net.Listener) context.Context { return base }
+	b.cancel = cancel
 	b.ln = ln
 	b.srv = srv
 	go func() { _ = srv.Serve(ln) }()
@@ -149,6 +202,9 @@ func (b *proxyBridge) Close() {
 		return
 	}
 	b.closed = true
+	if b.cancel != nil {
+		b.cancel()
+	}
 	for c := range b.conns {
 		_ = c.Close()
 	}
@@ -214,18 +270,18 @@ func dialProxyTunnel(parent context.Context, proxy *url.URL, host string, port i
 			conn.Close()
 			return nil, err
 		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+		reader := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(reader, req)
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		// Close body without reading it (for CONNECT 200 there is none).
-		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			conn.Close()
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("上游代理 CONNECT 返回 %d", resp.StatusCode)
 		}
-		return conn, nil
+		return withBufferedBytes(conn, reader), nil
 	case "socks5", "socks5h":
 		return dialSocks5Tunnel(conn, proxy, host, port)
 	default:
@@ -242,7 +298,7 @@ func dialSocks5Tunnel(conn net.Conn, proxy *url.URL, host string, port int) (net
 		pass, _ = proxy.User.Password()
 	}
 	methods := []byte{0x00}
-	if user != "" {
+	if user != "" || pass != "" {
 		methods = append(methods, 0x02)
 	}
 	if _, err := conn.Write(append([]byte{0x05, byte(len(methods))}, methods...)); err != nil {
@@ -269,7 +325,7 @@ func dialSocks5Tunnel(conn net.Conn, proxy *url.URL, host string, port int) (net
 			conn.Close()
 			return nil, err
 		}
-		if _, err := io.ReadFull(conn, resp); err != nil || resp[1] != 0 {
+		if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x01 || resp[1] != 0 {
 			conn.Close()
 			return nil, errors.New("SOCKS5 用户名密码认证失败")
 		}
@@ -315,6 +371,10 @@ func readSocksReply(conn net.Conn, writeErr error) (net.Conn, error) {
 		conn.Close()
 		return nil, err
 	}
+	if head[0] != 0x05 {
+		conn.Close()
+		return nil, errors.New("SOCKS5 响应版本无效")
+	}
 	if head[1] != 0 {
 		conn.Close()
 		return nil, fmt.Errorf("SOCKS5 连接失败（rep=%d）", head[1])
@@ -332,6 +392,9 @@ func readSocksReply(conn net.Conn, writeErr error) (net.Conn, error) {
 			return nil, err
 		}
 		skip = int(l[0])
+	default:
+		conn.Close()
+		return nil, errors.New("SOCKS5 响应地址类型无效")
 	}
 	buf := make([]byte, skip+2)
 	if _, err := io.ReadFull(conn, buf); err != nil {

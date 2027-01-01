@@ -128,18 +128,21 @@ type candidateScore struct {
 	recent                  int
 }
 
-func (g *gateway) candidatesLocked(session, model string, excluded []string) ([]*account, *problem) {
+func (g *gateway) scoreCandidatesLocked(session, model string, excluded []string, pickedOnly bool) ([]candidateScore, *problem) {
 	now, cfg := time.Now(), g.cfg.Config
 	pref := g.sticky[session]
 	var last *problem
 	var total float64
 	known := 0
-	scores := make([]candidateScore, 0, len(g.accounts))
+	var scores []candidateScore
+	if !pickedOnly {
+		scores = make([]candidateScore, 0, len(g.accounts))
+	}
 	for _, account := range g.accounts {
-		if account.Disabled || slices.Contains(excluded, account.UID) {
+		if account.Disabled || pickedOnly && account.picks <= 0 || slices.Contains(excluded, account.UID) {
 			continue
 		}
-		if _, err := g.clientLocked(account.Slot); err != nil {
+		if !g.slotAvailableLocked(account.Slot) {
 			continue
 		}
 		if issue := account.blocked(now.Unix(), false); issue != nil {
@@ -178,6 +181,23 @@ func (g *gateway) candidatesLocked(session, model string, excluded []string) ([]
 		}
 		score.pickRate = float64(score.account.picks) / weight
 	}
+	return scores, last
+}
+
+func (g *gateway) initialPicksLocked(weight int) int64 {
+	scores, _ := g.scoreCandidatesLocked("", "", nil, true)
+	if len(scores) == 0 {
+		return 0
+	}
+	minimum := scores[0].pickRate
+	for _, score := range scores[1:] {
+		minimum = min(minimum, score.pickRate)
+	}
+	return int64(math.Round(minimum * float64(max(1, weight))))
+}
+
+func (g *gateway) candidatesLocked(session, model string, excluded []string) ([]*account, *problem) {
+	scores, last := g.scoreCandidatesLocked(session, model, excluded, false)
 	slices.SortFunc(scores, func(left, right candidateScore) int {
 		if left.sticky != right.sticky {
 			if left.sticky {

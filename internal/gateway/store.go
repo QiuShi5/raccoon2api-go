@@ -92,7 +92,16 @@ func atomicSave(path string, x any) error {
 	if e != nil {
 		return e
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if dir, err := os.Open(filepath.Dir(path)); err == nil {
+			_ = dir.Sync()
+			_ = dir.Close()
+		}
+	}
+	return nil
 }
 
 type ModelLimit struct {
@@ -384,11 +393,30 @@ type affinity struct {
 	uid   string
 	until time.Time
 }
+
+type stateMutex struct {
+	sync.Mutex
+	afterUnlock []func()
+}
+
+func (mu *stateMutex) Unlock() {
+	pending := mu.afterUnlock
+	mu.afterUnlock = nil
+	mu.Mutex.Unlock()
+	for _, run := range pending {
+		run()
+	}
+}
+
+func (g *gateway) auditAfterUnlock(mu *stateMutex, event obj) {
+	mu.afterUnlock = append(mu.afterUnlock, func() { g.audit(event) })
+}
+
 type gateway struct {
 	responses                                              responseCache
 	community                                              string
 	activity                                               activityWorker
-	budgetMu                                               sync.Mutex // always before mu, serializes the journal and review checkpoints
+	budgetMu                                               stateMutex // always before mu, serializes the journal and review checkpoints
 	queueMu                                                sync.Mutex
 	budgetQueue                                            []*reservation
 	flushing                                               bool
@@ -398,13 +426,13 @@ type gateway struct {
 	currentRisks                                           int
 	auditDiskLines                                         int
 	limits                                                 map[string]*counter
-	auditMu                                                sync.Mutex
+	auditMu                                                sync.RWMutex
 	budgetError, auditError                                bool
 	active, controls                                       int
 	capacityChanged                                        chan struct{}
 	modelUsage                                             map[string]*modelUsage
 	outbound                                               map[*permit]struct{}
-	mu                                                     sync.Mutex
+	mu                                                     stateMutex
 	dir, origin, llm, auth, points, points2, key, password string
 	cfg                                                    Settings
 	accounts                                               map[string]*account
@@ -415,6 +443,7 @@ type gateway struct {
 	sessionUsage                                           map[string]sessionContextUsage
 	sessionFileMu                                          sync.Mutex
 	sticky                                                 map[string]affinity
+	stickySweepAt                                          time.Time
 	oauth                                                  map[string]*login
 	smsSent                                                map[string]time.Time
 	handlers                                               chan struct{}
@@ -543,6 +572,7 @@ func newGateway(dir string) (*gateway, error) {
 			}
 		}
 		g.accounts[a.UID] = &account{UID: a.UID, Account: a, version: 1}
+		rememberRecentUA(a.UA)
 		g.usageIndex.add(g.accounts[a.UID].Account)
 	}
 	g.usageIndex = nil
@@ -584,9 +614,35 @@ func expiry(exp int64, at string) int64 {
 	}
 	return exp
 }
+func (g *gateway) uaInUseLocked(uid, ua string) bool {
+	ua = strings.TrimSpace(ua)
+	if idx := g.usageIndex; idx != nil {
+		return idx.conflicts("ua", strings.ToLower(ua), uid)
+	}
+	for id, acct := range g.accounts {
+		if id != uid && strings.EqualFold(ua, strings.TrimSpace(acct.UA)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *gateway) uniqueUALocked(uid string, generate func() string) (string, error) {
+	for attempt := 0; attempt < 100; attempt++ {
+		if ua := generate(); !g.uaInUseLocked(uid, ua) {
+			return ua, nil
+		}
+	}
+	return "", errors.New("cannot generate unique user_agent")
+}
+
 func (g *gateway) saveLocked(a *account, d Account) error {
 	if isLegacyGatewayUA(d.UA) {
-		d.UA = randomElectronUA()
+		ua, err := g.uniqueUALocked(d.UID, randomElectronUA)
+		if err != nil {
+			return err
+		}
+		d.UA = ua
 	}
 	if d.pending != "" && (d.Refresh == "" || d.pending != digest(d.Refresh)) {
 		d.pending = ""
@@ -602,6 +658,9 @@ func (g *gateway) saveLocked(a *account, d Account) error {
 	a.storageError = false
 	if a.Hold != d.Hold || d.Hold == "" && d.Failures == 0 && d.Reason == "" {
 		a.recoveryAttempts, a.nextRecoveryAt = 0, 0
+	}
+	if a.UA != d.UA {
+		a.version++
 	}
 	a.Account = d
 	return nil
@@ -632,25 +691,27 @@ func (g *gateway) validateAccountLocked(d *Account) error {
 		return errors.New("invalid uid or access_token")
 	}
 	if d.UA == "" || isLegacyGatewayUA(d.UA) {
-		d.UA = randomElectronUA()
+		ua, err := g.uniqueUALocked(d.UID, randomElectronUA)
+		if err != nil {
+			return err
+		}
+		d.UA = ua
+	} else if g.uaInUseLocked(d.UID, d.UA) {
+		return errors.New("user_agent already assigned")
 	}
 	if len(d.UA) > 256 || strings.IndexFunc(d.UA, func(r rune) bool { return r < 32 || r > 126 }) >= 0 || strings.TrimSpace(d.UA) == "" {
 		return errors.New("invalid user_agent")
 	}
-	if idx := g.usageIndex; idx != nil {
-		if runtime.GOOS == "windows" && idx.conflicts("id", strings.ToLower(d.UID), d.UID) {
-			return errors.New("account filename already in use")
-		}
-		if idx.conflicts("ua", strings.ToLower(strings.TrimSpace(d.UA)), d.UID) {
-			return errors.New("user_agent already assigned")
-		}
-	} else {
-		for id, a := range g.accounts {
-			if runtime.GOOS == "windows" && id != d.UID && strings.EqualFold(id, d.UID) {
+	if runtime.GOOS == "windows" {
+		if idx := g.usageIndex; idx != nil {
+			if idx.conflicts("id", strings.ToLower(d.UID), d.UID) {
 				return errors.New("account filename already in use")
 			}
-			if id != d.UID && strings.EqualFold(strings.TrimSpace(d.UA), strings.TrimSpace(a.UA)) {
-				return errors.New("user_agent already assigned")
+		} else {
+			for id := range g.accounts {
+				if id != d.UID && strings.EqualFold(id, d.UID) {
+					return errors.New("account filename already in use")
+				}
 			}
 		}
 	}
@@ -680,7 +741,7 @@ func (g *gateway) putLocked(d Account) error {
 func (g *gateway) commitAccountLocked(d Account) error {
 	a := g.accounts[d.UID]
 	if a == nil {
-		a = &account{UID: d.UID}
+		a = &account{UID: d.UID, picks: g.initialPicksLocked(d.Weight)}
 	}
 	if lock := g.limits[d.UID]; lock != nil && lock.Review != "" {
 		d.Hold = "review"
@@ -688,13 +749,14 @@ func (g *gateway) commitAccountLocked(d Account) error {
 		d.HeldAt = lock.Since
 	}
 	credentialsChanged := a.Access != d.Access || a.Refresh != d.Refresh || a.Office != d.Office
+	version := a.version
 	invalidate := credentialsChanged || a.UA != d.UA || a.Slot != d.Slot
 	restored := a.Hold == "login" && d.Hold == ""
 	if e := g.saveLocked(a, d); e != nil {
 		return e
 	}
 	if restored {
-		g.audit(obj{"event": "recovered", "account": a.UID, "code": "reauthorized"})
+		g.auditAfterUnlock(&g.mu, obj{"event": "recovered", "account": a.UID, "code": "reauthorized"})
 	}
 	if credentialsChanged {
 		a.recoveryAttempts, a.nextRecoveryAt = 0, 0
@@ -702,7 +764,7 @@ func (g *gateway) commitAccountLocked(d Account) error {
 		a.confirmed = ""
 	}
 	if invalidate {
-		a.version++
+		a.version = version + 1
 		a.catalogErr = nil
 		a.catalogFinished = time.Time{}
 		a.models = nil

@@ -64,7 +64,7 @@ func (g *gateway) countLocked(id string, now time.Time) *counter {
 		g.limits[id] = c
 	}
 	day := now.In(beijing).Format(time.DateOnly)
-	if c.Day != day {
+	if day > c.Day {
 		c.Day = day
 		c.Today = 0
 		c.Refresh = 0
@@ -163,9 +163,15 @@ func (a *account) blocked(now int64, creditCheck bool) *problem {
 		return localFailure(403, "login_required", "账号需要重新授权")
 	case a.Hold == "credits" && !creditCheck:
 		return localFailure(402, "credits", "请先确认余额已恢复")
-	case a.RateUntil > now:
+	}
+	return a.cooldownBlock(now)
+}
+
+func (a *account) cooldownBlock(now int64) *problem {
+	if a.RateUntil > now {
 		return rateError("upstream_limit", a.RateUntil-now)
-	case a.Until > now:
+	}
+	if a.Until > now {
 		return localFailure(503, "cooldown", "账号冷却中")
 	}
 	return nil
@@ -262,11 +268,8 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		if g.accounts[a.UID] != a || a.version != rt.version || (!rt.reauth && a.Access != rt.access) || bg && a.TasksOff {
 			return ctx, nil, localFailure(409, "changed", "账号已变更")
 		}
-		if p := a.outboundBlock(ctx, cfg, now.Unix(), kind); p != nil && !(rt.reauth && p.Code == "login_required") {
+		if p := rt.accountBlockLocked(ctx, cfg, now, kind); p != nil {
 			return ctx, nil, p
-		}
-		if a.modelCoolingLocked(rt.model, now) {
-			return ctx, nil, rateError("model_cooldown", a.modelCooldowns[modelKey(rt.model)]-now.Unix())
 		}
 		if a.atCapacity(cfg, control) {
 			return ctx, nil, rateError("account_busy", 1)
@@ -380,8 +383,12 @@ func (g *gateway) compactAuditLocked(maxEntries int) {
 	kept := make([][]byte, 0, min(maxEntries, max(g.auditDiskLines, 64)))
 	for _, name := range []string{path + ".1", path} {
 		f, err := os.Open(name)
-		if err != nil {
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			g.auditError = true
+			return
 		}
 		s := bufio.NewScanner(f)
 		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -393,6 +400,10 @@ func (g *gateway) compactAuditLocked(maxEntries int) {
 			}
 		}
 		f.Close()
+		if s.Err() != nil {
+			g.auditError = true
+			return
+		}
 	}
 	if err := writeJSONLinesAtomic(path, kept); err != nil {
 		g.auditError = true
@@ -419,8 +430,11 @@ func (g *gateway) audit(m obj) {
 			g.auditError = true
 			return
 		}
-		g.risks = g.risks[len(g.risks)-min(g.currentRisks, len(g.risks)):]
+		drop := max(0, len(g.risks)-g.currentRisks)
+		clear(g.risks[:drop])
+		g.risks = g.risks[drop:]
 		g.currentRisks = 0
+		g.auditDiskLines = 0
 	}
 	f, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if e == nil {
@@ -461,7 +475,8 @@ func (g *gateway) trimAuditToLimit() {
 	maxEntries := g.logMaxEntries()
 	g.auditMu.Lock()
 	defer g.auditMu.Unlock()
-	if len(g.risks) > maxEntries || g.auditDiskLines > maxEntries {
+	_, rotatedErr := os.Stat(filepath.Join(g.dir, "audit.jsonl.1"))
+	if len(g.risks) > maxEntries || g.auditDiskLines > maxEntries || !os.IsNotExist(rotatedErr) {
 		g.compactAuditLocked(maxEntries)
 	}
 }
@@ -511,15 +526,14 @@ func (g *gateway) auditRows(onlyEvents bool, limit string) obj {
 		n = 200
 	}
 	n = min(n, maxEntries)
-	g.auditMu.Lock()
+	g.auditMu.RLock()
+	defer g.auditMu.RUnlock()
 	failed := g.auditError
 	if onlyEvents {
 		rows := append([]obj{}, g.risks[max(0, len(g.risks)-n):]...)
-		g.auditMu.Unlock()
 		slices.Reverse(rows)
 		return obj{"ok": true, "rows": rows, "audit_error": failed, "max_entries": maxEntries}
 	}
-	g.auditMu.Unlock()
 	rows := []obj{}
 	path := filepath.Join(g.dir, "audit.jsonl")
 	for _, name := range []string{path + ".1", path} {

@@ -103,6 +103,21 @@ type budgetEntry struct {
 
 const checkpointEvery = 128
 
+func (rt route) accountBlockLocked(ctx context.Context, cfg Config, now time.Time, kind string) *problem {
+	acct := rt.owner
+	issue := acct.outboundBlock(ctx, cfg, now.Unix(), kind)
+	if rt.reauth && issue != nil && issue.Code == "login_required" {
+		issue = acct.cooldownBlock(now.Unix())
+	}
+	if issue != nil {
+		return issue
+	}
+	if acct.modelCoolingLocked(rt.model, now) {
+		return rateError("model_cooldown", acct.modelCooldowns[modelKey(rt.model)]-now.Unix())
+	}
+	return nil
+}
+
 func (g *gateway) commitBudgetBatch(batch []*reservation) {
 	g.budgetMu.Lock()
 	defer g.budgetMu.Unlock()
@@ -146,6 +161,7 @@ func (g *gateway) commitBudgetBatch(batch []*reservation) {
 	defer g.mu.Unlock()
 	g.budgetError = err != nil
 	if err == nil {
+		now := time.Now()
 		// A stop or credential change may have raced the disk sync. A
 		// durable reservation remains charged, but must never go on the wire.
 		for _, r := range batch {
@@ -158,13 +174,18 @@ func (g *gateway) commitBudgetBatch(batch []*reservation) {
 				r.issue = localFailure(503, "outbound_stopped", "所有出站请求已停止")
 			case r.ctx.Err() != nil:
 				r.issue = netProblem(r.ctx.Err())
-			case a != nil && (a.version != r.rt.version || !r.rt.reauth && a.Access != r.rt.access):
+			case a != nil && (g.accounts[a.UID] != a || a.version != r.rt.version || !r.rt.reauth && a.Access != r.rt.access):
 				r.issue = localFailure(409, "changed", "账号已变更")
 			case a != nil && a.Disabled:
 				r.issue = localFailure(503, "disabled", "账号已停用")
 			case r.ticket.background && (!g.cfg.Config.Enabled || a != nil && a.TasksOff):
 				r.issue = localFailure(503, "paused", "后台任务暂停")
-			default:
+			case a != nil:
+				a.active--
+				r.issue = r.rt.accountBlockLocked(r.ctx, g.cfg.Config, now, r.kind)
+				a.active++
+			}
+			if r.issue == nil {
 				continue
 			}
 			r.ticket.dropLocked()
