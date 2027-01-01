@@ -1272,6 +1272,8 @@ async function pollFeihuLiveTick(){
 }
 
 const fmtTime=ts=>ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}):'—'
+const fmtTok=n=>{const v=Number(n)||0;return v>=1e6?(v/1e6).toFixed(2).replace(/\.?0+$/,'')+'M':Math.trunc(v).toLocaleString()}
+const tokTitle=n=>Number(n)>=1e6?Number(n).toLocaleString():''
 const used=(n,limit)=>(n||0)+' / '+(limit||'不限')
 function modelLimitsEditor(cfg,dirty=()=>{}){
  const {card}=cardShell('模型限制','layers','所有账号共享模型额度。别名与实际模型均有限制时，两者都要满足。模型 ID 忽略大小写和末尾的 -p。')
@@ -1875,9 +1877,9 @@ function renderHome(v){
 
  const tokCard=cardShell('Token 与缓存使用统计','activity','基于当前已保存的全部用量日志汇总（最多保留 '+(us.max_entries||cfg.log_max_entries||5000)+' 条）').card
  tokCard.append(
-  kvStatRow('总 Token 使用量',Number(us.total_tokens||0).toLocaleString()),
-  kvStatRow('输入 / 输出 Token',`${Number(us.input_tokens||0).toLocaleString()} / ${Number(us.output_tokens||0).toLocaleString()}`),
-  kvStatRow('缓存命中 Token（命中率）',`${Number(us.cached_tokens||0).toLocaleString()}（${Number(us.cache_hit_rate||0).toFixed(1)}%）`),
+  kvStatRow('总 Token 使用量',fmtTok(us.total_tokens)),
+  kvStatRow('输入 / 输出 Token',`${fmtTok(us.input_tokens)} / ${fmtTok(us.output_tokens)}`),
+  kvStatRow('缓存命中 Token（命中率）',`${fmtTok(us.cached_tokens)}（${Number(us.cache_hit_rate||0).toFixed(1)}%）`),
   kvStatRow('累计统计请求 / 成功率',`${req.toLocaleString()} 次（成功率 ${okRate}）`),
   kvStatRow('失败 / 本地拒绝 / 上游提交',`${fail} / ${us.local_rejections||0} / ${us.upstream_posts||0}`),
   kvStatRow('已存储日志条数',`${us.stored||0} / ${us.max_entries||cfg.log_max_entries||5000}`)
@@ -2135,8 +2137,8 @@ async function render(){
   mg.append(
    metricCard('统计请求数',req,`存储 ${storedCount} / 上限 ${capCount} · 提交 ${sum.upstream_posts??'—'}`,'activity',''),
    metricCard('失败请求数',fail,'失败率 '+(req?(fail*100/req).toFixed(1):'0.0')+'% · 本地拒绝 '+(sum.local_rejections??0),'shield','amber'),
-   metricCard('总 Token 数',Number(sum.total_tokens||0).toLocaleString(),`入 ${Number(sum.input_tokens||0).toLocaleString()} · 出 ${Number(sum.output_tokens||0).toLocaleString()}`,'layers','blue'),
-   metricCard('缓存命中 Token',Number(sum.cached_tokens||0).toLocaleString(),'缓存命中率 '+Number(sum.cache_hit_rate||0).toFixed(1)+'%','zap',''),
+   metricCard('总 Token 数',fmtTok(sum.total_tokens),`入 ${fmtTok(sum.input_tokens)} · 出 ${fmtTok(sum.output_tokens)}`,'layers','blue'),
+   metricCard('缓存命中 Token',fmtTok(sum.cached_tokens),'缓存命中率 '+Number(sum.cache_hit_rate||0).toFixed(1)+'%','zap',''),
    metricCard('平均成功率',req?((100-fail*100/req).toFixed(1))+'%':'100%','按返回状态码统计','check',''),
    metricCard('会话复用率',Number(sum.session_reuse_rate||0).toFixed(1)+'%', '新建 '+(sum.sessions_new??0)+' · 复用 '+(sum.sessions_reused??0), 'activity','blue'),
    metricCard('429 关联',Number(sum.rate_limited||0), '新会话 '+(sum.rate_limited_new_session??0)+' · 复用会话 '+(sum.rate_limited_reused_session??0), 'shield','amber')
@@ -2204,8 +2206,12 @@ async function render(){
     const limited=r.rate_limited?badge('429'+(r.rate_limit_events?(' ×'+r.rate_limit_events):''),'amber'):'—'
     const time=new Date(r.ts*1000),sub=text=>node('span',text,'subline')
     const tok=extractUsageTokens(r)
-    const tokCell=tok.has?[node('span',tok.total.toLocaleString(),'mono strong'),sub('入 '+tok.input.toLocaleString()+' / 出 '+tok.output.toLocaleString())]:'—'
-    const cacheCell=tok.has?(tok.cached>0?[badge(tok.cached.toLocaleString(),'green'),sub('命中率 '+tok.hitRate.toFixed(1)+'%')]:node('span','0','muted mono')):'—'
+    const tokNode=tok.has?node('span',fmtTok(tok.total),'mono strong'):null
+    if(tokNode&&tokTitle(tok.total))tokNode.title=tokTitle(tok.total)
+    const tokCell=tok.has?[tokNode,sub('入 '+fmtTok(tok.input)+' / 出 '+fmtTok(tok.output))]:'—'
+    const cacheBdg=tok.has&&tok.cached>0?badge(fmtTok(tok.cached),'green'):null
+    if(cacheBdg&&tokTitle(tok.cached))cacheBdg.title=tokTitle(tok.cached)
+    const cacheCell=tok.has?(tok.cached>0?[cacheBdg,sub('命中率 '+tok.hitRate.toFixed(1)+'%')]:node('span','0','muted mono')):'—'
     const accountCell=[sub(r.kind||'—'),sub(r.account||'—')]
     if(r.attempts>1)accountCell.push(sub(`换号 ${r.attempts-1} 次`))
     return [[sub(time.toLocaleDateString()),sub(time.toLocaleTimeString())],accountCell,...modelRouteCells(r),
