@@ -37,6 +37,10 @@ func public(a *account, cfg Config) obj {
 	m["can_refresh"] = a.Refresh != "" && a.pending == ""
 	m["refresh_uncertain"] = a.pending != ""
 	m["refresh_uncertain_at"] = a.pendingAt
+	m["recovery_attempts"] = a.recoveryAttempts
+	m["next_recovery_at"] = a.nextRecoveryAt
+	m["last_recovered_at"] = a.lastRecoveredAt
+	m["can_probe_recover"] = a.probeIssue(cfg, time.Now().Unix(), true) == nil
 	m["models"] = len(a.models)
 	now := time.Now()
 	cooldowns := make(map[string]int64)
@@ -629,6 +633,8 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 			row["models"] = len(models)
 		case "keepalive":
 			p = g.token(ctx, a, "")
+		case "probe-recover":
+			p = g.probeRecoverAccount(ctx, a)
 		case "credits", "credits/refresh":
 			row["data"], p = g.balance(ctx, a)
 			if p == nil && action == "credits" {

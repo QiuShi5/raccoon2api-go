@@ -164,6 +164,8 @@ func (a *account) blocked(now int64, creditCheck bool) *problem {
 		return localFailure(503, "account_storage", "账号保存失败，已暂停")
 	case a.Disabled:
 		return localFailure(503, "disabled", "账号已停用")
+	case a.recovery != nil:
+		return localFailure(409, "recovering", "账号正在探测恢复")
 	case a.Hold == "login":
 		return localFailure(403, "login_required", "账号需要重新授权")
 	case a.Hold == "credits" && !creditCheck:
@@ -261,7 +263,7 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		if g.accounts[a.UID] != a || a.version != rt.version || (!rt.reauth && a.Access != rt.access) || bg && a.TasksOff {
 			return ctx, nil, localFailure(409, "changed", "账号已变更")
 		}
-		if p := a.blocked(now.Unix(), ctx.Value(creditCheckKey{}) == true); p != nil && !(rt.reauth && p.Code == "login_required") {
+		if p := a.outboundBlock(ctx, cfg, now.Unix(), kind); p != nil && !(rt.reauth && p.Code == "login_required") {
 			return ctx, nil, p
 		}
 		if a.modelCoolingLocked(rt.model, now) {

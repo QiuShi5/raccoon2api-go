@@ -456,7 +456,7 @@ function accountStatus(x){
  if(x.hold==='review')return badge('待人工确认','red')
  if(x.disabled)return badge('已停用','gray')
  if(x.refresh_uncertain){const b=badge('续期待核实','amber');b.title='上次续期结果未知，请重新授权。';return b}
- if(x.hold==='login')return badge('需重新授权','amber')
+ if(x.hold==='login')return badge(x.can_probe_recover?'登录异常':'需重新授权','amber')
  if(x.hold==='credits')return badge('积分不足','amber')
  if(x.quota_block)return badge(x.quota_block.endsWith('daily')?'今日已达上限':'分钟已达上限','amber')
  if(x.rate_until>now)return badge('限流 '+fmtDur(Math.ceil(x.rate_until-now)),'amber')
@@ -600,6 +600,13 @@ function edit(a){
   else{$('modal').close();await load();if(!x.ok)inspect(name+'结果',x);else notice('已完成：'+name)}
  })
  bar.append(act('测试连通性','test'),act('签到状态','checkin'),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
+ if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
+ if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
+  const info=[`连续探测失败 ${a.recovery_attempts||0} 次`]
+  if(a.next_recovery_at)info.push('下次可探测 '+fmtTime(a.next_recovery_at))
+  if(a.last_recovered_at)info.push('上次恢复 '+fmtTime(a.last_recovered_at))
+  f.append(node('div',info.join(' · '),'muted fs12'))
+ }
  bar.append(btn('导出凭据',()=>exportDialog(a.uid)))
  bar.append(btn('删除账号',async()=>{if(confirm('确认删除账号 '+(a.nickname||a.uid)+'（'+a.uid+'）？此操作不可撤销。'))await change('accounts/delete',{uid:a.uid})},'danger'))
  f.append(bar)
@@ -636,6 +643,7 @@ const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},model_limits:{},model_denied_cooldown_seconds:1800,disabled_models:[],log_max_entries:5000,
  global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,global_hourly_limit:0,
  models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
+ auto_recovery_enabled:true,recovery_interval_seconds:300,credit_probe_interval_seconds:1800,recovery_max_auth_attempts:3,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
  json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
@@ -1345,7 +1353,7 @@ async function renderRisks(v){
   const action=a.hold==='review'?btn('确认恢复',async()=>{
    if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
     await change('accounts/recover',{uid:a.uid,confirm:true})
-  },'sm danger'):a.hold==='credits'?btn('核对余额',()=>change('credits/refresh',{uid:a.uid},true),'sm'):btn('管理',()=>edit(a),'sm')
+  },'sm danger'):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
   return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,action]
  }),'暂无账号'))
  v.append(list)
@@ -1364,7 +1372,7 @@ async function renderRisks(v){
  head.append(riskOps)
  const data=await api(showAudit?'audit':'risks')
  if(tab!=='risks')return
- const labels={review:'待人工确认',limited:'限流',login:'需重新授权',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权'}
+ const labels={review:'待人工确认',limited:'限流',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
  card.append(buildTable(['时间','账号','事件','类型 / 原因','HTTP','耗时'],data.rows.map(r=>[
   fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
  ]),'暂无记录'))
@@ -1387,7 +1395,7 @@ const TAB_DEFS=[
 const initialHash=(location.hash||'').replace(/^#/,'')
 if(TAB_DEFS.some(t=>t.id===initialHash))tab=initialHash
 
-const jobNames={'credits/refresh':'刷新余额',test:'刷新目录',keepalive:'检查续期',checkin:'核对每日积分'}
+const jobNames={'credits/refresh':'刷新余额',test:'刷新目录',keepalive:'检查续期',checkin:'核对每日积分','probe-recover':'探测恢复'}
 const jobLabels={queued:'等待中',running:'执行中',completed:'已完成',failed:'有失败',cancelled:'已取消',cancelling:'取消中'}
 let jobsTimer
 function newJob(uids){
@@ -1414,9 +1422,10 @@ async function renderJobs(v){
  // 1. Scheduled maintenance status table
  const {card:schedCard}=cardShell('定时维护任务总览','clock','修改下方频率保存后立即生效（调度器每 15 秒评估一次，无需重启服务）。')
  const runNow=(action,label)=>btn('立即执行',async()=>{
-  if(!all.length)throw Error('当前没有已启用的账号')
-  await api('jobs/start',{action,uids:all})
-  notice('已提交「'+label+'」批量任务（'+all.length+' 个启用账号）')
+  const uids=action==='probe-recover'?state.accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
+  if(!uids.length)throw Error('当前没有可执行该任务的账号')
+  await api('jobs/start',{action,uids})
+  notice('已提交「'+label+'」批量任务（'+uids.length+' 个账号）')
   await render()
  },'sm')
  const fmtCadence=sec=>sec>=3600?`${sec} 秒 (${Number((sec/3600).toFixed(2))} 小时)`:sec>=60?`${sec} 秒 (${Number((sec/60).toFixed(1))} 分钟)`:`${sec} 秒`
@@ -1456,6 +1465,15 @@ async function renderJobs(v){
    tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
    tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'08:00 后触发':'—'),
    runNow('checkin','核对每日积分')
+  ],
+  [
+   node('span','异常自动恢复','strong'),
+   tasks.recovery?.enabled?badge('自动运行','green'):badge(cfg.auto_recovery_enabled?'已暂停':'未开启','gray'),
+   `每 ${fmtCadence(sch.recovery_interval_seconds||300)} 扫描 · 积分探测间隔 ${fmtCadence(sch.credit_probe_interval_seconds||1800)} 起 · 续期最多 ${sch.recovery_max_auth_attempts||3} 次`,
+   '北京时间 08:05 后优先核对积分；跳过人工审核、续期结果未知和永久拒绝的账号',
+   tasks.recovery?.last_run_at?fmtTime(tasks.recovery.last_run_at):'本次启动尚未触发',
+   tasks.recovery?.next_run_at?fmtTime(tasks.recovery.next_run_at):(tasks.recovery?.enabled?'即将触发':'—'),
+   runNow('probe-recover','探测恢复')
   ]
  ]
  schedCard.append(buildTable(['维护项','运行状态','当前频率 / 策略','触发说明','上次执行','下次预计','操作'],schedRows))
@@ -1467,6 +1485,10 @@ async function renderJobs(v){
  const autoCb=node('input');autoCb.type='checkbox';autoCb.checked=!!cfg.credits_auto_claim
  autoWrap.append(autoCb,document.createTextNode('开启自动检查积分与每日签到（控制「刷新余额」和「核对每日积分」后台定时任务）'))
  cfgCard.append(autoWrap)
+ const recoveryWrap=node('label',null,'inline-check mb10')
+ const recoveryCb=node('input');recoveryCb.type='checkbox';recoveryCb.checked=!!cfg.auto_recovery_enabled
+ recoveryWrap.append(recoveryCb,document.createTextNode('开启异常自动恢复（独立于自动检查积分，探测计入出站配额）'))
+ cfgCard.append(recoveryWrap)
 
  const sgrid=node('div',null,'grid-2')
  const numField=(label,val,min,max,ph)=>{
@@ -1483,6 +1505,9 @@ async function renderJobs(v){
  const fCheckinInt=numField('核对每日积分扫描间隔（秒，15–86400；0 用默认 60）',cfg.checkin_interval_seconds??0,0,86400,'当前生效: '+(sch.checkin_interval_seconds||60))
  const fCheckinRetry=numField('每日积分失败重试间隔（分钟，1–1440；0 用默认 30）',cfg.checkin_retry_minutes??0,0,1440,'当前生效: '+(sch.checkin_retry_minutes||30))
  const fCheckinMax=numField('每日积分单日最多尝试次数（1–20；0 用默认 5）',cfg.checkin_max_attempts??0,0,20,'当前生效: '+(sch.checkin_max_attempts||5))
+ const fRecovery=numField('异常恢复扫描间隔（秒，30–86400；0 用默认 300）',cfg.recovery_interval_seconds??300,0,86400)
+ const fCreditProbe=numField('积分探测初始间隔（秒，60–86400；0 用默认 1800）',cfg.credit_probe_interval_seconds??1800,0,86400)
+ const fAuthAttempts=numField('异常登录最多续期次数（1–10；0 用默认 3）',cfg.recovery_max_auth_attempts??3,0,10)
  cfgCard.append(sgrid)
 
  const checkRange=(inp,name,minNZ,maxV,allowZero)=>{
@@ -1498,6 +1523,10 @@ async function renderJobs(v){
   btn('保存定时配置',async()=>{
    const raccoon={
     credits_auto_claim:autoCb.checked,
+    auto_recovery_enabled:recoveryCb.checked,
+    recovery_interval_seconds:checkRange(fRecovery,'异常恢复扫描间隔',30,86400,true),
+    credit_probe_interval_seconds:checkRange(fCreditProbe,'积分探测初始间隔',60,86400,true),
+    recovery_max_auth_attempts:checkRange(fAuthAttempts,'异常登录最多续期次数',1,10,true),
     credits_interval_seconds:checkRange(fCredits,'刷新余额间隔',60,86400,true),
     models_ttl_seconds:checkRange(fModelsTTL,'模型目录缓存 TTL',1,31536000,false),
     models_refresh_interval_seconds:checkRange(fModelsInt,'刷新目录后台定时',60,86400,true),
@@ -1512,9 +1541,12 @@ async function renderJobs(v){
    notice('定时维护任务配置已保存并立即生效')
   },'primary'),
   btn('恢复默认参数',async()=>{
-   if(!confirm('确认将定时任务间隔恢复为内置默认（不会更改「自动检查积分」开关）？'))return
+   if(!confirm('确认将定时任务参数恢复为内置默认（不会更改任务开关）？'))return
    await api('settings',{raccoon:{
     credits_interval_seconds:0,
+    recovery_interval_seconds:300,
+    credit_probe_interval_seconds:1800,
+    recovery_max_auth_attempts:3,
     models_ttl_seconds:600,
     models_refresh_interval_seconds:0,
     keepalive_interval_seconds:0,

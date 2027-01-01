@@ -134,6 +134,7 @@ func (g *gateway) maintenanceSchedule() obj {
 	creditsInt := g.effectiveCreditsInterval(c)
 	keepaliveInt := g.effectiveKeepaliveInterval(c)
 	checkinInt := g.effectiveCheckinInterval(c)
+	recoveryInt, probeInt, authAttempts := c.recoveryPolicy()
 	active := c.Enabled && !c.Stop
 	nextAt := func(name string, interval int, enabled bool) int64 {
 		if !enabled || interval <= 0 {
@@ -157,7 +158,17 @@ func (g *gateway) maintenanceSchedule() obj {
 		"checkin_interval_custom":         c.CheckinInterval,
 		"checkin_retry_minutes":           int(gap / time.Minute),
 		"checkin_max_attempts":            maxTries,
+		"auto_recovery_enabled":           c.AutoRecoveryEnabled,
+		"recovery_interval_seconds":       recoveryInt,
+		"credit_probe_interval_seconds":   probeInt,
+		"recovery_max_auth_attempts":      authAttempts,
 		"tasks": obj{
+			"recovery": obj{
+				"enabled":          active && c.AutoRecoveryEnabled,
+				"interval_seconds": recoveryInt,
+				"last_run_at":      last["recovery"],
+				"next_run_at":      nextAt("recovery", recoveryInt, active && c.AutoRecoveryEnabled),
+			},
 			"credits": obj{
 				"enabled":          active && c.AutoClaim,
 				"interval_seconds": creditsInt,
@@ -226,18 +237,38 @@ func (g *gateway) markCheckinDoneLocked(uid string, at time.Time) {
 	g.checkinTrack[uid] = st
 }
 
+func (g *gateway) maintenanceDueLocked(job maintenance, now time.Time) bool {
+	acct, cfg := job.account, g.cfg.Config
+	if g.accounts[acct.UID] != acct {
+		return false
+	}
+	if job.name == "recovery" {
+		return acct.probeIssue(cfg, now.Unix(), false) == nil
+	}
+	creditCheck := job.name == "credits" || job.name == "checkin"
+	if !cfg.Enabled || cfg.Stop || acct.TasksOff || acct.busy > 0 || acct.active > 0 || acct.blocked(now.Unix(), creditCheck) != nil {
+		return false
+	}
+	if creditCheck && (!cfg.AutoClaim || acct.pending != "") {
+		return false
+	}
+	return job.name != "checkin" || g.checkinDueLocked(acct.UID, now)
+}
+
 func (g *gateway) maintain(ctx context.Context, job maintenance) {
 	a := job.account
-	if job.name == "checkin" {
+	if job.name == "checkin" || job.name == "recovery" {
 		g.mu.Lock()
-		c := g.cfg.Config
-		due := c.Enabled && !c.Stop && c.AutoClaim && g.accounts[a.UID] == a && g.checkinDueLocked(a.UID, time.Now())
+		due := g.maintenanceDueLocked(job, time.Now())
 		g.mu.Unlock()
 		if !due || ctx.Err() != nil {
 			return
 		}
 		// Stagger accounts to avoid synchronized claim bursts; cancellable on shutdown.
 		delay := time.Duration(3000+rand.IntN(5001)) * time.Millisecond
+		if job.name == "recovery" {
+			delay = time.Duration(150+rand.IntN(351)) * time.Millisecond
+		}
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
@@ -245,15 +276,16 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 			return
 		case <-timer.C:
 		}
+		if job.name == "recovery" {
+			g.recoverAccount(ctx, a, false)
+			return
+		}
 	}
 	g.mu.Lock()
 	c := g.cfg.Config
-	blocked := !c.Enabled || c.Stop || g.accounts[a.UID] != a || a.TasksOff || a.busy > 0 || a.active > 0 || a.blocked(time.Now().Unix(), false) != nil
-	if job.name == "checkin" && !g.checkinDueLocked(a.UID, time.Now()) {
-		blocked = true
-	}
+	due := g.maintenanceDueLocked(job, time.Now())
 	g.mu.Unlock()
-	if blocked || ctx.Err() != nil {
+	if !due || ctx.Err() != nil {
 		return
 	}
 	ctx = context.WithValue(ctx, backgroundKey{}, true)
@@ -266,20 +298,13 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 			_, p = g.catalog(ctx, a, true)
 		}
 	case "credits":
-		if c.AutoClaim {
-			_, p = g.balance(ctx, a)
-		}
+		_, p = g.balance(ctx, a)
 	case "checkin":
-		if c.AutoClaim {
-			started := time.Now()
-			res, issue := g.checkin(ctx, a)
-			status := ""
-			if res != nil {
-				status = str(res["status"])
-			}
-			g.recordAutoCheckin(a.UID, started, status)
-			p = issue
-		}
+		ctx = context.WithValue(ctx, creditCheckKey{}, true)
+		started := time.Now()
+		res, issue := g.checkin(ctx, a)
+		g.recordAutoCheckin(a.UID, started, str(res["status"]))
+		p = issue
 	}
 	g.penalize(a, p)
 }
@@ -305,7 +330,7 @@ func (g *gateway) scheduler(ctx context.Context) {
 		g.mu.Unlock()
 		if c.Enabled && !c.Stop {
 			now := time.Now()
-			for _, name := range []string{"keepalive", "models", "credits", "checkin"} {
+			for _, name := range []string{"keepalive", "models", "credits", "recovery", "checkin"} {
 				var interval int
 				switch name {
 				case "keepalive":
@@ -320,6 +345,11 @@ func (g *gateway) scheduler(ctx context.Context) {
 						continue
 					}
 					interval = g.effectiveCreditsInterval(c)
+				case "recovery":
+					if !c.AutoRecoveryEnabled {
+						continue
+					}
+					interval, _, _ = c.recoveryPolicy()
 				case "checkin":
 					if !c.AutoClaim || now.In(beijing).Hour() < 8 {
 						continue
@@ -331,13 +361,13 @@ func (g *gateway) scheduler(ctx context.Context) {
 					continue
 				}
 				accts := g.all()
-				if name == "checkin" {
+				if name == "checkin" || name == "recovery" {
 					rand.Shuffle(len(accts), func(i, j int) { accts[i], accts[j] = accts[j], accts[i] })
 				}
 				for _, a := range accts {
-					if name == "checkin" {
+					if name == "checkin" || name == "recovery" {
 						g.mu.Lock()
-						due := !a.Disabled && g.checkinDueLocked(a.UID, time.Now())
+						due := g.maintenanceDueLocked(maintenance{a, name}, time.Now())
 						g.mu.Unlock()
 						if !due {
 							continue

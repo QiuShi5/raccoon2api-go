@@ -162,8 +162,12 @@ type Config struct {
 	HookKind               string            `json:"alert_webhook_kind"`
 	Dedup                  int               `json:"alert_dedup_seconds"`
 
-	ModelLimits         map[string]ModelLimit `json:"model_limits,omitempty"`
-	ModelDeniedCooldown int                   `json:"model_denied_cooldown_seconds"`
+	ModelLimits                map[string]ModelLimit `json:"model_limits,omitempty"`
+	ModelDeniedCooldown        int                   `json:"model_denied_cooldown_seconds"`
+	AutoRecoveryEnabled        bool                  `json:"auto_recovery_enabled"`
+	RecoveryIntervalSeconds    int                   `json:"recovery_interval_seconds"`
+	CreditProbeIntervalSeconds int                   `json:"credit_probe_interval_seconds"`
+	RecoveryMaxAuthAttempts    int                   `json:"recovery_max_auth_attempts"`
 }
 type Slot struct {
 	ID      string `json:"id"`
@@ -179,11 +183,15 @@ type Settings struct {
 
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
-		Enabled:             true,
-		FailoverRetries:     1,
-		FailoverMaxRetries:  2,
-		ModelDeniedCooldown: 1800,
-		GlobalConcurrent:    32, ControlReserve: 4,
+		AutoRecoveryEnabled:        true,
+		RecoveryIntervalSeconds:    defaultRecoveryInterval,
+		CreditProbeIntervalSeconds: defaultCreditProbeInterval,
+		RecoveryMaxAuthAttempts:    defaultRecoveryAttempts,
+		Enabled:                    true,
+		FailoverRetries:            1,
+		FailoverMaxRetries:         2,
+		ModelDeniedCooldown:        1800,
+		GlobalConcurrent:           32, ControlReserve: 4,
 		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, LogMaxEntries: 5000, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{}, DisabledModels: []string{},
 	}}
 }
@@ -228,6 +236,9 @@ func (s *Settings) validate() error {
 		return errors.New("log_max_entries must be an integer from 100 to 100000")
 	}
 	if (c.CreditsInterval != 0 && (c.CreditsInterval < 60 || c.CreditsInterval > 86400)) ||
+		(c.RecoveryIntervalSeconds != 0 && (c.RecoveryIntervalSeconds < 30 || c.RecoveryIntervalSeconds > 86400)) ||
+		(c.CreditProbeIntervalSeconds != 0 && (c.CreditProbeIntervalSeconds < 60 || c.CreditProbeIntervalSeconds > 86400)) ||
+		c.RecoveryMaxAuthAttempts < 0 || c.RecoveryMaxAuthAttempts > 10 ||
 		(c.ModelsRefreshInterval != 0 && (c.ModelsRefreshInterval < 60 || c.ModelsRefreshInterval > 86400)) ||
 		(c.KeepaliveInterval != 0 && (c.KeepaliveInterval < 15 || c.KeepaliveInterval > 86400)) ||
 		(c.CheckinInterval != 0 && (c.CheckinInterval < 15 || c.CheckinInterval > 86400)) ||
@@ -330,6 +341,10 @@ type account struct {
 	confirmed                             string // digest of the IAM token confirmed for this session
 	alertAt                               time.Time
 	storageError                          bool
+	recovery                              *recoveryRun
+	recoveryAttempts                      int
+	nextRecoveryAt, lastRecoveredAt       int64
+	lastRecoveryReason                    string
 	imagePending                          float64
 	imageReservations                     int
 	imageVersion                          uint64
@@ -549,6 +564,9 @@ func (g *gateway) saveLocked(a *account, d Account) error {
 		return errors.New("cannot persist account")
 	}
 	a.storageError = false
+	if a.Hold != d.Hold || d.Hold == "" && d.Failures == 0 && d.Reason == "" {
+		a.recoveryAttempts, a.nextRecoveryAt = 0, 0
+	}
 	a.Account = d
 	return nil
 }
@@ -643,6 +661,7 @@ func (g *gateway) commitAccountLocked(d Account) error {
 		g.audit(obj{"event": "recovered", "account": a.UID, "code": "reauthorized"})
 	}
 	if credentialsChanged {
+		a.recoveryAttempts, a.nextRecoveryAt = 0, 0
 		a.refreshed = time.Time{}
 		a.confirmed = ""
 	}

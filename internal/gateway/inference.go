@@ -464,12 +464,16 @@ func (x *call) canFailover(c Config) bool {
 	if !c.Enabled || !c.Failover || len(x.excluded) > x.retryLimit(c) || (x.serviceFailover && !c.Failover5xx) {
 		return false
 	}
+	return !x.responseStarted()
+}
+
+func (x *call) responseStarted() bool {
 	if x.output == nil {
-		return true
+		return false
 	}
 	x.output.mu.Lock()
 	defer x.output.mu.Unlock()
-	return !x.output.sent
+	return x.output.sent
 }
 
 func estimate(m obj) int {
@@ -496,6 +500,20 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, a *account
 		res := g.forward(ctx, w, rt, x, raw, c)
 		if res.sent || res.p == nil || ctx.Err() != nil {
 			return res
+		}
+		if res.p.Code == "200901" && isIAM(rt.access) && !x.responseStarted() {
+			x.imageSubmitted = false
+			if issue := g.reconfirmIAM(ctx, rt); issue != nil {
+				return result{p: issue}
+			}
+			if ctx.Err() != nil || x.responseStarted() {
+				return res
+			}
+			replay := g.forward(ctx, w, rt, x, raw, c)
+			if replay.p != nil && replay.p.Code == "200901" {
+				replay.retry = retryNone
+			}
+			return replay
 		}
 		if !refreshed && res.p.Status == 401 && !res.p.Handled {
 			refreshed = true
