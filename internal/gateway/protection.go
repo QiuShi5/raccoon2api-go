@@ -257,8 +257,14 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		return ctx, nil, localFailure(503, "paused", "后台任务暂停")
 	}
 	if a != nil {
-		if (kind == "activity" || kind == "draw") && (cfg.ActivityUID != a.UID || kind == "draw" && !cfg.AutoDraw) {
+		if kind == "activity" && !cfg.hasActivityUID(a.UID) {
 			return ctx, nil, localFailure(409, "activity_changed", "活动配置已变更")
+		}
+		if kind == "draw" {
+			order, ok := ctx.Value(drawKey{}).(drawRecord)
+			if !ok || order.UID != a.UID || !order.allowed(cfg) {
+				return ctx, nil, localFailure(409, "activity_changed", "活动配置或日期已变更")
+			}
 		}
 		if g.accounts[a.UID] != a || a.version != rt.version || (!rt.reauth && a.Access != rt.access) || bg && a.TasksOff {
 			return ctx, nil, localFailure(409, "changed", "账号已变更")

@@ -200,6 +200,7 @@ func (g *gateway) settings(m obj) error {
 	s.Config.Extra = slices.Clone(s.Config.Extra)
 	s.Config.Aliases = maps.Clone(s.Config.Aliases)
 	s.Config.DisabledModels = slices.Clone(s.Config.DisabledModels)
+	s.Config.ActivityUIDs = slices.Clone(s.Config.ActivityUIDs)
 	s.Slots = nil
 	_, hasConfig := m["raccoon"]
 	_, hasSlots := m["proxy_slots"]
@@ -237,11 +238,16 @@ func (g *gateway) settings(m obj) error {
 			}
 		}
 	}
-	if s.Config.ActivityUID != g.cfg.Config.ActivityUID && object(m["raccoon"])["activity_auto_draw"] != true {
-		s.Config.AutoDraw = false
+	s.Config.ActivityUIDs = normalizeActivityIDs(s.Config.ActivityUIDs)
+	activityIDs := s.Config.activityIDs()
+	if !slices.Equal(activityIDs, g.cfg.Config.activityIDs()) {
+		s.Config.AutoDraw = object(m["raccoon"])["activity_auto_draw"] == true
+		s.Config.ActivityAutoDrawAll = object(m["raccoon"])["activity_auto_draw_all"] == true
 	}
-	if s.Config.ActivityUID != "" && g.accounts[s.Config.ActivityUID] == nil && s.Config.ActivityUID != g.cfg.Config.ActivityUID {
-		return errors.New("unknown activity account")
+	for _, uid := range activityIDs {
+		if g.accounts[uid] == nil && !g.cfg.Config.hasActivityUID(uid) {
+			return errors.New("unknown activity account")
+		}
 	}
 	if e := s.validate(); e != nil {
 		return e
@@ -310,11 +316,15 @@ func (g *gateway) settings(m obj) error {
 	if s.Config.Stop != g.cfg.Config.Stop {
 		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
 	}
+	trimHistory := s.Config.historyDays() < g.cfg.Config.historyDays()
 	g.cfg = s
 	for key, usage := range g.modelUsage {
 		if _, ok := s.Config.ModelLimits[key]; !ok && usage.inflight == 0 {
 			delete(g.modelUsage, key)
 		}
+	}
+	if trimHistory && len(g.checkinDays) > 0 {
+		g.saveCheckinHistoryLocked(time.Now())
 	}
 	g.logMax.Store(int64(s.Config.LogMaxEntries))
 	g.signalCapacityLocked()
@@ -436,7 +446,7 @@ func (g *gateway) change(action string, a *account, m obj) error {
 		if action == "delete-disabled" && !a.Disabled {
 			return errors.New("账号已启用，已跳过删除")
 		}
-		if g.cfg.Config.ActivityUID == a.UID {
+		if g.cfg.Config.hasActivityUID(a.UID) {
 			return errors.New("请先关闭该账号的活动自动检查")
 		}
 		if a.busy > 0 || a.active > 0 {
@@ -502,7 +512,7 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	case "accounts/bind-device":
 		return g.bindDevice(ctx, str(m["uid"]))
 	case "activity/check":
-		return g.checkActivity(ctx, str(m["uid"]))
+		return g.checkActivities(ctx, m)
 	case "activity/resolve":
 		return g.resolveDraw(m)
 	case "jobs/start":
@@ -727,6 +737,8 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, g.feihuPublicState())
 		case "activity":
 			writeJSON(w, 200, g.activityView())
+		case "checkin/history":
+			writeJSON(w, 200, g.checkinHistory())
 		case "jobs":
 			writeJSON(w, 200, g.listJobs())
 		case "usage":

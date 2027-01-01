@@ -43,6 +43,9 @@ func billBeijingDate(raw string) string {
 	return ""
 }
 func granted(items []any, today string) bool {
+	return grantPoints(items, today) > 0
+}
+func grantPoints(items []any, today string) float64 {
 	for _, raw := range items {
 		row := object(raw)
 		kind := str(row["biz_type"])
@@ -50,10 +53,10 @@ func granted(items []any, today string) bool {
 			kind = "daily_grant"
 		}
 		if kind == "daily_grant" && number(row["points"]) > 0 && billBeijingDate(first(row, "created_at", "grant_at")) == today {
-			return true
+			return number(row["points"])
 		}
 	}
-	return false
+	return 0
 }
 func (g *gateway) incomeBills(ctx context.Context, a *account) ([]any, *problem) {
 	m, p := g.control(ctx, a, g.points+"/bills?paging.limit=100&type=income", nil)
@@ -87,12 +90,12 @@ func (g *gateway) incomeBills(ctx context.Context, a *account) ([]any, *problem)
 	}
 	return items, nil
 }
-func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bool, *problem) {
+func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (float64, *problem) {
 	items, p := g.incomeBills(ctx, a)
 	if p != nil {
-		return false, p
+		return 0, p
 	}
-	return granted(items, today), nil
+	return grantPoints(items, today), nil
 }
 
 // Only observe grants and prepare status. Interactive verification stays on the provider's site.
@@ -102,8 +105,8 @@ func (g *gateway) dailyStatus(ctx context.Context, a *account) (string, obj, *pr
 	if p != nil && p.Status != 404 {
 		return "", nil, p
 	}
-	if posted {
-		return "claimed", nil, nil
+	if posted > 0 {
+		return "claimed", obj{"points": posted, "business_date": today}, nil
 	}
 	info, p := g.control(ctx, a, g.origin+"/api/web/office/v3/setting_info", nil)
 	if p != nil && p.Status != 404 {
@@ -146,8 +149,8 @@ func (g *gateway) dailyStatus(ctx context.Context, a *account) (string, obj, *pr
 	if p != nil && p.Status != 404 {
 		return "", nil, p
 	}
-	if posted {
-		return "claimed", m, nil
+	if posted > 0 {
+		return "claimed", obj{"points": posted, "business_date": today}, nil
 	}
 	return "manual_required", m, nil
 }

@@ -173,7 +173,7 @@ func (g *gateway) recoverAccount(ctx context.Context, acct *account, manual bool
 		issue = g.token(ctx, acct, access)
 	}
 	if issue == nil {
-		_, issue = g.balance(ctx, acct)
+		_, issue = g.balanceForce(ctx, acct, true)
 	}
 	g.penalize(acct, issue)
 	g.mu.Lock()

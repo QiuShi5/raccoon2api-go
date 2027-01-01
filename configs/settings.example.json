@@ -24,6 +24,8 @@
     "credits_interval_seconds": 0,
     "balance_cache_ttl_seconds": 300,
     "checkin_interval_seconds": 0,
+    "checkin_daily_time": "",
+    "checkin_history_days": 14,
     "checkin_retry_minutes": 0,
     "checkin_max_attempts": 0,
     "auto_recovery_enabled": true,
@@ -44,7 +46,9 @@
     "context_soft_limit_pct": 80,
     "context_soft_limit_tokens": 0,
     "activity_uid": "",
-    "activity_auto_draw": false
+    "activity_uids": [],
+    "activity_auto_draw": false,
+    "activity_auto_draw_all": false
   },
   "proxy_slots": []
 }

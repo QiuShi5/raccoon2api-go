@@ -30,16 +30,19 @@ func (g *gateway) callback(w http.ResponseWriter, r *http.Request) {
 func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	a.claimMu.Lock()
 	defer a.claimMu.Unlock()
+	started := time.Now()
 	status, m, p := g.dailyStatus(ctx, a)
+	row := checkinAccountSummary{UID: a.UID, Status: status, Points: number(m["points"]), Attempts: 1}
+	if p != nil {
+		row.Error = p.Code
+	}
+	g.recordCheckin(started, row, ctx.Value(backgroundKey{}) == true)
 	if p != nil {
 		return nil, p
 	}
 	if status == "manual_required" {
 		g.alertManualRequired(a)
 	}
-	g.mu.Lock()
-	g.markCheckinDoneIfClaimedLocked(a.UID, status)
-	g.mu.Unlock()
 	balance, p := g.balanceForce(ctx, a, true)
 	if p != nil {
 		return obj{"status": status}, p
@@ -56,12 +59,6 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	return obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}, nil
 }
 
-func (g *gateway) markCheckinDoneIfClaimedLocked(uid, status string) {
-	if status == "claimed" {
-		g.markCheckinDoneLocked(uid, time.Now())
-	}
-}
-
 // One bounded worker prevents sweeps from overlapping each other or accumulating
 // a goroutine per account. Recheck all switches after the job leaves the queue.
 type maintenance struct {
@@ -70,10 +67,39 @@ type maintenance struct {
 }
 
 type checkinRecord struct {
-	day   string
-	tries int
-	last  time.Time
-	done  bool
+	day    string
+	tries  int
+	last   time.Time
+	done   bool
+	status string
+	points float64
+	err    string
+}
+
+func (cfg Config) checkinStart(now time.Time) time.Time {
+	clock := cfg.CheckinDailyTime
+	if clock == "" {
+		clock = "08:00"
+	}
+	start, _ := time.Parse("15:04", clock)
+	year, month, day := now.In(beijing).Date()
+	return time.Date(year, month, day, start.Hour(), start.Minute(), 0, 0, beijing)
+}
+
+func (cfg Config) checkinWindowOpen(now time.Time) bool {
+	return !now.Before(cfg.checkinStart(now))
+}
+
+func (cfg Config) nextCheckinScan(now, last time.Time, interval int) time.Time {
+	start := cfg.checkinStart(now)
+	if last.Before(start) {
+		return start
+	}
+	next := last.Add(seconds(interval))
+	if cfg.checkinStart(next).After(start) {
+		return start.AddDate(0, 0, 1)
+	}
+	return next
 }
 
 func (g *gateway) effectiveCreditsInterval(c Config) int {
@@ -139,6 +165,8 @@ func (g *gateway) maintenanceSchedule() obj {
 	checkinInt := g.effectiveCheckinInterval(c)
 	recoveryInt, probeInt, authAttempts := c.recoveryPolicy()
 	active := c.Enabled && !c.Stop
+	now := time.Now()
+	start := c.checkinStart(now)
 	nextAt := func(name string, interval int, enabled bool) int64 {
 		if !enabled || interval <= 0 {
 			return 0
@@ -147,6 +175,11 @@ func (g *gateway) maintenanceSchedule() obj {
 			return t + int64(interval)
 		}
 		return 0
+	}
+	var checkinNext int64
+	if active && c.AutoClaim {
+		next := c.nextCheckinScan(now, time.Unix(last["checkin"], 0), checkinInt)
+		checkinNext = max(now.Unix(), next.Unix())
 	}
 	return obj{
 		"credits_auto_claim":              c.AutoClaim,
@@ -159,6 +192,8 @@ func (g *gateway) maintenanceSchedule() obj {
 		"keepalive_interval_custom":       c.KeepaliveInterval,
 		"checkin_interval_seconds":        checkinInt,
 		"checkin_interval_custom":         c.CheckinInterval,
+		"checkin_daily_time":              c.CheckinDailyTime,
+		"checkin_history_days":            c.historyDays(),
 		"checkin_retry_minutes":           int(gap / time.Minute),
 		"checkin_max_attempts":            maxTries,
 		"auto_recovery_enabled":           c.AutoRecoveryEnabled,
@@ -197,47 +232,13 @@ func (g *gateway) maintenanceSchedule() obj {
 				"interval_seconds": checkinInt,
 				"retry_minutes":    int(gap / time.Minute),
 				"max_attempts":     maxTries,
-				"start_hour_cst":   8,
+				"start_hour_cst":   start.Hour(),
+				"start_minute_cst": start.Minute(),
 				"last_run_at":      last["checkin"],
-				"next_run_at":      nextAt("checkin", checkinInt, active && c.AutoClaim),
+				"next_run_at":      checkinNext,
 			},
 		},
 	}
-}
-
-func (g *gateway) recordAutoCheckin(uid string, at time.Time, status string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.checkinTrack == nil {
-		g.checkinTrack = map[string]checkinRecord{}
-	}
-	day := at.In(beijing).Format(time.DateOnly)
-	st := g.checkinTrack[uid]
-	if st.day != day {
-		st = checkinRecord{day: day}
-	}
-	st.tries++
-	st.last = at
-	if status == "claimed" {
-		st.done = true
-	}
-	g.checkinTrack[uid] = st
-}
-
-func (g *gateway) markCheckinDoneLocked(uid string, at time.Time) {
-	if g.checkinTrack == nil {
-		g.checkinTrack = map[string]checkinRecord{}
-	}
-	day := at.In(beijing).Format(time.DateOnly)
-	st := g.checkinTrack[uid]
-	if st.day != day {
-		st = checkinRecord{day: day}
-	}
-	st.done = true
-	if st.last.IsZero() {
-		st.last = at
-	}
-	g.checkinTrack[uid] = st
 }
 
 func (g *gateway) maintenanceDueLocked(job maintenance, now time.Time) bool {
@@ -255,7 +256,10 @@ func (g *gateway) maintenanceDueLocked(job maintenance, now time.Time) bool {
 	if creditCheck && (!cfg.AutoClaim || acct.pending != "") {
 		return false
 	}
-	return job.name != "checkin" || g.checkinDueLocked(acct.UID, now)
+	if job.name == "checkin" {
+		return g.checkinDueLocked(acct.UID, now)
+	}
+	return true
 }
 
 func (g *gateway) maintain(ctx context.Context, job maintenance) {
@@ -304,10 +308,7 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 		_, p = g.balance(ctx, a)
 	case "checkin":
 		ctx = context.WithValue(ctx, creditCheckKey{}, true)
-		started := time.Now()
-		res, issue := g.checkin(ctx, a)
-		g.recordAutoCheckin(a.UID, started, str(res["status"]))
-		p = issue
+		_, p = g.checkin(ctx, a)
 	}
 	g.penalize(a, p)
 }
@@ -354,13 +355,11 @@ func (g *gateway) scheduler(ctx context.Context) {
 					}
 					interval, _, _ = c.recoveryPolicy()
 				case "checkin":
-					if !c.AutoClaim || now.In(beijing).Hour() < 8 {
+					if !c.AutoClaim || now.Before(c.nextCheckinScan(now, lastRun[name], g.effectiveCheckinInterval(c))) {
 						continue
 					}
-					// Scan cadence; per-account retry spacing is governed by checkinPolicyLocked.
-					interval = g.effectiveCheckinInterval(c)
 				}
-				if !lastRun[name].IsZero() && now.Sub(lastRun[name]) < seconds(interval) {
+				if name != "checkin" && now.Sub(lastRun[name]) < seconds(interval) {
 					continue
 				}
 				accts := g.all()

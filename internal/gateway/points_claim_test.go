@@ -46,9 +46,9 @@ func TestGrantPostedV1ForbiddenFallsBackToV2PagingLimit(t *testing.T) {
 		}
 		t.Fatalf("unexpected upstream request: %s", r.URL.Path)
 	})
-	ok, p := g.grantPosted(context.Background(), g.accounts["one"], today)
-	if p != nil || !ok {
-		t.Fatalf("grantPosted = %v, %v", ok, p)
+	points, p := g.grantPosted(context.Background(), g.accounts["one"], today)
+	if p != nil || points != 5 {
+		t.Fatalf("grantPosted = %v, %v", points, p)
 	}
 }
 
