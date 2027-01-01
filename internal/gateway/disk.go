@@ -97,7 +97,7 @@ func checkSettingsKeys(m obj) error {
 			return fmt.Errorf("raccoon must be an object")
 		}
 		for k, val := range object(v) {
-			if val == nil && k != "chat_extra_fields" && k != "model_aliases" && k != "disabled_models" {
+			if val == nil && k != "chat_extra_fields" && k != "model_aliases" && k != "disabled_models" && k != "activity_uids" {
 				return fmt.Errorf("raccoon.%s must not be null", k)
 			}
 		}

@@ -150,6 +150,9 @@ td.wrap{white-space:normal;word-break:break-word}
 .field input,.field select,.field textarea{display:block;width:100%;margin-top:6px;color:var(--text);font-weight:400}
 .field textarea{min-height:120px}
 label.inline-check{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--text);margin:0;cursor:pointer}
+.activity-accounts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px;max-height:220px;overflow:auto;padding:14px;background:var(--surface-2);border-radius:9px;margin-bottom:16px}
+.activity-accounts input{flex-shrink:0}
+.account-label{overflow-wrap:anywhere}
 
 dialog{border:1px solid var(--border);border-radius:16px;padding:0;width:min(720px,94vw);max-height:88vh;box-shadow:var(--shadow-lg);color:var(--text);overflow:hidden}
 dialog::backdrop{background:rgba(12,30,38,.45);backdrop-filter:blur(2px)}
@@ -606,7 +609,7 @@ function slot(i){
 const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},disabled_models:[],log_max_entries:5000,
  global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,global_hourly_limit:0,
- models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
+ models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_daily_time:'',checkin_history_days:14,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
  json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
@@ -1288,13 +1291,34 @@ function newJob(uids){
   if(tab==='jobs')await render();else await switchTab('jobs')
  },'primary'))
 }
+function accountLabel(account){
+ const label=node('div',account.nickname||account.uid,'account-label')
+ if(account.nickname&&account.nickname!==account.uid)label.append(node('div',account.uid,'muted mono fs12'))
+ return label
+}
+function checkinHistoryCard(history){
+ const {card}=cardShell('每日签到历史','clock',`${history.today} · 北京时间 ${history.daily_time||'08:00'} 起自动核对。尝试次数包含手动核对，只有自动核对计入重试上限。`)
+ const labels={claimed:['已领取','green'],manual_required:['待手动领取','amber'],failed:['失败','red']}
+ const rows=history.accounts.map(row=>[
+  accountLabel(row),badge(...(labels[row.status]||['待核对','gray'])),row.attempts,row.attempts?row.points:'—',fmtTime(row.updated_at),row.error||'—'
+ ])
+ card.append(buildTable(['今日账号','状态','尝试次数','积分','更新时间','错误'],rows,'暂无账号。'))
+ const days=history.days.map(day=>{
+  const count=status=>day.accounts.filter(row=>row.status===status).length
+  const claimed=count('claimed'),manual=count('manual_required'),failed=count('failed')
+  const points=day.accounts.reduce((sum,row)=>sum+(row.status==='claimed'?row.points:0),0)
+  return [day.date,day.accounts.length,claimed,manual,day.accounts.length-claimed-manual-failed,failed,Number(points.toFixed(2))]
+ })
+ card.append(node('div','近日报表','strong mt16 mb10'),buildTable(['北京日期','核对账号','已领取','待手动领取','待核对','失败','已领取积分'],days,'尚无签到记录。'))
+ return card
+}
 async function renderJobs(v){
  const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
  v.append(pageHeader('任务中心','查看和修改后台定时维护频率，或在账号池勾选账号提交批量任务。手动任务按顺序执行，保留本次启动以来最近 32 条记录。',[
   btn('刷新',()=>render().catch(handle),'sm'),btn('为全部启用账号建任务',()=>newJob(all),'primary')
  ]))
 
- const firstData=await api('jobs')
+ const [firstData,history]=await Promise.all([api('jobs'),api('checkin/history')])
  if(tab!=='jobs')return
  const sch=firstData.schedule||{},tasks=sch.tasks||{},cfg=state.raccoon||{}
 
@@ -1338,10 +1362,10 @@ async function renderJobs(v){
   [
    node('span','核对每日积分','strong'),
    tasks.checkin?.enabled?badge('自动运行','green'):badge(cfg.credits_auto_claim?'已暂停':'未开启','gray'),
-   `08:00 后每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
+   `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
    '需开启「自动检查积分」，单账号当日确认后停止',
    tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
-   tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'08:00 后触发':'—'),
+   tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'即将触发':'—'),
    runNow('checkin','核对每日积分')
   ]
  ]
@@ -1370,6 +1394,9 @@ async function renderJobs(v){
  const fCheckinInt=numField('核对每日积分扫描间隔（秒，15–86400；0 用默认 60）',cfg.checkin_interval_seconds??0,0,86400,'当前生效: '+(sch.checkin_interval_seconds||60))
  const fCheckinRetry=numField('每日积分失败重试间隔（分钟，1–1440；0 用默认 30）',cfg.checkin_retry_minutes??0,0,1440,'当前生效: '+(sch.checkin_retry_minutes||30))
  const fCheckinMax=numField('每日积分单日最多尝试次数（1–20；0 用默认 5）',cfg.checkin_max_attempts??0,0,20,'当前生效: '+(sch.checkin_max_attempts||5))
+ const fDailyTime=field(sgrid,'每日签到开始时间（HH:MM 北京时间，留空默认 08:00）',cfg.checkin_daily_time||'')
+ fDailyTime.type='time';fDailyTime.step=60
+ const fHistoryDays=numField('签到历史保留天数（1–90；0 用默认 14）',cfg.checkin_history_days??14,0,90)
  cfgCard.append(sgrid)
 
  const checkRange=(inp,name,minNZ,maxV,allowZero)=>{
@@ -1383,6 +1410,7 @@ async function renderJobs(v){
  const sbar=node('div',null,'bar')
  sbar.append(
   btn('保存定时配置',async()=>{
+   if(!fDailyTime.reportValidity())return
    const raccoon={
     credits_auto_claim:autoCb.checked,
     credits_interval_seconds:checkRange(fCredits,'刷新余额间隔',60,86400,true),
@@ -1391,6 +1419,8 @@ async function renderJobs(v){
     keepalive_interval_seconds:checkRange(fKeepaliveInt,'检查续期扫描间隔',15,86400,true),
     refresh_skew_seconds:checkRange(fSkew,'令牌提前刷新窗口',0,31536000,true),
     checkin_interval_seconds:checkRange(fCheckinInt,'核对每日积分扫描间隔',15,86400,true),
+    checkin_daily_time:fDailyTime.value,
+    checkin_history_days:checkRange(fHistoryDays,'签到历史保留天数',1,90,true),
     checkin_retry_minutes:checkRange(fCheckinRetry,'每日积分失败重试间隔',1,1440,true),
     checkin_max_attempts:checkRange(fCheckinMax,'每日积分单日最多尝试次数',1,20,true)
    }
@@ -1407,6 +1437,8 @@ async function renderJobs(v){
     keepalive_interval_seconds:0,
     refresh_skew_seconds:300,
     checkin_interval_seconds:0,
+    checkin_daily_time:'',
+    checkin_history_days:14,
     checkin_retry_minutes:0,
     checkin_max_attempts:0
    }})
@@ -1415,7 +1447,9 @@ async function renderJobs(v){
   },'sm')
  )
  cfgCard.append(sbar)
- v.append(cfgCard)
+ const historyHost=node('div')
+ historyHost.append(checkinHistoryCard(history))
+ v.append(cfgCard,historyHost)
 
  // 3. Manual / batch job queue history
  const {card}=cardShell('最近手动 / 批量任务','activity'),host=node('div')
@@ -1435,52 +1469,88 @@ async function renderJobs(v){
   const data=await api('jobs')
   if(tab!=='jobs'||!host.isConnected)return
   paintJobs(data)
+  if(!data.jobs.some(job=>!job.finished_at))historyHost.replaceChildren(checkinHistoryCard(await api('checkin/history')))
  }
  paintJobs(firstData)
 }
 async function renderActivity(v){
  const x=await api('activity');if(tab!=='activity')return
- const d=x.draw,last=x.last||{}
  v.append(pageHeader('社区活动','2026 冬季活动 · 北京时间 08:00 后每 30 分钟核对一次。仅选择你有权使用并已完成活动授权的账号。',[btn('刷新状态',render)]))
  const {card}=cardShell('签到与抽奖','bell','参加活动、同意规则和发送当日案例需要本人在官方桌面端完成。网关会复核签到，未确认时不会抽奖。')
- const uid=field(card,'自动检查账号','','select')
- uid.append(new Option('关闭活动自动化',''))
- for(const a of state.accounts)uid.append(new Option((a.nickname||a.uid)+' · '+a.uid,a.uid))
- uid.value=x.uid
- const label=node('label',null,'bar mb10'),draw=node('input')
- label.style.flexWrap='nowrap';draw.style.flexShrink='0'
- draw.type='checkbox';draw.checked=x.auto_draw;draw.disabled=!uid.value
- uid.onchange=()=>{draw.checked=false;draw.disabled=!uid.value}
- label.append(draw,node('span','签到已确认且有剩余次数时，每天自动使用一次抽奖机会'))
- const ops=node('div',null,'bar')
+ const chosen=new Set(x.uids),choices=node('div',null,'activity-accounts'),count=node('div',null,'strong mb10')
+ const options=node('div',null,'bar'),ops=node('div',null,'bar mt16')
+ const toggle=(parent,text,checked)=>{
+  const label=node('label',null,'inline-check'),input=node('input')
+  input.type='checkbox';input.checked=checked;label.append(input,text);parent.append(label)
+  return input
+ }
+ const draw=toggle(options,'签到确认后自动抽奖',x.auto_draw)
+ const drain=toggle(options,'自动用完当日全部抽奖次数',x.auto_draw_all)
+ const sync=()=>{
+  count.textContent=`自动检查账号 · 已选 ${chosen.size} 个`
+  draw.disabled=!chosen.size;drain.disabled=!draw.checked
+  if(!draw.checked)drain.checked=false
+ }
+ draw.onchange=sync
+ for(const account of state.accounts){
+  const box=toggle(choices,accountLabel(account),chosen.has(account.uid))
+  box.onchange=()=>{
+   if(box.checked)chosen.add(account.uid);else chosen.delete(account.uid)
+   draw.checked=false;sync()
+  }
+ }
+ if(!state.accounts.length)choices.append(node('span','请先在账号池添加账号。','muted'))
+ sync()
+ const verifySaved=()=>{
+  if(x.uids.length!==chosen.size||x.uids.some(uid=>!chosen.has(uid))||draw.checked!==x.auto_draw||drain.checked!==(x.auto_draw&&x.auto_draw_all))throw Error('请先保存活动设置')
+ }
+ const check=async input=>{
+  verifySaved()
+  try{
+   const result=await api('activity/check',input)
+   if(!result.ok)inspect('活动核对结果',result)
+  }finally{await render()}
+ }
  ops.append(btn('保存活动设置',async()=>{
-  if(draw.checked&&!confirm('确认授权 '+uid.value+' 使用现有抽奖机会？开启后手动核对和定时检查都可能执行抽奖。'))return
-  await api('settings',{raccoon:{activity_uid:uid.value,activity_auto_draw:draw.checked}})
+  const uids=[...chosen]
+  const policy=drain.checked?'用完现有抽奖次数（每账号每天最多 10 次）':'每账号每天抽奖一次'
+  if(draw.checked&&!confirm(`确认授权 ${uids.join('、')} ${policy}？手动核对和定时检查都可能消耗抽奖机会。`))return
+  await api('settings',{raccoon:{activity_uid:uids[0]||'',activity_uids:uids.slice(1),activity_auto_draw:draw.checked,activity_auto_draw_all:drain.checked}})
   await load();notice('活动设置已保存')
  },'primary'))
- if(x.uid)ops.append(btn(x.auto_draw?'核对并按设置抽奖':'立即核对签到',async()=>{
-  if(uid.value!==x.uid||draw.checked!==x.auto_draw)throw Error('请先保存活动设置')
-  try{await api('activity/check',{uid:x.uid})}finally{await render()}
- }))
+ if(x.uids.length)ops.append(btn(x.auto_draw?'全部核对并按设置抽奖':'全部核对签到',()=>check({all:true})))
  if(!state.raccoon.outbound_stopped){
   const link=node('a','前往官方活动页','btn');link.href=x.page;link.rel='noopener noreferrer';link.target='_blank';ops.append(link)
  }
- card.append(label,ops);v.append(card)
- if(!x.uid)return
- const status=cardShell('最近核对 · '+x.uid,'activity').card
- const labels={manual_required:'请在官方客户端完成签到',checked:'已签到',inactive:'当日不在活动日历中'}
- if(last.error||x.draw_error)status.append(node('div',x.draw_error||('检查失败 · '+last.error),'caution mb10'))
- status.append(buildTable(['核对时间','当日状态','累计签到','剩余次数','坚果余额'],last.day?[[new Date(last.checked_at*1000).toLocaleString(),labels[last.status]||'未确认',last.days,last.draw_count,last.nuts]]:[],'尚未核对。'))
- if(d){
-  const row=node('div',null,'bar')
-  row.append(node('strong',d.day+' · '+({pending:'抽奖结果待核实',reviewed:'已人工核对',confirmed:'已抽奖'}[d.state])),node('span',d.prize||''),node('span',d.request_id,'mono fs12'))
-  if(d.state==='pending')row.append(btn('已核对官方记录',async()=>{
-   if(!confirm('确认已在官方页面核实本次抽奖？本日不会再次抽奖。'))return
-   await api('activity/resolve',{uid:x.uid,request_id:d.request_id,confirm:true});await render()
-  },'sm'))
-  status.append(row)
- }
+ card.append(count,choices,options,node('div','默认每账号每天最多抽 1 次；开启全部抽奖后最多 10 次。只使用已有次数，不购买。取消所有勾选并保存可关闭活动检查。','muted fs12 mt10'),ops)
+ v.append(card)
+ const status=cardShell('账号核对状态','activity',`北京日期 ${x.today} · 抽奖结果不明时，该账号停止抽奖，需核实官方记录后手动确认。`).card
+ const labels={manual_required:['需在客户端签到','amber'],checked:['已签到','green'],inactive:['非活动日','gray']}
+ const rows=x.accounts.map(account=>{
+  const {uid,draw:order}=account,last=account.last||{},today=last.day===x.today
+  const stateCell=node('div'),actions=node('div',null,'row-actions')
+  stateCell.append(badge(...(today&&labels[last.status]||['待核对','gray'])))
+  if(last.error||account.draw_error)stateCell.append(node('div',account.draw_error||last.error,'fs12 mt10'))
+  actions.append(btn(x.auto_draw?'核对并按设置抽奖':'核对',()=>check({uid}),'sm'))
+  if(order?.state==='pending'){
+   stateCell.append(node('div','抽奖待核实 · '+order.day,'strong mt10'),node('div',order.request_id,'mono account-label'))
+   actions.append(btn('已核实',async()=>{
+    verifySaved()
+    if(!confirm(`请先核实官方抽奖记录。\n账号：${uid}\n日期：${order.day}\n请求号：${order.request_id}\n确认已核实？该抽奖日期不会再次抽奖。`))return
+    await api('activity/resolve',{uid,request_id:order.request_id,confirm:true});await render()
+   },'sm'))
+  }
+  return [accountLabel(account),fmtTime(last.checked_at),stateCell,last.days,last.draw_count,last.nuts,actions]
+ })
+ status.append(buildTable(['账号','核对时间','当日状态','累计签到','剩余次数','坚果余额','操作'],rows,'选择并保存活动账号后即可核对。'))
  v.append(status)
+ const prizes=cardShell('中奖历史','layers','保留最近 200 条记录。').card
+ if(x.prizes_error)prizes.append(node('div',x.prizes_error,'caution mb10'))
+ const names=new Map(state.accounts.map(account=>[account.uid,account]))
+ prizes.append(buildTable(['北京日期','时间','账号','奖品','状态','请求号'],x.prizes.map(order=>[
+  order.day,fmtTime(order.at),accountLabel(names.get(order.uid)||order),order.prize||'—',order.state==='reviewed'?'已人工核实':'已确认',node('span',order.request_id,'mono account-label')
+ ]),'暂无中奖记录。'))
+ v.append(prizes)
 }
 function balanceText(x){
  if(creditPending.has(x.uid))return badge('查询中…','amber')

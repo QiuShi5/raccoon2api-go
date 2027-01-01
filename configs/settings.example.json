@@ -21,6 +21,8 @@
     "keepalive_interval_seconds": 0,
     "credits_interval_seconds": 0,
     "checkin_interval_seconds": 0,
+    "checkin_daily_time": "",
+    "checkin_history_days": 14,
     "checkin_retry_minutes": 0,
     "checkin_max_attempts": 0,
     "timeout_seconds": 30,
@@ -36,7 +38,9 @@
     "context_soft_limit_pct": 80,
     "context_soft_limit_tokens": 0,
     "activity_uid": "",
-    "activity_auto_draw": false
+    "activity_uids": [],
+    "activity_auto_draw": false,
+    "activity_auto_draw_all": false
   },
   "proxy_slots": []
 }

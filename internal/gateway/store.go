@@ -97,7 +97,9 @@ func atomicSave(path string, x any) error {
 
 type Config struct {
 	ActivityUID            string            `json:"activity_uid"`
+	ActivityUIDs           []string          `json:"activity_uids"`
 	AutoDraw               bool              `json:"activity_auto_draw"`
+	ActivityAutoDrawAll    bool              `json:"activity_auto_draw_all"`
 	GlobalRPM              int               `json:"global_rpm"`
 	GlobalHourly           int               `json:"global_hourly_limit"`
 	GlobalDaily            int               `json:"global_daily_limit"`
@@ -121,6 +123,8 @@ type Config struct {
 	KeepaliveInterval      int               `json:"keepalive_interval_seconds"`
 	CreditsInterval        int               `json:"credits_interval_seconds"`
 	CheckinInterval        int               `json:"checkin_interval_seconds"`
+	CheckinDailyTime       string            `json:"checkin_daily_time"`
+	CheckinHistoryDays     int               `json:"checkin_history_days"`
 	CheckinRetryMinutes    int               `json:"checkin_retry_minutes"`
 	CheckinMaxAttempts     int               `json:"checkin_max_attempts"`
 	Timeout                int               `json:"timeout_seconds"`
@@ -169,16 +173,31 @@ type Settings struct {
 
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
-		Enabled:          true,
-		FailoverRetries:  1,
-		GlobalConcurrent: 32, ControlReserve: 4,
+		Enabled:            true,
+		CheckinHistoryDays: 14,
+		ActivityUIDs:       []string{},
+		FailoverRetries:    1,
+		GlobalConcurrent:   32, ControlReserve: 4,
 		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, LogMaxEntries: 5000, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{}, DisabledModels: []string{},
 	}}
 }
 func (s Settings) validate() error {
 	c := s.Config
-	if c.ActivityUID != "" && !validID.MatchString(c.ActivityUID) || c.AutoDraw && c.ActivityUID == "" {
+	if c.ActivityUID != "" && !validID.MatchString(c.ActivityUID) || c.AutoDraw && len(c.activityIDs()) == 0 {
 		return errors.New("请选择有效的活动账号")
+	}
+	for _, uid := range c.ActivityUIDs {
+		if !validID.MatchString(uid) {
+			return errors.New("invalid activity_uids")
+		}
+	}
+	if c.CheckinDailyTime != "" {
+		if _, err := time.Parse("15:04", c.CheckinDailyTime); err != nil || len(c.CheckinDailyTime) != 5 {
+			return errors.New("checkin_daily_time must be HH:MM (00:00–23:59)")
+		}
+	}
+	if c.CheckinHistoryDays < 0 || c.CheckinHistoryDays > 90 {
+		return errors.New("checkin_history_days must be 0 or 1–90")
 	}
 	if min(c.GlobalHourly, c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
 		return errors.New("request limits must be non-negative integers")
@@ -354,6 +373,8 @@ type gateway struct {
 	convOnce                                               sync.Once
 	convs                                                  *convTracker
 	checkinTrack                                           map[string]checkinRecord
+	checkinWriter                                          sync.Mutex
+	checkinDays                                            []checkinDaySummary
 	maintLast                                              map[string]time.Time
 }
 
@@ -411,6 +432,7 @@ func newGateway(dir string) (*gateway, error) {
 	if n, e := strconv.Atoi(os.Getenv("RACCOON_CHAT_DEADLINE_SECONDS")); e == nil {
 		g.cfg.Config.Deadline = n
 	}
+	g.cfg.Config.ActivityUIDs = normalizeActivityIDs(g.cfg.Config.ActivityUIDs)
 	if e := g.cfg.validate(); e != nil {
 		return nil, e
 	}
@@ -466,6 +488,7 @@ func newGateway(dir string) (*gateway, error) {
 	}
 	g.usageIndex = nil
 	g.loadRiskHistory()
+	g.loadCheckinHistory()
 	g.loadUsage()
 	g.loadSessions()
 	g.loadAdminSessions()

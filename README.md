@@ -401,12 +401,13 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 ### 后台维护与告警
 
 - 后台任务（续期 keepalive、积分刷新 credits、每日积分检查 checkin）共用一个容量 `16` 的有界队列，由单个 worker 串行执行，且跳过正忙、冷却、停用或已关闭任务（`tasks_disabled`）的账号。
-- 默认间隔：续期 `1800` 秒（同时受 `min(refresh_skew_seconds, 300)` 约束）、积分 `3600` 秒、自动签到候选扫描 `60` 秒（仅在北京时间 `08:00` 后扫描）。均可由环境变量覆盖。
+- 默认间隔：续期 `1800` 秒（同时受 `min(refresh_skew_seconds, 300)` 约束）、积分 `3600` 秒、自动签到候选扫描 `60` 秒。扫描默认从北京时间 `08:00` 开始，可在「任务中心」用 `checkin_daily_time` 调整开始时间，例如 `08:05`。手动核对不受此限制。
 - 令牌续期提前量 `refresh_skew_seconds` 默认 `300` 秒（有效窗口上限也是 `300` 秒），成功刷新后 `1` 分钟内复用有效凭据。IAM 令牌在续期后或首次使用前会做一次来源与有效期校验（`/iam/confirm`）。
 - 在提交刷新令牌之前，网关先在账号文件中保存该令牌的摘要与时间。遇到网络中断、不完整响应或进程中断，`refresh_uncertain` 会提示需要重新授权。重启后不会自动重复提交同一枚结果未知的令牌。旧访问令牌尚未过期且未遭明确拒绝时可继续使用。重新授权取得新的刷新令牌后解除标记。导入和刷新时检查明确的身份冲突，JWT 声明仅用于排除冲突。
 - `credits_auto_claim` **默认关闭**。开启后按账号做当日幂等签到，不再让所有账号每 6 小时整批重跑：
   - 先查 `type=income` 流水确认今日 `daily_grant` 已到账（按 `created_at` 日期判定）；已到账的账号当天标记 `done` 直接跳过，不再调 `daily-claim/prepare` 或刷余额。面板手动「签到」确认到账同样会记入当日完成状态。
-  - 未到账、需人工验证或查询失败的账号按重试间隔补试（默认 `30` 分钟，`RACCOON_CHECKIN_RETRY_MINUTES` 覆盖），每日自动尝试次数封顶（默认 `5` 次含首次，`RACCOON_CHECKIN_MAX_ATTEMPTS` 覆盖，范围 `1–20`）；达上限后当天不再自动打扰，次日自动重置计数（此状态驻留内存，重启后首轮会重新查一次流水核实是否已到账）。
+  - 未到账、需人工验证或查询失败的账号按重试间隔补试（默认 `30` 分钟，`RACCOON_CHECKIN_RETRY_MINUTES` 覆盖），每日自动尝试次数封顶（默认 `5` 次含首次，`RACCOON_CHECKIN_MAX_ATTEMPTS` 覆盖，范围 `1–20`）。重启保留当日完成状态和重试进度，次日按北京时间重置。
+  - 「任务中心」或 `GET /admin/checkin/history` 可查看今日各账号及最近 `checkin_history_days` 天的签到记录。历史中的尝试次数包含手动核对，手动核对不消耗自动重试额度。缩短保留天数会清理旧记录。
   - 批量签到前打乱账号顺序，且每个自动签到任务之间带 `3–8` 秒随机延时（可被停机取消中断），避免整池同一秒触发领取请求。需要人工滑块时只返回官方页面链接，不在服务端自动点击。
 - 限制/风控类事件可配置 Webhook 告警：`alert_webhook_url` + `alert_webhook_kind`（`json` / `feishu` / `wecom`），告警默认 `alert_dedup_seconds = 1800` 秒内按账号去重。Webhook 请求同样计入全局预算并受「停止全部出站」约束，但不使用账号绑定的代理池（使用独立 HTTP 客户端，10 秒超时，禁止跳转）。面板设置页把地址显示为 `***`，在面板勾选清除或接口显式置空可删除 Webhook。
 - `usage.jsonl` 记录每次推理的元数据与用量（模型、账号、耗时、状态、token 用量），达到 `32 MiB` 轮转为 `usage.jsonl.1`。统计 `total_tokens` 优先于输入+输出分项，不会重复累加。通过鉴权的推理请求在解析失败、暂停、并发拒绝时也会留下记录，本地 `count_tokens` 不计入推理。`X-Request-ID` 关联用量与出站审计。`http_status` 是客户端响应状态，`status` 表示最终处理结果，`upstream_status`、`upstream_posts` 记录最后一次推理响应状态和已写出或已获响应的推理请求数。统计项 `local_rejections` 单列未出站的本地拒绝，`outbound_count` 包含目录、续期等控制请求。会话日志还记录脱敏 `session_tag`、来源、复用状态和 429 关联情况，面板汇总会话新建数、复用率及关联的限流次数。查询从内存读取最近 2000 条，重启时从两份日志尾部恢复。
@@ -420,11 +421,12 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 ### 社区活动
 
-「社区活动」对应 `2026-winter`。活动签到与每日积分领取是两个流程。默认不选择账号、不发起活动请求、不抽奖。选择一个已授权账号并保存后，网关在北京时间 08:00 至当日结束期间每 30 分钟核对一次。账号停用、后台任务关闭、网关暂停或停止出站时不自动执行。
+「社区活动」对应 `2026-winter`。活动签到与每日积分领取是两个流程。默认不选择账号、不发起活动请求、不抽奖。选择已授权账号并保存后，网关在北京时间 08:00 至当日结束期间每 30 分钟错开核对各账号。账号停用、受限、后台任务关闭、网关暂停或停止出站时不自动执行。
 
 - 本人需在官方桌面端参与活动、同意规则并发送当日案例。网关根据当日日历显示已签到、需要手动完成或当日不在活动期。可在面板立即核对。活动是否开放以官方页面为准。
-- 单独开启「自动抽奖」后，手动与定时核对都可能消耗一次已有抽奖机会。仅在当日签到已确认、剩余次数大于零时执行，每账号每个北京时间自然日最多一次。不会购买次数。抽奖前记录订单号，只有官方返回成功且次数减少一次才确认。中断或响应不明时暂停抽奖，核实官方记录后在面板确认，当天不再重试。
-- `GET /admin/activity` 查看状态，`POST /admin/activity/check` 提交已选择的 `uid` 立即核对。`POST /admin/activity/resolve` 需要 `uid`、待核对记录的 `request_id` 和 `confirm:true`。所有活动请求使用账号绑定的路由并计入出站预算。
+- 开启「自动抽奖」后，手动与定时核对都可能消耗已有抽奖机会。仅在当日签到已确认、剩余次数大于零时执行，每账号每个北京时间自然日默认最多一次。另行开启「自动用完当日全部抽奖次数」后最多 10 次，不购买次数。
+- 每次请求前持久化待核实订单号，只有官方返回成功且次数恰好减少一次才确认。中断或响应不明会阻止该账号继续抽奖，即使跨日或重启也需先核实官方记录。`POST /admin/activity/resolve` 需要 `uid`、待核实记录的 `request_id` 和 `confirm:true`。人工核实后不再重试该日期的抽奖。
+- `GET /admin/activity` 查看各账号状态和最近 200 条中奖及人工核实记录。`POST /admin/activity/check` 提交 `{"uid":"one"}`、`{"uids":["one","two"]}` 或 `{"all":true}`，仅核对已配置的活动账号。所有活动请求使用账号绑定的路由并计入出站预算。
 
 ---
 
@@ -512,7 +514,8 @@ curl -fsS "$admin/accounts/import?mode=skip" -H "$auth" -H 'Content-Type: applic
   - `limits.json` 以及存在时的 `limits.wal`
   - `raccoon/` 下全部账号文件
   - `feihu.json`（若使用飞狐）
-  - `winter-*.json`（若开启过抽奖，保留以防重复提交）
+  - `checkin-history.json`（每日签到进度及历史）
+  - `winter-*.json`（每账号抽奖日志和 `winter-prizes.json` 中奖历史；保留以防重复提交）
   - `cache/` 包含模型目录和近期账单，按隐私数据保护。可选迁移，丢失后需联网重新获取
   - `.binding-plan.json`（若存在未完成的代理分配事务，原样保留给启动恢复逻辑处理）
 - 旧配置文件会保留其显式保存的设置（例如旧配置里的 `credits_auto_claim`），升级后请核对；新安装默认关闭自动积分领取检查。
@@ -604,7 +607,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `RACCOON_CHAT_DEADLINE_SECONDS` | 不覆盖（配置默认 `360`） | 启动时强制覆盖对话总预算秒数，`0` 表示关闭总预算 |
 | `RACCOON_KEEPALIVE_INTERVAL` | `1800` | 后台续期检查间隔（秒），实际还会与 `min(skew,300)` 取小 |
 | `RACCOON_CREDITS_INTERVAL` | `3600` | 自动积分刷新间隔（秒），仅 `credits_auto_claim` 开启时生效 |
-| `RACCOON_CHECKIN_INTERVAL` | `60` | 自动签到候选扫描间隔（秒，最小 15），仅 `credits_auto_claim` 开启且北京时间 8 点后扫描 |
+| `RACCOON_CHECKIN_INTERVAL` | `60` | 自动签到候选扫描间隔（秒，最小 15），仅在 `credits_auto_claim` 开启且达到每日开始时间后扫描 |
 | `RACCOON_CHECKIN_RETRY_MINUTES` | `30` | 单个账号自动签到未到账/失败后的最小重试间隔（分钟） |
 | `RACCOON_CHECKIN_MAX_ATTEMPTS` | `5` | 单个账号当日自动签到最大尝试次数（含首次，`1–20`） |
 | `RACCOON_PUBLIC_ORIGIN` | 空 | HTTPS 公网来源；以 `https://` 开头时强制管理 Cookie 带 `Secure` |
@@ -639,8 +642,12 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `chat_failover` | `false` | 允许对话在未发出的拨号失败或指定积分拒绝（402 + `1000007`/`14018`）时换号重试 |
 | `chat_failover_5xx` | `false` | 「对话故障切换」子开关。需主开关开启且 `chat_failover_retries > 0`，允许普通上游 HTTP 5xx 换号，可能导致重复生成或扣费 |
 | `chat_failover_retries` | `1` | 开启对话故障切换后，每个请求最多额外换号 `0–10` 次，首次尝试不计。`0` 表示不换号，旧配置未填写时沿用 `1` 次 |
-| `activity_uid` | 空 | 启用社区活动日历核对的授权账号，留空关闭 |
-| `activity_auto_draw` | `false` | 签到确认后每天至多抽奖一次 |
+| `checkin_daily_time` | 空 | 北京时间 `HH:MM`，留空默认 `08:00` |
+| `checkin_history_days` | `14` | 签到历史保留天数 `1–90`，`0` 使用默认值 |
+| `activity_uid` | 空 | 兼容旧版的单个社区活动账号 |
+| `activity_uids` | `[]` | 与 `activity_uid` 合并去重；两者均为空时关闭活动核对 |
+| `activity_auto_draw` | `false` | 签到确认后使用已有抽奖机会，默认每账号每天至多一次 |
+| `activity_auto_draw_all` | `false` | 仅开启自动抽奖时生效，每账号每天至多 10 次 |
 | `chat_extra_fields` | `[]` | OpenAI 白名单之外额外放行的请求字段名 |
 | `timeout_seconds` | `30` | 普通上游控制请求（目录、积分、续期）超时秒数；同时作为拨号超时 |
 | `chat_deadline_seconds` | `360` | 非流式与流式对话的总预算（排队、刷新、流读取合计），`0` 关闭 |
@@ -664,7 +671,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 - **无需管理认证**：`GET /health`、`GET /`（面板）、`GET /captcha.html`（沙箱隔离的验证码页）、`GET /auth/callback`（OAuth 回跳）；`POST /admin/login`、`POST /admin/logout`。
 - **状态与查询（GET）**：
   - `/admin/state`（总状态与脱敏配置；`/admin/accounts`、`/admin/proxies`、`/admin/settings` 当前同样返回完整状态对象）
-  - `/admin/jobs`、`/admin/activity`、`/admin/models`、`/admin/usage?limit=200`（上限 `2000`）、`/admin/audit?limit=200`、`/admin/risks?limit=200`（上限均为 `2000`）、`/admin/feihu`
+  - `/admin/jobs`、`/admin/checkin/history`、`/admin/activity`、`/admin/models`、`/admin/usage?limit=200`（上限 `2000`）、`/admin/audit?limit=200`、`/admin/risks?limit=200`（上限均为 `2000`）、`/admin/feihu`
 - **设置与通用操作（POST `/admin/...`）**：
   - `settings`（支持局部更新 `raccoon` 和 `proxy_slots`；`proxy_slots` 省略时保留原代理池）
   - `jobs/start`、`jobs/cancel`、`activity/check`、`activity/resolve`

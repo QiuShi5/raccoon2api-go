@@ -43,21 +43,24 @@ func billBeijingDate(raw string) string {
 	return ""
 }
 func granted(items []any, today string) bool {
+	return grantPoints(items, today) > 0
+}
+func grantPoints(items []any, today string) float64 {
 	for _, raw := range items {
 		row := object(raw)
 		if row["biz_type"] == "daily_grant" && number(row["points"]) > 0 && billBeijingDate(first(row, "created_at", "grant_at")) == today {
-			return true
+			return number(row["points"])
 		}
 	}
-	return false
+	return 0
 }
-func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bool, *problem) {
+func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (float64, *problem) {
 	m, p := g.control(ctx, a, g.points+"/bills?paging.limit=100&type=income", nil)
 	if p == nil {
-		return granted(list(m["items"]), today), nil
+		return grantPoints(list(m["items"]), today), nil
 	}
 	if p.Status != 404 {
-		return false, p
+		return 0, p
 	}
 	cursor := ""
 	for page := 0; page < 5; page++ {
@@ -67,10 +70,10 @@ func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bo
 		}
 		m, p = g.control(ctx, a, g.points2+"/bills?"+q.Encode(), nil)
 		if p != nil {
-			return false, p
+			return 0, p
 		}
-		if granted(list(m["items"]), today) {
-			return true, nil
+		if points := grantPoints(list(m["items"]), today); points > 0 {
+			return points, nil
 		}
 		next := str(m["next_cursor"])
 		if next == "" {
@@ -81,7 +84,7 @@ func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bo
 		}
 		cursor = next
 	}
-	return false, nil
+	return 0, nil
 }
 
 // Only observe grants and prepare status. Interactive verification stays on the provider's site.
@@ -91,8 +94,8 @@ func (g *gateway) dailyStatus(ctx context.Context, a *account) (string, obj, *pr
 	if p != nil && p.Status != 404 {
 		return "", nil, p
 	}
-	if posted {
-		return "claimed", nil, nil
+	if posted > 0 {
+		return "claimed", obj{"points": posted, "business_date": today}, nil
 	}
 	info, p := g.control(ctx, a, g.origin+"/api/web/office/v3/setting_info", nil)
 	if p != nil && p.Status != 404 {
@@ -132,8 +135,8 @@ func (g *gateway) dailyStatus(ctx context.Context, a *account) (string, obj, *pr
 	if p != nil && p.Status != 404 {
 		return "", nil, p
 	}
-	if posted {
-		return "claimed", m, nil
+	if posted > 0 {
+		return "claimed", obj{"points": posted, "business_date": today}, nil
 	}
 	return "manual_required", m, nil
 }
