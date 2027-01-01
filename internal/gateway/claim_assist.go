@@ -14,6 +14,8 @@ import (
 type claimTicket struct {
 	UID       string
 	Kind      string
+	Version   uint64
+	owner     *account
 	ExpiresAt time.Time
 }
 
@@ -282,12 +284,27 @@ func (g *gateway) saveDeviceBinding(a *account, uid, deviceID string) error {
 	return errors.New("账号已变更")
 }
 
-func (g *gateway) pruneClaimTicketsLocked(now time.Time) {
+func (g *gateway) revokeClaimTicketsLocked(uid string) {
 	for ticket, item := range g.claimTickets {
-		if !item.ExpiresAt.After(now) {
+		if item.UID == uid {
 			delete(g.claimTickets, ticket)
 		}
 	}
+}
+
+func (g *gateway) pruneClaimTicketsLocked(now time.Time) {
+	for ticket, item := range g.claimTickets {
+		acct := g.accounts[item.UID]
+		if !item.ExpiresAt.After(now) || acct == nil || acct != item.owner || acct.Disabled || acct.Access == "" || acct.version != item.Version {
+			delete(g.claimTickets, ticket)
+		}
+	}
+}
+
+func (g *gateway) mintClaimTicketLocked(acct *account, kind string, now time.Time) string {
+	ticket := nonce(24)
+	g.claimTickets[ticket] = claimTicket{UID: acct.UID, Kind: kind, Version: acct.version, owner: acct, ExpiresAt: now.Add(10 * time.Minute)}
+	return ticket
 }
 
 // claimTicketLinks returns both the gateway-hosted captcha claim page (works in
@@ -318,10 +335,8 @@ func (g *gateway) claimTicketLinks(uid string) (obj, error) {
 		g.mu.Unlock()
 		return nil, localFailure(429, "claim_ticket_limit", "领取会话过多，请稍后重试")
 	}
-	pageTicket := nonce(24)
-	g.claimTickets[pageTicket] = claimTicket{UID: a.UID, Kind: "page", ExpiresAt: now.Add(10 * time.Minute)}
-	webTicket := nonce(24)
-	g.claimTickets[webTicket] = claimTicket{UID: a.UID, Kind: "bm", ExpiresAt: now.Add(10 * time.Minute)}
+	pageTicket := g.mintClaimTicketLocked(a, "page", now)
+	webTicket := g.mintClaimTicketLocked(a, "bm", now)
 	g.mu.Unlock()
 	g.audit(obj{"event": "claim_ticket", "account": a.UID, "mode": "page"})
 	return obj{
@@ -345,11 +360,7 @@ func (g *gateway) claimAccountForTicket(ticket string) (*account, bool) {
 	if !ok || item.Kind != "page" {
 		return nil, false
 	}
-	a := g.accounts[item.UID]
-	if a == nil || a.Disabled || a.Access == "" {
-		return nil, false
-	}
-	return a, true
+	return item.owner, true
 }
 
 func (g *gateway) claimPageTicketValid(ticket string) bool {
@@ -588,7 +599,7 @@ func (g *gateway) newPageClaimTicket(uid string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	a := g.accounts[uid]
-	if a == nil || a.Disabled {
+	if a == nil || a.Disabled || strings.TrimSpace(a.Access) == "" {
 		return "", errors.New("账号不可用")
 	}
 	now := time.Now()
@@ -596,9 +607,7 @@ func (g *gateway) newPageClaimTicket(uid string) (string, error) {
 	if len(g.claimTickets) >= 64 {
 		return "", localFailure(429, "claim_ticket_limit", "领取会话过多，请稍后重试")
 	}
-	ticket := nonce(24)
-	g.claimTickets[ticket] = claimTicket{UID: uid, Kind: "page", ExpiresAt: now.Add(10 * time.Minute)}
-	return ticket, nil
+	return g.mintClaimTicketLocked(a, "page", now), nil
 }
 
 func (d *replenishBrowserDriver) runClaimPage(ctx context.Context, pageURL string, timeout time.Duration, onPhase func(string)) (obj, error) {
@@ -810,16 +819,8 @@ func (g *gateway) claimBM(w http.ResponseWriter, r *http.Request, ticket string)
 		return
 	}
 	delete(g.claimTickets, ticket)
-	a := g.accounts[item.UID]
-	var access string
-	if a != nil {
-		access = a.Access
-	}
+	access := item.owner.Access
 	g.mu.Unlock()
-	if a == nil || access == "" {
-		http.NotFound(w, r)
-		return
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, obj{"ok": true, "uid": item.UID, "access_token": access})
 }

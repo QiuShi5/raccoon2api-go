@@ -61,6 +61,51 @@ func TestAuditClaimTicketPurposesAndLimit(t *testing.T) {
 	}
 }
 
+func TestAuditClaimTicketAccountChanges(t *testing.T) {
+	for _, change := range []string{"version", "disabled", "empty", "delete", "replace", "revoke"} {
+		t.Run(change, func(t *testing.T) {
+			g := localAccounts(t)
+			if _, err := g.importOne(obj{"uid": "two", "access_token": "other"}); err != nil {
+				t.Fatal(err)
+			}
+			other, err := g.newPageClaimTicket("two")
+			if err != nil {
+				t.Fatal(err)
+			}
+			links, err := g.claimTicketLinks("one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			browser, err := g.newPageClaimTicket("one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.mu.Lock()
+			acct := g.accounts["one"]
+			switch change {
+			case "version":
+				acct.version++
+				acct.Access = "new-login"
+			case "disabled":
+				acct.Disabled = true
+			case "empty":
+				acct.Access = ""
+			case "delete":
+				delete(g.accounts, "one")
+			case "replace":
+				g.accounts["one"] = &account{UID: "one", Account: acct.Account, version: acct.version}
+			case "revoke":
+				g.revokeClaimTicketsLocked("one")
+			}
+			g.mu.Unlock()
+			check(t, adminClaimRequest(g, "GET", "/claim/bm/"+str(links["ticket"]), nil, g.origin), 404)
+			if g.claimPageTicketValid(str(links["page_ticket"])) || g.claimPageTicketValid(browser) || !g.claimPageTicketValid(other) || len(g.claimTickets) != 1 {
+				t.Fatal("incorrect ticket scope after account change", len(g.claimTickets))
+			}
+		})
+	}
+}
+
 func TestAuditClaimStartConsumesTerminalTickets(t *testing.T) {
 	for _, state := range []string{"claimed", "pending", "no_pending_claim", "unbound"} {
 		t.Run(state, func(t *testing.T) {
@@ -120,6 +165,7 @@ func TestAuditBrowserCheckinCallbacksRecordOnce(t *testing.T) {
 			fmt.Fprint(w, `{}`)
 		}
 	})
+	g.cfg.Config.CheckinAutoBrowser = true
 	acct := g.accounts["one"]
 	acct.Hold = "credits"
 	if _, err := g.bindDevice(context.Background(), "one"); err != nil {
@@ -161,6 +207,47 @@ func TestAuditBrowserCheckinCallbacksRecordOnce(t *testing.T) {
 	row := next.checkinDays[0].Accounts[0]
 	if row.Points != 76.5 || row.Attempts != 1 || next.checkinTrack["one"].tries != 1 || balances.Load() != 1 || submissions.Load() != 1 {
 		t.Fatal(row, next.checkinTrack, balances.Load(), submissions.Load())
+	}
+}
+
+func TestAuditCheckinBrowserOptInAndAlert(t *testing.T) {
+	alerts := make(chan string, 3)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		alerts <- string(body)
+	}))
+	defer hook.Close()
+	g := setup(t, func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/prepare") {
+			fmt.Fprint(w, `{"claim_token":"manual"}`)
+			return
+		}
+		fmt.Fprint(w, `{"available_points":50}`)
+	})
+	g.cfg.Config.Webhook = hook.URL
+	g.cfg.Config.CheckinAuto = true
+	g.cfg.Config.CheckinAutoBrowser = false
+	var browsers atomic.Int32
+	g.feihuState().browserRunner = func(ctx context.Context, proxy string, run func(browserDriver) error) error {
+		browsers.Add(1)
+		return errors.New("browser unavailable")
+	}
+	for index, automatic := range []bool{true, false} {
+		ctx := context.WithValue(context.Background(), backgroundKey{}, automatic)
+		out, issue := g.checkin(ctx, g.accounts["one"])
+		if issue != nil || out["status"] != "manual_required" || browsers.Load() != int32(index) {
+			t.Fatal(out, issue, browsers.Load())
+		}
+		if automatic {
+			select {
+			case body := <-alerts:
+				if !strings.Contains(body, `"code":"manual_required"`) || !strings.Contains(body, `"uid":"one"`) {
+					t.Fatal(body)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no manual intervention alert")
+			}
+		}
 	}
 }
 
@@ -564,6 +651,86 @@ func TestAuditDrawUnauthorizedIsNotReplayed(t *testing.T) {
 	}
 }
 
+func TestAuditFeihuAccountCounts(t *testing.T) {
+	g := localAccounts(t)
+	g.cfg.Slots = []Slot{{ID: "ok", Enabled: true}, {ID: "off"}}
+	until := time.Now().Add(time.Minute).Unix()
+	for _, data := range []Account{
+		{UID: "enabled", Slot: "ok"}, {UID: "disabled", Disabled: true},
+		{UID: "storage"}, {UID: "broken", Slot: "off"}, {UID: "missing", Slot: "gone"},
+		{UID: "limited", RateUntil: until, Until: until}, {UID: "rate", RateUntil: until},
+		{UID: "cooldown", Until: until}, {UID: "held", Hold: "credits"},
+	} {
+		data.Access = "token"
+		g.accounts[data.UID] = &account{UID: data.UID, Account: data, storageError: data.UID == "storage"}
+	}
+	state := g.feihuPublicState()
+	if g.usableAccountCount() != 4 || state["usable_accounts"] != 4 || state["dispatchable_accounts"] != 2 {
+		t.Fatal(state["usable_accounts"], state["dispatchable_accounts"])
+	}
+	rs := g.feihuState()
+	rs.cfg.User, rs.cfg.Pass, rs.cfg.AutoReplenish, rs.cfg.MinAccounts = "demo", "test", true, 4
+	rs.browserRunner = func(context.Context, string, func(browserDriver) error) error {
+		return errors.New("unexpected replenishment")
+	}
+	g.checkAutoReplenish()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.status.Running || rs.status.LastRunAt != 0 {
+		t.Fatal("temporary rate limit triggered purchase")
+	}
+}
+
+func TestAuditUsageByteAndLineRetention(t *testing.T) {
+	for _, mode := range []string{"append", "startup"} {
+		t.Run(mode, func(t *testing.T) {
+			g := localAccounts(t)
+			g.logMax.Store(50000)
+			path := filepath.Join(g.dir, "usage.jsonl")
+			payload := strings.Repeat("x", 900<<10)
+			var lines [][]byte
+			for index := 0; index < 37; index++ {
+				row := obj{"id": index, "text": payload}
+				if mode == "append" {
+					g.record(row)
+				} else {
+					lines = append(lines, encode(row))
+				}
+			}
+			if mode == "startup" {
+				if err := writeJSONLinesAtomic(path, lines); err != nil {
+					t.Fatal(err)
+				}
+				g.loadUsage()
+			}
+			before, err := os.Stat(path)
+			if err != nil || before.Size() > 24<<20 || len(g.usageRows) != 27 || g.usageDiskLines != 27 || number(g.usageRows[0]["id"]) != 10 {
+				t.Fatal(before, err, len(g.usageRows), g.usageDiskLines)
+			}
+			g.record(obj{"id": 37})
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) || after.Size() <= before.Size() {
+				t.Fatal("append rewrote journal", err)
+			}
+			next := restartForCheckin(t, g)
+			if len(next.usageRows) != 28 || number(next.usageRows[0]["id"]) != 10 || number(next.usageRows[27]["id"]) != 37 {
+				t.Fatal("retention changed at restart", len(next.usageRows))
+			}
+		})
+	}
+	g := localAccounts(t)
+	g.logMax.Store(100)
+	for index := 0; index < 120; index++ {
+		g.record(obj{"id": index})
+	}
+	next := &gateway{dir: g.dir}
+	next.logMax.Store(100)
+	next.loadUsage()
+	if len(next.usageRows) != 100 || next.usageDiskLines != 100 || number(next.usageRows[0]["id"]) != 20 {
+		t.Fatal("startup line limit", len(next.usageRows), next.usageDiskLines)
+	}
+}
+
 func auditFeihu(t *testing.T, handler http.HandlerFunc) *gateway {
 	t.Helper()
 	for _, key := range []string{"FEIHU_SMS_BASE", "FEIHU_API_USER", "FEIHU_API_PASS", "FEIHU_SMS_PROJECT_ID"} {
@@ -574,6 +741,273 @@ func auditFeihu(t *testing.T, handler http.HandlerFunc) *gateway {
 	g := localAccounts(t)
 	check(t, request(g, "/admin/feihu/settings", obj{"enabled": true, "user": "u", "pass": "p", "bases": []string{server.URL}, "proxy_slot": "-", "max_attempts": 3}), 200)
 	return g
+}
+
+func auditRound(t *testing.T, g *gateway, automatic bool) replenishStatus {
+	t.Helper()
+	if err := g.startReplenish("audit", automatic); err != nil {
+		t.Fatal(err)
+	}
+	defer g.stopReplenish()
+	rs := g.feihuState()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		rs.mu.Lock()
+		status := rs.status
+		rs.mu.Unlock()
+		if !status.Running {
+			return status
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("replenishment round did not finish")
+	return replenishStatus{}
+}
+
+func TestAuditFeihuPendingOrderSurvivesRestart(t *testing.T) {
+	for _, mode := range []string{"eof", "partial", "partial-http", "partial-read"} {
+		t.Run(mode, func(t *testing.T) {
+			var orders, releases atomic.Int32
+			var reservationPath atomic.Value
+			g := auditFeihu(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/login":
+					fmt.Fprint(w, `{"code":200,"data":{"token":"test"}}`)
+				case "/getPhone":
+					orders.Add(1)
+					raw, err := os.ReadFile(reservationPath.Load().(string))
+					if err != nil || !strings.Contains(string(raw), `"pending_order"`) {
+						t.Error("no durable reservation before purchase", err)
+					}
+					if mode == "eof" {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						conn.Close()
+						return
+					}
+					if mode == "partial-read" {
+						w.Header().Set("Content-Length", "1000")
+					}
+					if mode == "partial-http" {
+						w.WriteHeader(503)
+					}
+					fmt.Fprint(w, `{"code":200,"data":{"order_id":"FH-partial"},"msg":"private vendor text"}`)
+				case "/cancelRecv":
+					if req.URL.Query().Get("order_id") != "FH-partial" {
+						t.Error("order ID lost")
+					}
+					releases.Add(1)
+					fmt.Fprint(w, `{"code":200}`)
+				default:
+					t.Error(req.URL.Path)
+				}
+			})
+			reservationPath.Store(filepath.Join(g.dir, feihuConfigFile))
+			check(t, request(g, "/admin/feihu/settings", obj{"auto_replenish": true, "min_accounts": 5}), 200)
+			rs := g.feihuState()
+			clock := time.Now()
+			rs.now = func() time.Time { return clock }
+			remaining := replenishmentMaxOrders
+			_, _, err := g.runReplenishAttempt(context.Background(), &remaining, func(string) {})
+			if !errors.Is(err, errOrderUnknown) || remaining != replenishmentMaxOrders-1 || rs.status.PendingOrder == nil || orders.Load() != 1 {
+				t.Fatal(err, remaining, rs.status.PendingOrder, orders.Load())
+			}
+			if mode != "eof" && (rs.status.PendingOrder.OrderID != "FH-partial" || releases.Load() != 1 || !strings.Contains(string(encode(rs.status.Logs)), "FH-partial")) {
+				t.Fatal(rs.status, releases.Load())
+			}
+			if strings.Contains(string(encode(rs.status)), "private vendor text") {
+				t.Fatal("vendor text leaked")
+			}
+			ref := rs.status.PendingOrder.Reference
+			clock = clock.Add(2 * time.Hour)
+			g.checkAutoReplenish()
+			if err := g.startReplenish("manual", false); !errors.Is(err, errOrderUnknown) {
+				t.Fatal("manual retry bypassed reservation", err)
+			}
+			check(t, request(g, "/admin/feihu/settings", obj{"max_attempts": 2}), 200)
+			next := restartForCheckin(t, g)
+			next.cfg.Config.Enabled = true
+			next.feihuState().now = rs.now
+			if pending := next.feihuState().status.PendingOrder; pending == nil || *pending != *rs.status.PendingOrder {
+				t.Fatal("pending order changed on restart", pending)
+			}
+			next.checkAutoReplenish()
+			if err := next.startReplenish("manual", false); !errors.Is(err, errOrderUnknown) {
+				t.Fatal("restart bypassed reservation", err)
+			}
+			_, _, err = next.runReplenishAttempt(context.Background(), &remaining, func(string) {})
+			if !errors.Is(err, errOrderUnknown) || orders.Load() != 1 || remaining != replenishmentMaxOrders-1 {
+				t.Fatal(err, orders.Load(), remaining)
+			}
+			check(t, request(next, "/admin/feihu/settings", obj{"verified_order": "wrong"}), 400)
+			check(t, request(next, "/admin/feihu/settings", obj{"verified_order": ref}), 200)
+			if restartForCheckin(t, next).feihuState().status.PendingOrder != nil {
+				t.Fatal("verification did not persist")
+			}
+		})
+	}
+}
+
+func TestAuditFeihuCanceledBeforeAndDuringOrder(t *testing.T) {
+	for _, path := range []string{"/login", "/getPhone"} {
+		t.Run(path, func(t *testing.T) {
+			g := localAccounts(t)
+			rs := g.feihuState()
+			rs.cfg.User, rs.cfg.Pass = "demo", "private"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reviewClient(g, func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == path {
+					cancel()
+					return nil, ctx.Err()
+				}
+				return reviewResponse(`{"code":200,"data":{"token":"session"}}`)
+			})
+			remaining := replenishmentMaxOrders
+			_, _, err := g.runReplenishAttempt(ctx, &remaining, func(string) {})
+			purchased := path == "/getPhone"
+			if !errors.Is(err, context.Canceled) || errors.Is(err, errOrderUnknown) || (rs.status.PendingOrder != nil) != purchased || (remaining == replenishmentMaxOrders-1) != purchased {
+				t.Fatal(err, rs.status.PendingOrder, remaining)
+			}
+		})
+	}
+}
+
+func TestAuditFeihuStockWaitsAndRejections(t *testing.T) {
+	for _, mode := range []string{"retry", "cancel", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			var orders atomic.Int32
+			g := auditFeihu(t, func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/login" {
+					fmt.Fprint(w, `{"code":200,"data":{"token":"test"}}`)
+					return
+				}
+				count := orders.Add(1)
+				switch {
+				case mode == "reject":
+					fmt.Fprint(w, `{"code":200,"msg":"余额不足 private"}`)
+				case count <= 3:
+					fmt.Fprint(w, `{"code":200,"msg":"当前项目暂无可用号码"}`)
+				default:
+					fmt.Fprint(w, `{"code":400,"msg":"private"}`)
+				}
+			})
+			rs := g.feihuState()
+			clock := time.Now()
+			rs.now = func() time.Time { return clock }
+			rs.status.NextRetryAt = clock.Add(time.Hour).Unix()
+			rs.sleep = func(ctx context.Context, delay time.Duration) {
+				rs.mu.Lock()
+				if delay != time.Minute || rs.status.NextRetryAt != clock.Add(delay).Unix() || rs.status.Attempt != 1 {
+					t.Error("incorrect wait schedule", delay, rs.status)
+				}
+				clock = clock.Add(delay)
+				rs.mu.Unlock()
+				if mode == "cancel" {
+					g.stopReplenish()
+				}
+			}
+			status := auditRound(t, g, false)
+			if status.NextRetryAt != 0 || status.Phase != "failed" || status.PendingOrder != nil || strings.Contains(status.LastError, "private") {
+				t.Fatal(status)
+			}
+			switch mode {
+			case "reject":
+				if orders.Load() != 1 || !strings.Contains(status.LastError, "余额不足") || status.NoPhoneWaits != 0 {
+					t.Fatal(status, orders.Load())
+				}
+			case "cancel":
+				if orders.Load() != 1 || status.NoPhoneWaits != 1 || !strings.Contains(status.LastError, "取消") {
+					t.Fatal(status, orders.Load())
+				}
+			case "retry":
+				if orders.Load() != 6 || status.Attempt != 3 || status.NoPhoneWaits != 3 {
+					t.Fatal(status, orders.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestAuditFeihuBusinessRejections(t *testing.T) {
+	g := localAccounts(t)
+	var message string
+	fc := reviewClient(g, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/login" {
+			return reviewResponse(`{"code":200,"data":{"token":"session"}}`)
+		}
+		return reviewResponse(string(encode(obj{"code": 200, "msg": message + " sensitive"})))
+	})
+	for _, message = range []string{"余额不足", "额度不足", "密码", "账号", "项目", "冻结", "停用", "封禁", "权限", "无效", "错误", "拉黑", "TOKEN", "余额不足 暂无号码"} {
+		_, err := fc.startOrder(context.Background(), "user", "pass", 1)
+		if !errors.Is(err, errFeihuRejected) || isReplenishOrderRetryable(err) || errors.Is(err, errOrderUnknown) || strings.Contains(err.Error(), "sensitive") {
+			t.Fatal(message, err)
+		}
+	}
+}
+
+func TestAuditFeihuLocalFailuresStopPurchases(t *testing.T) {
+	for _, mode := range []string{"slot", "directory", "reservation", "save"} {
+		t.Run(mode, func(t *testing.T) {
+			var orders, releases atomic.Int32
+			g := auditFeihu(t, func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/login":
+					fmt.Fprint(w, `{"code":200,"data":{"token":"test"}}`)
+				case "/getPhone":
+					orders.Add(1)
+					fmt.Fprint(w, `{"code":200,"data":{"order_id":"FH-local","phone":"13800000000"}}`)
+				case "/getMessage":
+					fmt.Fprint(w, `{"code":200,"data":{"status":3,"code":"123456"}}`)
+				case "/cancelRecv":
+					releases.Add(1)
+					fmt.Fprint(w, `{"code":200}`)
+				}
+			})
+			rs := g.feihuState()
+			rs.browserRunner = func(ctx context.Context, proxy string, run func(browserDriver) error) error {
+				return run(fakeBrowserDriver{})
+			}
+			rs.smsSendOverride = func(context.Context, route, string, string) error { return nil }
+			want := int32(0)
+			switch mode {
+			case "slot":
+				g.cfg.Slots = []Slot{{ID: "full", URL: "http://127.0.0.1:1", Enabled: true, Max: 1}}
+				g.accounts["one"].Slot = "full"
+				rs.cfg.ProxySlot = "full"
+			case "directory":
+				if err := os.Rename(filepath.Join(g.dir, "raccoon"), filepath.Join(g.dir, "saved")); err != nil {
+					t.Fatal(err)
+				}
+			case "reservation":
+				if err := os.Rename(rs.path(g), filepath.Join(g.dir, "saved.json")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(rs.path(g), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "save":
+				want = 1
+				auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					fmt.Fprint(w, `{"code":0,"data":{"uid":"blocked","access_token":"token"}}`)
+				}))
+				defer auth.Close()
+				g.auth = auth.URL
+				if err := os.Mkdir(g.path("blocked"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status := auditRound(t, g, false)
+			if status.Phase != "failed" || status.LastError == "" || status.Attempt > 1 || orders.Load() != want || releases.Load() != want {
+				t.Fatal(status, orders.Load(), releases.Load())
+			}
+			if mode == "save" && !strings.Contains(status.LastError, "cannot persist account") {
+				t.Fatal("local failure detail lost", status.LastError)
+			}
+		})
+	}
 }
 
 func TestAuditFeihuReleaseOnBrowserFailure(t *testing.T) {
