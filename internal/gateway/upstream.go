@@ -472,9 +472,38 @@ func (g *gateway) control(ctx context.Context, a *account, path string, in obj) 
 	return g.jsonCall(ctx, rt, path, in)
 }
 func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
+	return g.balanceForce(ctx, a, false)
+}
+func cloneProblem(p *problem) *problem {
+	if p == nil {
+		return nil
+	}
+	x := *p
+	return &x
+}
+func (g *gateway) balanceForce(ctx context.Context, a *account, force bool) (obj, *problem) {
+	a.balanceMu.Lock()
+	defer a.balanceMu.Unlock()
 	g.mu.Lock()
 	version := a.imageVersion
 	pending := a.imageReservations
+	cfg := g.cfg.Config
+	if !force {
+		if cfg.BalanceCacheTTLSeconds > 0 && a.Balance != nil && a.CreditAt > 0 && time.Since(time.Unix(a.CreditAt, 0)) < seconds(cfg.BalanceCacheTTLSeconds) {
+			m := a.Balance
+			g.mu.Unlock()
+			return m, nil
+		}
+		if !a.balanceBackoff.IsZero() && time.Now().Before(a.balanceBackoff) {
+			p := cloneProblem(a.balanceFailure)
+			m := a.Balance
+			g.mu.Unlock()
+			if m != nil {
+				return m, nil
+			}
+			return nil, p
+		}
+	}
 	g.mu.Unlock()
 	if pending > 0 {
 		return nil, localFailure(409, "image_pending", "图片结算中，请稍后刷新余额")
@@ -482,6 +511,16 @@ func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 	ctx = context.WithValue(ctx, creditCheckKey{}, true)
 	m, p := g.control(ctx, a, g.points+"/balance", nil)
 	if p != nil {
+		if p.Status >= 500 {
+			g.mu.Lock()
+			a.balanceBackoff = time.Now().Add(60 * time.Second)
+			a.balanceFailure = cloneProblem(p)
+			cached := a.Balance
+			g.mu.Unlock()
+			if !force && cached != nil {
+				return cached, nil
+			}
+		}
 		return nil, p
 	}
 	if m["available_points"] == nil {
@@ -495,6 +534,9 @@ func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 	if g.accounts[a.UID] != a {
 		return nil, fail(409, "deleted", "account removed")
 	}
+	m["wallet"] = walletSummary(m)
+	a.balanceBackoff = time.Time{}
+	a.balanceFailure = nil
 	d := a.Account
 	restored := d.Hold == "credits" && number(m["available_points"]) > d.Reserve
 	if restored {

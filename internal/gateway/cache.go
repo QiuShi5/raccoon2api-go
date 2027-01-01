@@ -109,6 +109,17 @@ func (g *gateway) recentBills(ctx context.Context, a *account, row obj) *problem
 		row["bills"] = s.Bills
 		row["bills_summary"] = billSummary(s.Bills)
 		row["bills_cached"], row["bills_stale"], row["bills_at"] = cached, p != nil, s.At
+		g.mu.Lock()
+		row["wallet"] = walletSummary(a.Balance)
+		g.mu.Unlock()
+		row["earliest_expiry"] = earliestDailyExpiry(list(s.Bills["items"]))
+		if expiry := object(row["earliest_expiry"]); expiry != nil {
+			g.mu.Lock()
+			if g.accounts[a.UID] == a && a.Balance != nil {
+				a.Balance["earliest_expiry"] = expiry
+			}
+			g.mu.Unlock()
+		}
 	}
 	if p != nil {
 		row["bills_error"] = p.Code

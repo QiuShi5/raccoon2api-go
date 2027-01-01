@@ -486,6 +486,23 @@ async function copyToClipboard(text){
 function copyText(text,label){
  return copyToClipboard(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
 }
+function claimOfficialButton(x){
+ return btn('去官方页领积分',async()=>{
+  const r=await api('accounts/claim-ticket',{uid:x.uid})
+  const tab=window.open(r.claim_url,'_blank','noopener,noreferrer')
+  if(!tab)notice('浏览器阻止了新标签，请允许弹窗后重试','err')
+ },'sm primary')
+}
+function bindDeviceButton(x){
+ return btn('绑定可信设备',async()=>{await api('accounts/bind-device',{uid:x.uid});await load();notice('可信设备已绑定')},'sm')
+}
+function claimAssistBar(x,includeScript=true){
+ const bar=node('div',null,'bar mt10')
+ if(x?.checkin_status==='manual_required')bar.append(claimOfficialButton(x))
+ if(x?.device_state==='unbound')bar.append(bindDeviceButton(x))
+ if(includeScript){const link=node('a','下载 Stay 辅助脚本','btn sm');link.href='/claim/stay.user.js';link.target='_blank';link.rel='noopener noreferrer';bar.append(link)}
+ return bar.childNodes.length?bar:null
+}
 
 function limitField(container,title,value,min){
  const w=node('label',title)
@@ -522,6 +539,8 @@ function limits(container,a){
 function edit(a){
  const f=modal('管理账号 · '+(a.nickname||a.uid))
  limits(f,a)
+ const assist=claimAssistBar(a)
+ if(assist)f.append(assist)
 
  const sec=node('div',null,'card card-flat')
  sec.append(node('div','基础配置','strong mb10'))
@@ -606,7 +625,7 @@ function slot(i){
 const DEFAULT_RACCOON={
  enabled:true,images_enabled:true,include_upstream_hidden:true,model_aliases:{},disabled_models:[],log_max_entries:5000,
  global_max_concurrent:32,max_concurrent:2,control_reserve:4,busy_wait_seconds:10,hourly_limit:0,global_hourly_limit:0,
- models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
+ models_ttl_seconds:600,models_refresh_interval_seconds:0,refresh_skew_seconds:300,keepalive_interval_seconds:0,credits_interval_seconds:0,balance_cache_ttl_seconds:300,checkin_interval_seconds:0,checkin_retry_minutes:0,checkin_max_attempts:0,timeout_seconds:30,chat_deadline_seconds:360,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
  json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
@@ -642,6 +661,7 @@ const SET_GROUPS=[
   {k:'stream_timeout_seconds',t:'int',min:1,max:31536000,label:'流式总超时兜底 (秒)',desc:'≥1，body_timeout 为 0 时生效'},
   {k:'stream_heartbeat_seconds',t:'int',min:0,max:31536000,label:'流式心跳间隔 (秒)',desc:'等待首帧时也发送心跳，0 为关闭。首个心跳后错误将通过 SSE 发送'},
   {k:'models_ttl_seconds',t:'int',min:1,max:31536000,label:'模型目录缓存 (秒)',desc:'≥1，目录缓存有效期'},
+  {k:'balance_cache_ttl_seconds',t:'int',min:0,max:86400,label:'积分余额缓存 (秒)',desc:'0 关闭缓存；后台刷新使用此 TTL，人工刷新始终绕过缓存'},
   {k:'refresh_skew_seconds',t:'int',min:0,max:31536000,label:'令牌提前刷新窗口 (秒)',desc:'有效窗口不超过 300 秒，0 表示过期后才刷新'}
  ]},
  {id:'cooldown',title:'失败冷却与调度',icon:'shield',desc:'短时限流遵守上游等待时间，账号受限需要人工确认',cols:3,fields:[
@@ -1233,7 +1253,8 @@ async function renderRisks(v){
    if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
     await change('accounts/recover',{uid:a.uid,confirm:true})
   },'sm danger'):a.hold==='credits'?btn('核对余额',()=>change('credits/refresh',{uid:a.uid},true),'sm'):btn('管理',()=>edit(a),'sm')
-  return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,action]
+  const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
+  return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
  const maxLog=state.raccoon.log_max_entries||5000
@@ -1363,6 +1384,7 @@ async function renderJobs(v){
   return inp
  }
  const fCredits=numField('刷新余额间隔（秒，60–86400；0 用默认 3600）',cfg.credits_interval_seconds??0,0,86400,'当前生效: '+(sch.credits_interval_seconds||3600))
+ const fBalanceTTL=numField('积分余额缓存 TTL（秒，0–86400；默认 300）',cfg.balance_cache_ttl_seconds??300,0,86400)
  const fModelsTTL=numField('模型目录缓存 TTL（秒，≥1，默认 600，建议 1800–3600）',cfg.models_ttl_seconds??600,1,31536000)
  const fModelsInt=numField('刷新目录后台定时（秒，0 为仅按需懒加载，60–86400 开启后台定时）',cfg.models_refresh_interval_seconds??0,0,86400)
  const fKeepaliveInt=numField('检查续期扫描间隔（秒，15–86400；0 为自动按提前窗口计算）',cfg.keepalive_interval_seconds??0,0,86400,'当前生效: '+(sch.keepalive_interval_seconds||300))
@@ -1386,6 +1408,7 @@ async function renderJobs(v){
    const raccoon={
     credits_auto_claim:autoCb.checked,
     credits_interval_seconds:checkRange(fCredits,'刷新余额间隔',60,86400,true),
+    balance_cache_ttl_seconds:checkRange(fBalanceTTL,'积分余额缓存 TTL',0,86400,true),
     models_ttl_seconds:checkRange(fModelsTTL,'模型目录缓存 TTL',1,31536000,false),
     models_refresh_interval_seconds:checkRange(fModelsInt,'刷新目录后台定时',60,86400,true),
     keepalive_interval_seconds:checkRange(fKeepaliveInt,'检查续期扫描间隔',15,86400,true),
@@ -1510,6 +1533,10 @@ async function showBills(x){
  if(!r.bills_summary)return inspect('积分查询',r)
  const f=modal('积分 · '+x.uid),s=r.bills_summary
  f.append(node('div','可用 '+(r.data?.available_points??'—')+' · 最近 '+s.count+' 笔 · 收入 '+s.income+' · 支出 '+s.expense+' · 净变化 '+Number(s.net.toFixed(4)),'strong mb10'))
+ const w=r.wallet||r.data?.wallet
+ if(w)f.append(node('div','每日 '+(w.daily??0)+' · 每月 '+(w.monthly??0)+' · 奖励 '+(w.reward??0)+' · 充值 '+(w.topup??0),'muted mb10'))
+ if(r.earliest_expiry)f.append(node('div','最早每日积分到期：'+fmtTime(r.earliest_expiry.expire_at)+'（'+r.earliest_expiry.points+' 分）','caution mb10'))
+ const assist=claimAssistBar(x);if(assist)f.append(assist)
  f.append(node('div',(r.bills_stale?'查询失败，显示上次成功记录':r.bills_cached?'账单缓存':'最新账单')+' · '+fmtTime(r.bills_at),r.bills_stale?'caution':'muted'))
  f.append(buildTable(['时间','类型','积分'],(r.bills?.items||[]).map(b=>{
   const raw=b.created_at||b.grant_at
@@ -1768,6 +1795,8 @@ async function render(){
       notice('已删除账号 '+(x.nickname||x.uid))
      },'sm danger')
     )
+    if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
+    if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
     return [cb,nameCell,accountStatus(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })
    tableHost.replaceChildren(buildTable(['','账号 / UID','状态','可用积分','代理出口','并发(占用/上限)','近1小时','操作'],rows,'没有符合条件的账号。可点击右上角「添加账号」或「导入 JSON」。'))

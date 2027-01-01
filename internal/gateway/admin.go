@@ -22,6 +22,23 @@ func masked(s Settings) Settings {
 	}
 	return s
 }
+func redactPublicSecrets(v any) {
+	switch x := v.(type) {
+	case obj:
+		for key, value := range x {
+			lower := strings.ToLower(key)
+			if lower == "access_token" || lower == "accesstoken" || lower == "refresh_token" || lower == "refreshtoken" || lower == "password" {
+				delete(x, key)
+				continue
+			}
+			redactPublicSecrets(value)
+		}
+	case []any:
+		for _, item := range x {
+			redactPublicSecrets(item)
+		}
+	}
+}
 func public(a *account, cfg Config) obj {
 	d := a.Account
 	d.Access = ""
@@ -29,7 +46,17 @@ func public(a *account, cfg Config) obj {
 	d.Office, d.Phone, d.JetRef = "", "", ""
 	var m obj
 	_ = decode(encode(d), &m)
+	redactPublicSecrets(m)
 	delete(m, "access_token")
+	if wallet := walletSummary(d.Balance); wallet != nil {
+		m["wallet"] = wallet
+		if expiry := object(d.Balance["earliest_expiry"]); expiry != nil {
+			m["earliest_expiry"] = expiry
+		}
+	}
+	if d.DeviceState != "" {
+		m["device_state"] = d.DeviceState
+	}
 	m["inflight"] = a.busy
 	m["effective_max_concurrent"] = a.concurrencyLimit(cfg)
 	m["enabled"] = !a.Disabled
@@ -427,6 +454,10 @@ func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 }
 func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error) {
 	switch path {
+	case "accounts/claim-ticket":
+		return g.issueClaimTicket(str(m["uid"]))
+	case "accounts/bind-device":
+		return g.bindDevice(ctx, str(m["uid"]))
 	case "activity/check":
 		return g.checkActivity(ctx, str(m["uid"]))
 	case "activity/resolve":
@@ -591,7 +622,7 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 		case "keepalive":
 			p = g.token(ctx, a, "")
 		case "credits", "credits/refresh":
-			row["data"], p = g.balance(ctx, a)
+			row["data"], p = g.balanceForce(ctx, a, true)
 			if p == nil && action == "credits" {
 				p = g.recentBills(ctx, a, row)
 			}
@@ -654,7 +685,9 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 		case "jobs":
 			writeJSON(w, 200, g.listJobs())
 		case "usage":
-			writeJSON(w, 200, g.usage(r.URL.Query().Get("limit")))
+			v := g.usage(r.URL.Query().Get("limit"))
+			redactPublicSecrets(v)
+			writeJSON(w, 200, v)
 		case "models":
 			view := obj{}
 			models, p := g.models(context.WithValue(r.Context(), catalogViewKey{}, view), false)
@@ -670,6 +703,10 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "POST" {
 		http.NotFound(w, r)
+		return
+	}
+	if path == "accounts/claim-ticket" && r.Header.Get("X-Raccoon-Admin") != "1" {
+		writeProblem(w, fail(403, "admin_header_required", "X-Raccoon-Admin: 1 required"), false)
 		return
 	}
 	if path == "accounts/export" {
@@ -717,5 +754,6 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	redactPublicSecrets(v)
 	writeJSON(w, 200, v)
 }

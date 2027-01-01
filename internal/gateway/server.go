@@ -260,6 +260,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := r.URL.Path
 	switch {
+	case strings.HasPrefix(path, "/claim/bm/"):
+		g.claimBM(w, r, strings.TrimPrefix(path, "/claim/bm/"))
+		return
+	case path == "/claim/stay.user.js" && r.Method == http.MethodGet:
+		g.serveStayScript(w)
+		return
 	case path == "/" && r.Method == "GET":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'")

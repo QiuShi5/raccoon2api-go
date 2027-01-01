@@ -45,43 +45,54 @@ func billBeijingDate(raw string) string {
 func granted(items []any, today string) bool {
 	for _, raw := range items {
 		row := object(raw)
-		if row["biz_type"] == "daily_grant" && number(row["points"]) > 0 && billBeijingDate(first(row, "created_at", "grant_at")) == today {
+		kind := str(row["biz_type"])
+		if kind == "" && str(row["event_name"]) == "每日积分发放" {
+			kind = "daily_grant"
+		}
+		if kind == "daily_grant" && number(row["points"]) > 0 && billBeijingDate(first(row, "created_at", "grant_at")) == today {
 			return true
 		}
 	}
 	return false
 }
-func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bool, *problem) {
+func (g *gateway) incomeBills(ctx context.Context, a *account) ([]any, *problem) {
 	m, p := g.control(ctx, a, g.points+"/bills?paging.limit=100&type=income", nil)
 	if p == nil {
-		return granted(list(m["items"]), today), nil
+		return list(m["items"]), nil
 	}
-	if p.Status != 404 {
-		return false, p
+	if p.Status != 403 && p.Status != 404 && p.Status < 500 {
+		return nil, p
 	}
+	items := []any{}
 	cursor := ""
 	for page := 0; page < 5; page++ {
-		q := url.Values{"type": {"income"}, "limit": {"100"}}
+		q := url.Values{"paging.limit": {"100"}, "type": {"income"}}
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
 		m, p = g.control(ctx, a, g.points2+"/bills?"+q.Encode(), nil)
 		if p != nil {
-			return false, p
+			return nil, p
 		}
-		if granted(list(m["items"]), today) {
-			return true, nil
-		}
+		pageItems := list(m["items"])
+		items = append(items, pageItems...)
 		next := str(m["next_cursor"])
 		if next == "" {
 			next = str(object(m["paging"])["next_cursor"])
 		}
-		if next == "" || next == cursor || len(list(m["items"])) == 0 {
+		if next == "" || next == cursor || len(pageItems) == 0 {
 			break
 		}
 		cursor = next
 	}
-	return false, nil
+	return items, nil
+}
+func (g *gateway) grantPosted(ctx context.Context, a *account, today string) (bool, *problem) {
+	items, p := g.incomeBills(ctx, a)
+	if p != nil {
+		return false, p
+	}
+	return granted(items, today), nil
 }
 
 // Only observe grants and prepare status. Interactive verification stays on the provider's site.
@@ -121,6 +132,9 @@ func (g *gateway) dailyStatus(ctx context.Context, a *account) (string, obj, *pr
 		return "pending", m, nil
 	}
 	if str(m["claim_token"]) == "" {
+		if state, info := g.deviceDiagnosis(ctx, a); state == "unbound" {
+			return state, info, nil
+		}
 		return "no_pending_claim", m, nil
 	}
 	select {
