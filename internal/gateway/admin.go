@@ -661,6 +661,24 @@ func (g *gateway) deleteDisabled() (obj, error) {
 	}
 	return obj{"ok": failed == 0, "deleted": deleted, "failed": failed, "results": rows}, nil
 }
+func batchStopProblem(p *problem) bool {
+	if p == nil {
+		return false
+	}
+	if p.Code == "outbound_stopped" || restricted(p.Code) {
+		return true
+	}
+	if p.Status == 429 {
+		if !p.Local {
+			return true
+		}
+		switch p.Code {
+		case "global_rpm", "global_hourly", "global_daily", "global_busy":
+			return true
+		}
+	}
+	return false
+}
 func (g *gateway) runSelected(ctx context.Context, action string, m obj, selected []*account) (obj, error) {
 	rows := []obj{}
 	success := true
@@ -704,15 +722,17 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 		if p != nil {
 			g.penalize(a, p)
 			row["ok"] = false
-			if p.Status == 429 || restricted(p.Code) || p.Code == "outbound_stopped" || p.Code == "review_required" && len(selected) == 1 {
-				row["error"] = p.Code
+			row["error"] = p.Code
+			if p.Wait > 0 {
+				row["retry_after"] = p.Wait
+			}
+			if batchStopProblem(p) || len(selected) == 1 && (p.Status == 429 || p.Code == "review_required") {
 				rows = append(rows, row)
 				for _, rest := range selected[len(rows):] {
 					rows = append(rows, obj{"uid": rest.UID, "ok": false, "skipped": true})
 				}
 				return obj{"ok": false, "results": rows}, p
 			}
-			row["error"] = p.Code
 			success = false
 		}
 		rows = append(rows, row)
