@@ -217,6 +217,7 @@ curl -N http://127.0.0.1:8788/v1/responses \
   - `content_blocked`（明确审核码如 `100041`、`common_sensitive_words`、`sensitive_words_error`、`new_sensitive`、`1026`+审核词或 `81011`，或 HTTP 403 带审核措辞且不含登录失效字样）：固定返回 HTTP `400`（`code=content_blocked`），不回显被拒正文；即便上游把审核错误裹在 `429`/`5xx` 信封里也不会误罚账号或触发换号。
   - `edge_denied`（HTTP 403 空响应体或带 `X-TT-System-Error` 头，属边缘 WAF 拦截出口 IP）：返回 HTTP `503` 和固定提示，**不归为登录失效/账号风控，不计账号失败冷却**，也不换号重放。
   - 积分不足（业务码 `1000007`、`14018` 或余额不足明确措辞）优先于通用 `5xx`/`429` 信封归为 `402`（`Hold=credits`）；但 HTTP 本身为 `401` 时仍保持 `401` 以驱动令牌刷新逻辑，`200901–200905` 服务错误码也优先于 HTTP `401/403` 状态归为 `502` 上游服务错误。
+  - IAM 账号遇到 `200901` 时，若尚未向客户端写出任何内容（含流式心跳），网关确认一次 IAM 会话，成功后用原账号、原令牌重放一次。非 IAM 账号不触发此操作。
   - 授权码换票业务码 `200035` 单独返回 HTTP `400`（`code=200035`，提示“授权码已失效，请重新发起登录”），与上游 `5xx` 服务故障（提示稍后重试）区分开。
 
 ### 流式响应与心跳
@@ -345,8 +346,8 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 | 状态标识 | 触发条件 | 行为 | 恢复方式 |
 |---|---|---|---|
 | `hold = "review"` | 上游返回 `200108`、`200109`、`200114` 或明确策略封禁文本 | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
-| `hold = "login"` | 鉴权 401 且自动刷新令牌后仍失败 | 暂停该账号推理 | 重新授权登录或导入新 `access_token`（`limits` 状态变化时带版本保护，旧刷新结果不会覆盖新登录） |
-| `hold = "credits"` | 上游 402 额度不足，或图片提交后结算结果不明 | 暂停该账号普通请求，仍允许积分查询 | 点击「刷新积分」，余额高于 `reserve_credits` 时自动恢复 |
+| `hold = "login"` | 鉴权 401 且自动刷新令牌后仍失败 | 暂停该账号推理 | 临时故障可限次续期，余额探测成功后恢复；永久拒绝或续期结果未知须重新授权 |
+| `hold = "credits"` | 上游 402 额度不足，或图片提交后结算结果不明 | 暂停普通请求，仍允许积分查询及每日签到核对 | 自动探测或手动刷新，余额严格高于 `reserve_credits` 时恢复 |
 | `rate_until` 未到期 | 上游 429 限流 | 账号在冷却期内不被分配 | 等待 `Retry-After` 到期；期间**不能**通过「解除冷却」绕过 |
 | 冷却 `cooldown_until` | 普通网络/5xx 错误连续达到阈值（`err_threshold`） | 暂时移出候选池 | 到期自动恢复；非限流/非保护状态下可点「解除冷却」 |
 | `disabled` | 管理员手动停用 | 拒绝新分配，正在传输的流自然结束 | 点击「启用」恢复（会重新检查代理可用性） |
@@ -413,10 +414,16 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 ### 任务中心与离线查看
 
-1. 在账号池勾选目标，点击「建任务」，或在任务中心选择全部启用账号。支持刷新余额、刷新模型目录、检查续期和核对每日积分。每批最多 500 个账号，单个工作线程按顺序执行，显示逐项结果，保留本次启动以来最近 32 个任务。取消任务或停止出站会取消正在进行的调用，重启后不会续跑旧任务。
-2. 也可以提交 `POST /admin/jobs/start`，例如 `{"action":"credits/refresh","uids":["one","two"]}`。`action` 还可用 `test`、`keepalive`、`checkin`。通过 `GET /admin/jobs` 查询进度，`POST /admin/jobs/cancel` 提交 `{"id":"任务 ID"}` 取消。
+1. 在账号池勾选目标，点击「建任务」，或在任务中心选择全部启用账号。支持刷新余额、刷新模型目录、检查续期、核对每日积分和探测恢复。每批最多 500 个账号，单个工作线程按顺序执行，显示逐项结果，保留本次启动以来最近 32 个任务。取消任务或停止出站会取消正在进行的调用，重启后不会续跑旧任务。
+2. 也可以提交 `POST /admin/jobs/start`，例如 `{"action":"credits/refresh","uids":["one","two"]}`。`action` 还可用 `test`、`keepalive`、`checkin`、`probe-recover`。通过 `GET /admin/jobs` 查询进度和 `schedule.tasks.recovery` 调度状态，`POST /admin/jobs/cancel` 提交 `{"id":"任务 ID"}` 取消。
 3. 停止出站后，`GET /admin/models` 可查看与当前账号凭据、路由匹配的内存或磁盘目录。`catalogs` 标明来源、抓取时间与过期状态。磁盘目录仅供管理查看，恢复出站后推理仍需在线目录验证。
 4. 面板区分未查询、已知零余额及超过一小时的旧余额。单账号积分详情会实时刷新余额，并缓存最近 30 笔账单 10 分钟，显示该窗口收入、支出及净变化。账单接口暂时失败时标记旧值。账单缓存不参与图片结算或每日到账确认。
+
+### 异常自动恢复
+
+自动恢复默认开启，独立于每日签到开关。任务按账号错峰执行，所有网络探测都计入出站配额。保存失败先重试本地写入；积分不足时按退避间隔查询，最迟在下一个北京时间 08:05 后的扫描重新尝试。临时登录异常须续期和余额探测都成功才解除暂停；冷却到期仍有异常记录时，探测成功才清除失败记录。
+
+「风险事件」和账号管理中的「探测恢复」对应 `POST /admin/accounts/probe-recover`，传 `{"uid":"one"}` 或 `{"uids":["one","two"]}`。手动操作可跳过扫描间隔，但不绕过续期次数上限、限流、冷却、停用、任务暂停或出站开关。使用中的账号、人工审核、续期结果未知以及登录遭永久拒绝（`200001`、`200003`、`200009`、`invalid_refresh`、`session_capped`）的账号不会被探测。尝试次数和探测时间仅保存在内存中；重启不会解除人工审核或清除续期结果未知标记。
 
 ### 社区活动
 
@@ -648,12 +655,17 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `image_timeout_seconds` | `300` | 图像上游请求超时（秒） |
 | `stream_heartbeat_seconds` | `15` | SSE 客户端心跳间隔秒数，`0` 关闭 |
 | `refresh_skew_seconds` | `300` | 令牌提前续期窗口（秒），实际有效窗口限制在 `300` 内 |
+| `auto_recovery_enabled` | `true` | 开启异常自动恢复 |
+| `recovery_interval_seconds` | `300` | 异常扫描间隔（30–86400 秒，0 使用默认值） |
+| `credit_probe_interval_seconds` | `1800` | 积分探测初始退避间隔（60–86400 秒，0 使用默认值） |
+| `recovery_max_auth_attempts` | `3` | 临时登录异常最多尝试续期次数（1–10，0 使用默认值） |
+| `auth_cooldown_seconds` / `auth_cooldown_max_seconds` | `60` / `1800` | 续期探测失败的初始退避和最大退避秒数，逐次翻倍 |
 | `image_cost_points` | `0` | 单张图片预估积分成本，`0` 时在成功后按余额差自动估算 |
 | `hourly_limit` | `0` | 单账号滚动小时推理预算（`0` 关闭） |
 | `callback_base` | 空 | OAuth 回调基础地址（默认 `http://127.0.0.1:<端口>`） |
 | `alert_webhook_url` / `alert_webhook_kind` | 空 / `json` | 告警地址与格式（`json`、`feishu`、`wecom`） |
 
-部分旧版字段（如 `image_timeout_retries`、`image_limiter_retries`、`auth_cooldown_seconds`、`restrict_ttl_seconds` 等）仅为兼容读取旧配置保留，不再触发图像自动重发或风控自动解封。
+部分旧版字段（如 `image_timeout_retries`、`image_limiter_retries`、`restrict_ttl_seconds` 等）仅为兼容读取旧配置保留，不再触发图像自动重发或风控自动解封。
 
 ---
 
@@ -673,7 +685,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 - **账号相关（POST `/admin/accounts/...`）**：
   - 导入导出与限制：`import`、`export`、`limits`、`max-concurrent`、`recover`（仅支持单 `uid` + `confirm:true`）
   - 交互登录：`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/start`、`oauth/poll`、`oauth/callback`、`oauth/cancel`
-  - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`tasks`
+  - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`probe-recover`、`tasks`
   - 属性修改：`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`
   - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断并保留 HTTP 错误状态。`results` 中列出已完成和失败的项，未执行的项标记为 `skipped:true`。
 

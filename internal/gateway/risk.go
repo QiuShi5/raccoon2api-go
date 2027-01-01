@@ -127,10 +127,6 @@ func classify(status int, m obj) *problem {
 			}
 		}
 	}
-	code := first(e, "code", "error_code", "type")
-	if code == "" || code == "0" {
-		code = first(m, "code", "error_code", "type")
-	}
 	msg := first(e, "message", "msg", "details", "detail", "error_description")
 	if msg == "" {
 		msg = first(m, "message", "msg", "details", "detail", "error_description")
@@ -193,8 +189,10 @@ func classify(status int, m obj) *problem {
 			return fail(502, v, "upstream service unavailable")
 		}
 	}
-	if hasCode("200001", "200003", "200009") {
-		return fail(401, code, "upstream authorization failed")
+	for _, authCode := range permanentAuthCodes {
+		if hasCode(authCode) {
+			return fail(401, authCode, "upstream authorization failed")
+		}
 	}
 	// HTTP 401 must stay 401 so single-token refresh/reauth logic can react.
 	if status == 401 {
@@ -307,7 +305,7 @@ func (g *gateway) penalize(a *account, p *problem) {
 	default:
 		return
 	}
-	if a.Hold == "" || d.Hold != a.Hold {
+	if a.Hold == "" || d.Hold != a.Hold || d.Hold == "login" && permanentAuth(p.Code) {
 		d.Reason = p.Code
 		d.HeldAt = now.Unix()
 	}

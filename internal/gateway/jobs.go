@@ -47,7 +47,7 @@ func (g *gateway) listJobs() obj {
 }
 func (g *gateway) startJob(m obj) (obj, error) {
 	action := str(m["action"])
-	if !slices.Contains([]string{"test", "keepalive", "credits/refresh", "checkin"}, action) {
+	if !slices.Contains([]string{"test", "keepalive", "credits/refresh", "checkin", "probe-recover"}, action) {
 		return nil, errors.New("unsupported job action")
 	}
 	targets, e := g.selected(m, false)

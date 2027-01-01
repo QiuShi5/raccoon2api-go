@@ -117,7 +117,7 @@ func (g *gateway) route(a *account) (route, *problem) { return g.routeFor(contex
 func (g *gateway) routeFor(ctx context.Context, a *account) (route, *problem) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if p := a.blocked(time.Now().Unix(), ctx.Value(creditCheckKey{}) == true); p != nil {
+	if p := a.outboundBlock(ctx, g.cfg.Config, time.Now().Unix(), ""); p != nil {
 		return route{}, p
 	}
 	if g.accounts[a.UID] != a {
@@ -267,6 +267,10 @@ func (g *gateway) jsonCall(ctx context.Context, rt route, path string, in obj) (
 			g.penalize(rt.owner, issue)
 		}
 	}()
+	return g.jsonOnce(ctx, rt, path, in)
+}
+
+func (g *gateway) jsonOnce(ctx context.Context, rt route, path string, in obj) (obj, *problem) {
 	ctx, cancel := context.WithTimeout(ctx, seconds(g.config().Timeout))
 	defer cancel()
 	var b []byte
@@ -311,11 +315,22 @@ func (g *gateway) token(ctx context.Context, a *account, failed string) (issue *
 	if p != nil {
 		return p
 	}
+	return g.confirmAccountIAM(ctx, rt)
+}
+
+func (g *gateway) reconfirmIAM(ctx context.Context, rt route) *problem {
+	rt.owner.refreshMu.Lock()
+	defer rt.owner.refreshMu.Unlock()
+	return g.confirmAccountIAM(ctx, rt)
+}
+
+func (g *gateway) confirmAccountIAM(ctx context.Context, rt route) *problem {
+	a := rt.owner
 	if p := g.confirmIAM(ctx, rt); p != nil {
 		return p
 	}
 	g.mu.Lock()
-	if a.version != rt.version || a.Access != rt.access {
+	if g.accounts[a.UID] != a || a.version != rt.version || a.Access != rt.access {
 		g.mu.Unlock()
 		return localFailure(409, "changed", "account changed")
 	}
@@ -330,6 +345,9 @@ func (g *gateway) rotate(ctx context.Context, rt route, refresh string) (obj, *p
 	ctx, cancel := context.WithTimeout(ctx, seconds(g.config().Timeout))
 	defer cancel()
 	resp, p := g.send(ctx, rt, g.auth+"/refresh", "application/json", encode(obj{"refresh_token": refresh}), nil)
+	if run := recoveryFrom(ctx); run != nil {
+		run.authAttempted = p == nil || !p.Local
+	}
 	if p != nil {
 		return nil, p, p.Local || p.unsent
 	}
@@ -458,18 +476,24 @@ func (g *gateway) control(ctx context.Context, a *account, path string, in obj) 
 	if p != nil {
 		return nil, p
 	}
-	m, p := g.jsonCall(ctx, rt, path, in)
-	if p == nil || p.Status != 401 || p.Handled {
-		return m, p
+	m, p := g.jsonOnce(ctx, rt, path, in)
+	if p != nil && p.Status == 401 && !p.Handled && recoveryFrom(ctx) == nil {
+		if p = g.token(ctx, a, rt.access); p != nil {
+			return nil, p
+		}
+		rt, p = g.routeFor(ctx, a)
+		if p != nil {
+			return nil, p
+		}
+		m, p = g.jsonOnce(ctx, rt, path, in)
 	}
-	if p = g.token(ctx, a, rt.access); p != nil {
-		return nil, p
+	if p != nil && p.Code == "200901" && isIAM(rt.access) {
+		if issue := g.reconfirmIAM(ctx, rt); issue != nil {
+			return nil, issue
+		}
+		return g.jsonOnce(ctx, rt, path, in)
 	}
-	rt, p = g.routeFor(ctx, a)
-	if p != nil {
-		return nil, p
-	}
-	return g.jsonCall(ctx, rt, path, in)
+	return m, p
 }
 func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 	g.mu.Lock()
@@ -496,8 +520,21 @@ func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 		return nil, fail(409, "deleted", "account removed")
 	}
 	d := a.Account
-	restored := d.Hold == "credits" && number(m["available_points"]) > d.Reserve
-	if restored {
+	recovered := ""
+	if run := recoveryFrom(ctx); run != nil {
+		if issue := a.recoveryBlock(g.cfg.Config, time.Now().Unix(), run, false); issue != nil {
+			return nil, issue
+		}
+		if run.hold == "login" {
+			recovered = "auto_refresh"
+		} else if run.hold == "" {
+			recovered = "auto_probe"
+		}
+	}
+	if d.Hold == "credits" && number(m["available_points"]) > d.Reserve {
+		recovered = "balance"
+	}
+	if recovered != "" {
 		d.Hold, d.HeldAt, d.Reason, d.Until, d.Failures = "", 0, "", 0, 0
 	}
 	d.Balance = m
@@ -505,8 +542,10 @@ func (g *gateway) balance(ctx context.Context, a *account) (obj, *problem) {
 	if err := g.saveLocked(a, d); err != nil {
 		return nil, fail(500, "storage", err.Error())
 	}
-	if restored {
-		g.audit(obj{"account": a.UID, "event": "recovered", "code": "balance"})
+	if recovered != "" {
+		g.recoveredLocked(a, recovered)
+	} else if d.Hold == "credits" {
+		a.recoveryFailed(g.cfg.Config, time.Now(), "credits")
 	}
 	return m, nil
 }
