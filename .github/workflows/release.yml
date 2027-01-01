@@ -1,18 +1,20 @@
-name: Release
+name: Release & Docker
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-  # A manual run produces a downloadable preview, never a public release.
+  # A manual run produces downloadable artifacts (and optionally updates rolling release).
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   package:
@@ -46,7 +48,7 @@ jobs:
           go run ./scripts/pack
           cd dist
           sha256sum --strict --check SHA256SUMS
-          mkdir release
+          mkdir -p release
           for arch in amd64 arm64; do
             base="raccoon2api-go-linux-$arch"
             tar -xOzf "$base.tar.gz" "$base/raccoon2api-go" | cmp - "$base"
@@ -72,28 +74,206 @@ jobs:
 
   publish:
     needs: package
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    if: github.event_name == 'push' && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-packages
           path: release
 
       - name: Publish GitHub Release
-        working-directory: release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_LOWER: ${{ github.repository }}
         run: |
-          tag="$GITHUB_REF_NAME"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
-          sha256sum --strict --check SHA256SUMS
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Raccoon2API-Go $tag" --generate-notes \
-            raccoon2api-go-linux-amd64.tar.gz raccoon2api-go-linux-arm64.tar.gz \
-            raccoon2api-go-windows-amd64.zip SHA256SUMS
+          set -euo pipefail
+          (cd release && sha256sum --strict --check SHA256SUMS)
+          assets=(
+            release/raccoon2api-go-linux-amd64.tar.gz
+            release/raccoon2api-go-linux-arm64.tar.gz
+            release/raccoon2api-go-windows-amd64.zip
+            release/SHA256SUMS
+          )
+          image="ghcr.io/$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $tag already exists; updating verified assets."
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+            else
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --title "Raccoon2API-Go $tag" --generate-notes "${assets[@]}"
+            fi
+          else
+            short_sha="${GITHUB_SHA::7}"
+            last_ver="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            {
+              echo "## 自动构建快照（\`main\` @ \`$short_sha\`）"
+              echo ""
+              echo "每次提交推送到 \`main\` 分支后，由 GitHub Actions 自动测试、交叉编译并更新此 Release。"
+              echo ""
+              echo "### Docker 镜像（GHCR，支持 \`linux/amd64\` & \`linux/arm64\`）"
+              echo '```bash'
+              echo "# 完整版（内置 Chromium / Xvfb / VNC，支持自动补号与图形验证）"
+              echo "docker pull ${image}:latest"
+              echo "docker pull ${image}:sha-${short_sha}"
+              echo ""
+              echo "# 精简版（scratch 极小镜像，仅 API 网关）"
+              echo "docker pull ${image}:slim"
+              echo "docker pull ${image}:sha-${short_sha}-slim"
+              echo '```'
+              echo ""
+              if [[ -n "$last_ver" ]]; then
+                echo "### 自 \`$last_ver\` 以来的提交日志"
+                echo ""
+                git log "${last_ver}..HEAD" --no-merges --pretty=format:'- `%h` %s' || true
+                echo ""
+              else
+                echo "### 最近提交日志"
+                echo ""
+                git log -n 20 --no-merges --pretty=format:'- `%h` %s' || true
+                echo ""
+              fi
+            } > release/notes.md
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "$GITHUB_SHA"
+            git push -f origin refs/tags/latest
+
+            if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload latest --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+              gh release edit latest --repo "$GITHUB_REPOSITORY" \
+                --title "Raccoon2API-Go Latest (main @ $short_sha)" \
+                --notes-file release/notes.md \
+                --prerelease
+            else
+              gh release create latest --repo "$GITHUB_REPOSITORY" \
+                --title "Raccoon2API-Go Latest (main @ $short_sha)" \
+                --notes-file release/notes.md \
+                --prerelease \
+                "${assets[@]}"
+            fi
+          fi
+
+  docker:
+    needs: package
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: full
+            dockerfile: Dockerfile
+            suffix: ""
+          - variant: slim
+            dockerfile: Dockerfile.slim
+            suffix: "-slim"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute Docker image names and tags
+        id: meta
+        shell: bash
+        env:
+          REPO_LOWER: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SUFFIX: ${{ matrix.suffix }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO }}
+          DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA::7}"
+          ghcr_img="ghcr.io/$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          images=("$ghcr_img")
+          if [[ "$DOCKERHUB_ENABLED" == "true" && -n "$DOCKERHUB_USER" ]]; then
+            hub_name="${DOCKERHUB_REPO:-raccoon2api-go}"
+            images+=("$(echo "${DOCKERHUB_USER}/${hub_name}" | tr '[:upper:]' '[:lower:]')")
+          fi
+
+          tag_names=()
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            ver="$REF_NAME"
+            minor="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            tag_names+=("${ver}${SUFFIX}" "${minor}${SUFFIX}")
+            if [[ -z "$SUFFIX" ]]; then
+              tag_names+=("latest")
+            else
+              tag_names+=("slim")
+            fi
+          else
+            if [[ -z "$SUFFIX" ]]; then
+              tag_names+=("latest" "main")
+            else
+              tag_names+=("slim" "main-slim")
+            fi
+          fi
+          tag_names+=("sha-${short_sha}${SUFFIX}")
+
+          {
+            echo "tags<<EOF"
+            for img in "${images[@]}"; do
+              for t in "${tag_names[@]}"; do
+                echo "${img}:${t}"
+              done
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch Docker image (${{ matrix.variant }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=Raccoon2API-Go (${{ matrix.variant }})
+          cache-from: type=gha,scope=docker-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.variant }}

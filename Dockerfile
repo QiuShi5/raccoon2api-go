@@ -2,13 +2,15 @@
 # and SMS captcha verification work out of the box (with optional VNC).
 # For a minimal scratch image without a browser, use Dockerfile.slim:
 #   docker build -f Dockerfile.slim -t raccoon2api-go:slim .
-FROM golang:1.25-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS build
+ARG TARGETOS=linux
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 COPY web ./web
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /gateway ./cmd/raccoon2api-go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /gateway ./cmd/raccoon2api-go
 
 FROM debian:bookworm-slim
 RUN apt-get update \
