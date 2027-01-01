@@ -45,11 +45,14 @@ func (g *gateway) snapshot(uid, kind, key string) snapshot {
 	}
 	return s
 }
-func catalogSource(ctx context.Context, uid, source string, at time.Time, ttl int) {
+func catalogSource(ctx context.Context, uid, source string, at time.Time, ttl int, reason ...string) {
 	if view, ok := ctx.Value(catalogViewKey{}).(obj); ok {
 		row := obj{"source": source, "stale": at.IsZero() || time.Since(at) > seconds(ttl)}
 		if !at.IsZero() {
 			row["fetched_at"] = at.Unix()
+		}
+		if len(reason) > 0 && reason[0] != "" {
+			row["reason"] = reason[0]
 		}
 		view[uid] = row
 	}

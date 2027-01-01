@@ -121,14 +121,18 @@ func (g *gateway) drainJobs() {
 			if j.ctx.Err() != nil {
 				break
 			}
-			out, e := g.runSelected(j.ctx, j.Action, nil, []*account{a})
+			out, e := g.runSelected(j.ctx, j.Action, nil, []*account{a}, true)
 			row := obj{"uid": a.UID, "ok": out["ok"] == true}
 			if e != nil || out["ok"] != true {
 				state = "failed"
 				row["error"] = out["error"]
+				if msg := out["message"]; msg != nil {
+					row["message"] = msg
+				}
 				if p, ok := e.(*problem); ok {
 					row["error"] = p.Code
 					row["retry_after"] = p.Wait
+					row["message"] = p.Message
 				}
 			} else if j.Action == "checkin" {
 				row["status"] = object(out["data"])["status"]

@@ -67,16 +67,31 @@ func public(a *account, cfg Config) obj {
 	m["recovery_attempts"] = a.recoveryAttempts
 	m["next_recovery_at"] = a.nextRecoveryAt
 	m["last_recovered_at"] = a.lastRecoveredAt
-	m["can_probe_recover"] = a.probeIssue(cfg, time.Now().Unix(), true) == nil
+	if probeIssue := a.probeIssue(cfg, time.Now().Unix(), true); probeIssue != nil {
+		m["can_probe_recover"] = false
+		m["probe_block_reason"] = probeIssue.Code
+	} else {
+		m["can_probe_recover"] = true
+	}
 	m["models"] = len(a.models)
 	now := time.Now()
 	cooldowns := make(map[string]int64)
+	reasons := make(map[string]string)
+	labels := make(map[string]string)
 	for model, until := range a.modelCooldowns {
 		if until > now.Unix() {
 			cooldowns[model] = until
+			if r := a.modelCooldownReasons[model]; r != "" {
+				reasons[model] = r
+			}
+			if l := a.modelCooldownLabels[model]; l != "" {
+				labels[model] = l
+			}
 		}
 	}
 	m["model_cooldowns"] = cooldowns
+	m["model_cooldown_reasons"] = reasons
+	m["model_cooldown_labels"] = labels
 	m["recent_429"] = a.recent429Count(now)
 	m["calls_hour"] = 0
 	n := 0
@@ -424,8 +439,13 @@ func (g *gateway) change(action string, a *account, m obj) error {
 		}
 		if model == "" {
 			clear(a.modelCooldowns)
+			clear(a.modelCooldownReasons)
+			clear(a.modelCooldownLabels)
 		} else {
-			delete(a.modelCooldowns, modelKey(model))
+			key := modelKey(model)
+			delete(a.modelCooldowns, key)
+			delete(a.modelCooldownReasons, key)
+			delete(a.modelCooldownLabels, key)
 		}
 		g.signalCapacityLocked()
 		return nil
@@ -659,7 +679,7 @@ func (g *gateway) deleteDisabled() (obj, error) {
 	}
 	return obj{"ok": failed == 0, "deleted": deleted, "failed": failed, "results": rows}, nil
 }
-func (g *gateway) runSelected(ctx context.Context, action string, m obj, selected []*account) (obj, error) {
+func (g *gateway) runSelected(ctx context.Context, action string, m obj, selected []*account, jobItem ...bool) (obj, error) {
 	rows := []obj{}
 	success := true
 	deleted, failed := 0, 0
@@ -702,15 +722,21 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 		if p != nil {
 			g.penalize(a, p)
 			row["ok"] = false
-			if p.Status == 429 || restricted(p.Code) || p.Code == "outbound_stopped" || p.Code == "review_required" && len(selected) == 1 {
-				row["error"] = p.Code
+			row["error"] = p.Code
+			row["message"] = p.Message
+			abort := p.Status == 429 || restricted(p.Code) || p.Code == "outbound_stopped" || p.Code == "review_required" && len(selected) == 1
+			// Synchronous admin calls return the real HTTP status for these errors.
+			// Async job items (jobItem) only abort on non-local upstream refusals or
+			// outbound_stopped; local per-account states (review_required from
+			// probeIssue, local cooldown/rate_until 429) continue to remaining accounts.
+			fatal := abort && (len(jobItem) == 0 || !jobItem[0] || !p.Local || p.Code == "outbound_stopped")
+			if fatal {
 				rows = append(rows, row)
 				for _, rest := range selected[len(rows):] {
 					rows = append(rows, obj{"uid": rest.UID, "ok": false, "skipped": true})
 				}
 				return obj{"ok": false, "results": rows}, p
 			}
-			row["error"] = p.Code
 			success = false
 		}
 		rows = append(rows, row)

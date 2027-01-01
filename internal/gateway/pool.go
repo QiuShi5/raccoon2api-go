@@ -33,6 +33,26 @@ func parseCatalog(data obj) map[string]obj {
 	}
 	return out
 }
+
+const catalogDeniedCooldown = 5 * time.Minute
+
+// catalogDeniedFallback serves a previously known catalog after a model-catalog
+// 200114 refusal. Caller must not hold g.mu.
+func (g *gateway) catalogDeniedFallback(ctx context.Context, a *account) (map[string]obj, bool) {
+	g.mu.Lock()
+	m, at, ttl, key := a.models, a.fetched, g.cfg.Config.TTL, g.cacheKeyLocked(a)
+	g.mu.Unlock()
+	if len(m) > 0 {
+		catalogSource(ctx, a.UID, "model_denied_cache", at, ttl, "200114")
+		return m, true
+	}
+	if s := g.snapshot(a.UID, "catalog", key); len(s.Models) > 0 {
+		catalogSource(ctx, a.UID, "model_denied_cache", time.Unix(s.At, 0), ttl, "200114")
+		return s.Models, true
+	}
+	return nil, false
+}
+
 func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[string]obj, *problem) {
 	started := time.Now()
 	a.catalogMu.Lock()
@@ -63,9 +83,16 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 		return nil, p
 	}
 	if a.catalogFinished.After(started) && a.catalogErr != nil {
+		isDenied := a.catalogErr.Code == "200114"
 		copy := *a.catalogErr
 		copy.Handled = true
 		g.mu.Unlock()
+		if isDenied {
+			if m, ok := g.catalogDeniedFallback(ctx, a); ok {
+				return m, nil
+			}
+			return nil, localFailure(503, "catalog_denied", "上游拒绝返回模型目录（200114），暂无可用缓存目录")
+		}
 		return nil, &copy
 	}
 	if len(a.models) > 0 && (a.fetched.After(started) || !force && time.Since(a.fetched) < seconds(g.cfg.Config.TTL)) {
@@ -73,6 +100,13 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 		catalogSource(ctx, a.UID, "memory", a.fetched, g.cfg.Config.TTL)
 		g.mu.Unlock()
 		return m, nil
+	}
+	if !force && a.catalogDeniedUntil > time.Now().Unix() {
+		g.mu.Unlock()
+		if m, ok := g.catalogDeniedFallback(ctx, a); ok {
+			return m, nil
+		}
+		return nil, localFailure(503, "catalog_denied", "上游拒绝返回模型目录（200114），退避中且暂无可用缓存目录")
 	}
 	version := a.version
 	g.mu.Unlock()
@@ -82,6 +116,20 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 		p = fail(503, "catalog_unavailable", "empty model catalog")
 	}
 	if p != nil {
+		if p.Code == "200114" {
+			g.mu.Lock()
+			if a.version == version {
+				a.catalogDeniedUntil = time.Now().Add(catalogDeniedCooldown).Unix()
+				a.catalogFinished = time.Now()
+				copy := *p
+				a.catalogErr = &copy
+			}
+			g.mu.Unlock()
+			if m, ok := g.catalogDeniedFallback(ctx, a); ok {
+				return m, nil
+			}
+			return nil, localFailure(503, "catalog_denied", "上游拒绝返回模型目录（200114），暂无可用缓存目录")
+		}
 		g.penalize(a, p)
 		g.mu.Lock()
 		if a.version == version {
@@ -101,6 +149,7 @@ func (g *gateway) catalog(ctx context.Context, a *account, force bool) (map[stri
 	a.fetched = time.Now()
 	a.catalogFinished = a.fetched
 	a.catalogErr = nil
+	a.catalogDeniedUntil = 0
 	s := snapshot{Key: g.cacheKeyLocked(a), At: a.fetched.Unix(), Models: m}
 	catalogSource(ctx, a.UID, "upstream", a.fetched, g.cfg.Config.TTL)
 	g.mu.Unlock()
@@ -167,6 +216,9 @@ func (g *gateway) mergedCatalog(ctx context.Context, force bool, c Config) (map[
 		}
 		cat, p := g.catalog(ctx, a, force)
 		if p != nil {
+			if p.Code == "catalog_denied" {
+				continue
+			}
 			g.penalize(a, p)
 			if !force && p.Code == "outbound_stopped" {
 				last = p
@@ -393,6 +445,10 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 			if !image {
 				m, p := g.catalog(ctx, a, false)
 				if p != nil {
+					if p.Code == "catalog_denied" {
+						missing = true
+						continue
+					}
 					if p.Local && p.Code == "account_busy" {
 						busy = true
 						continue
@@ -542,6 +598,8 @@ func (g *gateway) release(a *account, x *call, p *problem) {
 	if p == nil {
 		now := time.Now()
 		delete(a.modelCooldowns, modelKey(x.model))
+		delete(a.modelCooldownReasons, modelKey(x.model))
+		delete(a.modelCooldownLabels, modelKey(x.model))
 		a.rateErrCount = 0
 		a.lastUsed = now
 		a.calls = append(a.calls, now)

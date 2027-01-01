@@ -38,8 +38,9 @@ async function refreshAddedCredits(uids,baseMsg){
  else notice(baseMsg+'，积分查询完成：成功 '+okCount+' 个，失败 '+failCount+' 个',okCount?'ok':'err')
 }
 
-function addAccount(initial='browser'){
+function addAccount(initial='browser',hintText=''){
  const root=modal('添加商汤小浣熊账号')
+ if(hintText)root.append(node('div',hintText,'caution mb10'))
  const tabs=node('nav',null,'methods'),pane=node('section',null,'method')
  root.append(tabs,pane)
  let cleanup=()=>{}

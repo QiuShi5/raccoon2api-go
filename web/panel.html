@@ -425,7 +425,8 @@ function inspect(title,x){
    const main=node('div',null,'r-main')
    if(r.uid)main.append(node('div',r.uid,'strong'))
    if(r.error)main.append(node('div','错误：'+r.error,'muted fs12'))
-   const rest={...r};delete rest.uid;delete rest.ok;delete rest.error
+   if(r.message)main.append(node('div',r.message,'muted fs12'))
+   const rest={...r};delete rest.uid;delete rest.ok;delete rest.error;delete rest.message
    if(Object.keys(rest).length)main.append(node('pre',JSON.stringify(rest,null,2)))
    item.append(main);list.append(item)
   }
@@ -459,10 +460,12 @@ function accountStatus(x){
  if(x.hold==='review')return badge('待人工确认','red')
  if(x.disabled)return badge('已停用','gray')
  if(x.refresh_uncertain){const b=badge('续期待核实','amber');b.title='上次续期结果未知，请重新授权。';return b}
- if(x.hold==='login')return badge(x.can_probe_recover?'登录异常':'需重新授权','amber')
+ if(x.hold==='login'){const b=badge(x.can_probe_recover?'登录异常':'需重新授权','amber');if(x.probe_block_reason==='recovery_exhausted')b.title='续期探测已达次数上限，为保护刷新令牌不再自动或手动提交，请重新授权';else if(x.probe_block_reason)b.title=probeBlockText(x);return b}
  if(x.hold==='credits')return badge('积分不足','amber')
  if(x.quota_block)return badge(x.quota_block.endsWith('daily')?'今日已达上限':'分钟已达上限','amber')
  if(x.rate_until>now)return badge('限流 '+fmtDur(Math.ceil(x.rate_until-now)),'amber')
+ const mc=activeModelCooldowns(x)
+ if(mc.length){const b=badge('模型冷却中 ('+mc.length+')','amber');b.title='冷却中的模型：'+mc.map(([k])=>x.model_cooldown_labels?.[k]||k).join('、');return b}
  if(x.active_requests>=x.effective_max_concurrent||x.inflight>=x.effective_max_concurrent)return badge('并发已满','amber')
  if(x.cooldown_until>now){const left=Math.ceil(x.cooldown_until-now);const b=badge('冷却 '+fmtDur(left),'amber');if(x.reason)b.title=x.reason;return b}
  return badge('运行中','green')
@@ -548,24 +551,59 @@ function limits(container,a){
 function activeModelCooldowns(a){
  return Object.entries(a.model_cooldowns||{}).filter(([,until])=>until>Date.now()/1000).sort((left,right)=>left[1]-right[1])
 }
+function accountLimited(x){
+ const now=Date.now()/1000
+ return !!(x.hold||x.storage_error||x.quota_block||(x.cooldown_until>now)||(x.rate_until>now)||activeModelCooldowns(x).length)
+}
+function modelCooldownReasonText(reason){
+ if(reason==='200114')return '200114 模型服务拒绝（当前请求无权访问模型服务）'
+ if(reason==='429')return '上游 HTTP 429 限流'
+ if(reason)return '限流（'+reason+'）'
+ return '模型冷却'
+}
 function modelHealth(a,detail=false){
  const box=node('div',null,'model-health'),active=activeModelCooldowns(a)
+ const labels=a.model_cooldown_labels||{},reasons=a.model_cooldown_reasons||{}
  if(!detail)box.append(accountStatus(a))
- box.append(node('span',`近 10 分钟 429：${a.recent_429||0} 次`,'muted fs12'))
+ const deniedCount=active.filter(([k])=>reasons[k]==='200114').length
+ box.append(node('span',`近 10 分钟 429：${a.recent_429||0} 次`+(deniedCount?` · 模型拒绝冷却：${deniedCount}`:''),'muted fs12'))
  for(const [model,until] of active.slice(0,detail?active.length:2)){
-  const tag=badge(`${model} · 冷却 ${fmtDur(Math.max(1,Math.ceil(until-Date.now()/1000)))}`,'amber')
-  tag.title='冷却至 '+fmtTime(until);box.append(tag)
+  const name=labels[model]||model,why=reasons[model]==='200114'?'拒绝冷却':'冷却'
+  const tag=badge(`${name} · ${why} ${fmtDur(Math.max(1,Math.ceil(until-Date.now()/1000)))}`,'amber')
+  tag.title=`原因：${modelCooldownReasonText(reasons[model])}\n模型：${name}\n冷却至 `+fmtTime(until);box.append(tag)
  }
  if(!detail&&active.length>2)box.append(btn(`另有 ${active.length-2} 个模型`,()=>edit(a),'ghost sm'))
  if(detail&&active.length){
   const bar=node('div',null,'bar'),select=node('select')
   select.setAttribute('aria-label','要清除冷却的模型')
-  for(const [model] of active)select.append(new Option(model,model))
+  for(const [model] of active)select.append(new Option((labels[model]||model)+(reasons[model]==='200114'?'（200114 拒绝）':''),model))
   select.append(new Option('全部模型',''))
   bar.append(select,btn('清除模型冷却',()=>change('accounts/clear-model-cooldown',{uid:a.uid,model:select.value}),'sm'))
   box.append(bar,node('small','仅清除选中模型的冷却，不解除账号限流或人工审核。','muted'))
  }
  return box
+}
+function probeBlockText(a){
+ switch(a.probe_block_reason){
+  case 'review_required':return '待人工确认（风控审核）账号不参与自动/批量探测恢复，需在确认上游限制解除后手动「确认恢复」'
+  case 'recovery_exhausted':return '续期探测已达次数上限：为保护一次性刷新令牌不再自动或手动提交刷新，请重新授权'
+  case 'refresh_uncertain':return '上次续期结果未知（refresh_uncertain），为保护令牌安全需重新授权'
+  case 'login_required':return '登录态或刷新令牌不可用，需要重新授权'
+  case 'cooldown':return '账号处于冷却或限流倒计时中，到期后可再探测'
+  case 'paused':return '账号已停用、后台任务已暂停或网关暂停/停止出站'
+  case 'not_due':return '尚未到下次探测时间（自动调度退避中）'
+  case 'not_recoverable':return '当前账号无需探测恢复（状态正常）'
+  default:return a.probe_block_reason?'暂不可探测（'+a.probe_block_reason+'）':''
+ }
+}
+function recoverAccountButton(a){
+ return btn('确认恢复',async()=>{
+  if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
+   await change('accounts/recover',{uid:a.uid,confirm:true})
+ },'sm danger')
+}
+function reauthorizeAccountButton(a,cls='sm'){
+ return btn('重新授权',()=>addAccount('browser','正在为账号 '+(a.nickname||a.uid)+'（'+a.uid+'）重新授权：完成同一 UID 的登录或「JSON 导入」后，会更新该账号凭据并重置续期探测计数。'),cls)
 }
 function edit(a){
  const f=modal('管理账号 · '+(a.nickname||a.uid))
@@ -622,9 +660,13 @@ function edit(a){
   else{$('modal').close();await load();if(!x.ok)inspect(name+'结果',x);else notice('已完成：'+name)}
  })
  bar.append(act('测试连通性','test'),act('签到状态','checkin'),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
- if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
+ if(a.can_probe_recover){const pb=act('探测恢复','probe-recover');pb.title='手动探测可忽略探测间隔与自动恢复总开关，但仍受续期次数硬上限保护';bar.append(pb)}
+ if(a.hold==='review')bar.append(recoverAccountButton(a))
+ if(a.probe_block_reason==='recovery_exhausted'||a.probe_block_reason==='login_required'||a.probe_block_reason==='refresh_uncertain')bar.append(reauthorizeAccountButton(a))
+ if(a.hold==='review')f.append(node('div','该账号处于「待人工确认（风控）」，按安全规则自动/手动探测恢复都会跳过。请先在官方客户端确认限制已解除，再点击「确认恢复」按钮。','caution'))
+ else if(a.probe_block_reason&&a.probe_block_reason!=='not_recoverable'&&(a.hold||a.reason||a.refresh_uncertain))f.append(node('div',probeBlockText(a),'muted fs12'))
  if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
-  const info=[`连续探测失败 ${a.recovery_attempts||0} 次`]
+  const info=[`续期探测失败计数 ${a.recovery_attempts||0} 次（上限 ${state.raccoon.recovery_max_auth_attempts||3}）`]
   if(a.next_recovery_at)info.push('下次可探测 '+fmtTime(a.next_recovery_at))
   if(a.last_recovered_at)info.push('上次恢复 '+fmtTime(a.last_recovered_at))
   f.append(node('div',info.join(' · '),'muted fs12'))
@@ -1375,12 +1417,9 @@ async function renderRisks(v){
  v.append(pageHeader('风险事件','账号受限后必须人工核实。重新导入和普通解除冷却均不会恢复受限账号。',[outboundButton()]))
  const list=cardShell('账号保护状态','shield','续期次数按北京时间当天发出的续期请求统计。').card
  list.append(buildTable(['账号','状态','原因','发生时间','近 60 秒','今日','续期','操作'],state.accounts.map(a=>{
-  const action=a.hold==='review'?btn('确认恢复',async()=>{
-   if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
-    await change('accounts/recover',{uid:a.uid,confirm:true})
-  },'sm danger'):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
+  const action=a.hold==='review'?recoverAccountButton(a):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):(a.probe_block_reason==='recovery_exhausted'||a.probe_block_reason==='login_required'||a.probe_block_reason==='refresh_uncertain')?reauthorizeAccountButton(a):btn('管理',()=>edit(a),'sm')
   const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
-  return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
+  return [a.nickname||a.uid,modelHealth(a),a.reason||a.quota_block||(activeModelCooldowns(a).length?'模型冷却中':'—'),fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
  const maxLog=state.raccoon.log_max_entries||5000
@@ -1398,7 +1437,7 @@ async function renderRisks(v){
  head.append(riskOps)
  const data=await api(showAudit?'audit':'risks')
  if(tab!=='risks')return
- const labels={review:'待人工确认',limited:'限流',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
+ const labels={review:'待人工确认',limited:'限流',model_denied:'模型服务拒绝',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
  card.append(buildTable(['时间','账号','事件','类型 / 原因','HTTP','耗时'],data.rows.map(r=>[
   fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
  ]),'暂无记录'))
@@ -1423,7 +1462,7 @@ if(TAB_DEFS.some(t=>t.id===initialHash))tab=initialHash
 
 const jobNames={'credits/refresh':'刷新余额',test:'刷新目录',keepalive:'检查续期',checkin:'核对每日积分','probe-recover':'探测恢复'}
 const jobLabels={queued:'等待中',running:'执行中',completed:'已完成',failed:'有失败',cancelled:'已取消',cancelling:'取消中'}
-let jobsTimer
+let jobsTimer,accountsTimer
 function newJob(uids){
  if(!uids.length)throw Error('请先勾选账号')
  const form=modal('新建维护任务')
@@ -1468,12 +1507,52 @@ async function renderJobs(v){
 
  // 1. Scheduled maintenance status table
  const {card:schedCard}=cardShell('定时维护任务总览','clock','修改下方频率保存后立即生效（调度器每 15 秒评估一次，无需重启服务）。')
+ const goTab=t=>async()=>{$('modal').close();await switchTab(t)}
+ const openProbeModal=(title,lines,actions=[])=>{
+  const m=modal(title),box=node('div',null,'caution mb10')
+  lines.forEach((t,i)=>{const el=node('div',t,'fs12');if(i)el.style.marginTop='6px';box.append(el)})
+  m.append(box)
+  const bar=node('div',null,'bar')
+  for(const b of actions)bar.append(b)
+  bar.append(btn('关闭',()=>$('modal').close(),'sm'))
+  m.append(bar)
+ }
+ const openProbeSkipModal=(title,submitted)=>{
+  const now=Date.now()/1000,cfg=state.raccoon||{}
+  const g={review:[],exhausted:[],reauth:[],paused:[],cooldown:[],healthy:[]}
+  for(const a of state.accounts){
+   if(a.hold==='review'||a.probe_block_reason==='review_required')g.review.push(a)
+   else if(a.probe_block_reason==='recovery_exhausted')g.exhausted.push(a)
+   else if(a.probe_block_reason==='refresh_uncertain'||a.probe_block_reason==='login_required'||a.refresh_uncertain)g.reauth.push(a)
+   else if(a.disabled||a.tasks_enabled===false||a.probe_block_reason==='paused'||!cfg.enabled||cfg.outbound_stopped)g.paused.push(a)
+   else if(a.probe_block_reason==='not_recoverable')g.healthy.push(a)
+   else g.cooldown.push(a)
+  }
+  const lines=[]
+  if(submitted)lines.push(`已提交 ${submitted} 个可探测账号的后台任务，详情可在下方任务列表查看。`)
+  if(!cfg.enabled||cfg.outbound_stopped)lines.push('当前网关已暂停或未启用/已停止全部出站，后台探测请求无法出站。')
+  if(g.review.length)lines.push(`· ${g.review.length} 个「待人工确认」账号：按安全规则跳过自动/手动批量探测，需人工核实上游限制解除后在「风险事件」或「账号池」点「确认恢复」。`)
+  if(g.exhausted.length)lines.push(`· ${g.exhausted.length} 个「续期探测已达上限」账号：为保护一次性刷新令牌不再自动或手动提交刷新，请在「账号池」点「重新授权」。`)
+  if(g.reauth.length)lines.push(`· ${g.reauth.length} 个需重新授权/续期待核实账号：刷新令牌不可用或上次续期结果未知，探测恢复不会处理，请重新授权。`)
+  if(g.paused.length)lines.push(`· ${g.paused.length} 个已停用/暂停后台任务账号（或网关暂停）：恢复启用与出站后才可探测。`)
+  if(g.cooldown.length)lines.push(`· ${g.cooldown.length} 个冷却/限流倒计时中或暂不可探测的账号：可稍后再执行，或在账号「管理」弹窗查看具体原因。`)
+  if(g.healthy.length)lines.push(`· ${g.healthy.length} 个账号状态正常，无需探测恢复。`)
+  if(!lines.length)lines.push('当前没有需要或允许执行探测恢复的账号。')
+  const actions=[]
+  if(g.review.length)actions.push(btn('前往「风险事件」确认恢复',goTab('risks'),'primary sm'))
+  if(g.exhausted.length||g.reauth.length)actions.push(btn('前往「账号池」处理',goTab('accounts'),'sm'))
+  openProbeModal(title,lines,actions)
+ }
  const runNow=(action,label)=>btn('立即执行',async()=>{
   const uids=action==='probe-recover'?state.accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
-  if(!uids.length)throw Error('当前没有可执行该任务的账号')
+  if(!uids.length){
+   if(action==='probe-recover'){openProbeSkipModal('当前没有可探测恢复的账号',0);return}
+   throw Error('当前没有启用的账号可执行该任务')
+  }
   await api('jobs/start',{action,uids})
   notice('已提交「'+label+'」批量任务（'+uids.length+' 个账号）')
   await render()
+  if(action==='probe-recover'&&state.accounts.some(a=>a.hold==='review'))openProbeSkipModal('部分异常账号未纳入本次探测',uids.length)
  },'sm')
  const fmtCadence=sec=>sec>=3600?`${sec} 秒 (${Number((sec/3600).toFixed(2))} 小时)`:sec>=60?`${sec} 秒 (${Number((sec/60).toFixed(1))} 分钟)`:`${sec} 秒`
  const schedRows=[
@@ -1900,6 +1979,7 @@ function renderHome(v){
 }
 async function render(){
  clearTimeout(jobsTimer)
+ if(accountsTimer){clearTimeout(accountsTimer);accountsTimer=null}
  if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
  const v=$('view');v.replaceChildren()
  const a=state.accounts||[],s=state.proxy_slots||[]
@@ -1977,7 +2057,7 @@ async function render(){
   sb.append(si)
   const seg=node('div',null,'seg')
   const now=()=>Date.now()/1000
-  const matchStatus=x=>accountFilter.status==='all'||(accountFilter.status==='ok'?!x.disabled&&!(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now()):accountFilter.status==='cool'?(!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now())):x.disabled)
+  const matchStatus=x=>accountFilter.status==='all'||(accountFilter.status==='ok'?!x.disabled&&!accountLimited(x):accountFilter.status==='cool'?(!x.disabled&&accountLimited(x)):x.disabled)
   const matchQ=x=>{const q=accountFilter.q.trim().toLowerCase();if(!q)return true;return [x.nickname,x.uid,x.group,x.note].some(val=>String(val||'').toLowerCase().includes(q))}
   const tableHost=node('div')
   const renderRows=()=>{
@@ -2012,6 +2092,8 @@ async function render(){
       notice('已删除账号 '+(x.nickname||x.uid))
      },'sm danger')
     )
+    if(x.hold==='review')ops.append(recoverAccountButton(x))
+    else if(x.probe_block_reason==='recovery_exhausted'||x.probe_block_reason==='login_required'||x.probe_block_reason==='refresh_uncertain')ops.append(reauthorizeAccountButton(x))
     if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
     if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
     return [cb,nameCell,modelHealth(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
@@ -2030,6 +2112,17 @@ async function render(){
   card.append(tb,tableHost)
   renderRows()
   v.append(card)
+  // Gentle in-place refresh every 6s while on accounts tab, page visible and no modal open.
+  const tickAccounts=()=>{
+   accountsTimer=setTimeout(async()=>{
+    if(tab!=='accounts')return
+    if(!document.hidden&&!$('modal').open&&document.activeElement!==si){
+     try{const fresh=await api('state');state=fresh;if(tab==='accounts'){a.splice(0,a.length,...(fresh.accounts||[]));renderRows()}}catch{}
+    }
+    if(tab==='accounts')tickAccounts()
+   },6000)
+  }
+  tickAccounts()
 
   const strip=node('div',null,'bar card')
   strip.append(node('span','批量维护：','muted'),
@@ -2070,10 +2163,15 @@ async function render(){
   let x=null,loadErr=''
   try{x=await api('models');loadErr=x.error?.message||''}catch(e){loadErr=e.message}
   if(tab!=='models')return
+  const catalogSourceLabel=m=>({disk:'磁盘',memory:'内存',upstream:'上游实时',missing:'无缓存',model_denied_cache:'缓存回退(200114)'}[m.source]||m.source)
   if(x?.catalogs&&state.raccoon.outbound_stopped){
    const box=cardShell('离线目录 · 仅供查看','clock').card
-   box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,({disk:'磁盘',memory:'内存',missing:'无缓存'})[m.source],m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.stale?'过期或缺失':'有效'])))
+   box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,catalogSourceLabel(m),m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.reason==='200114'?'200114 目录受限，使用缓存':(m.stale?'过期或缺失':'有效')])))
    v.append(box)
+  }
+  if(x?.catalogs&&!state.raccoon.outbound_stopped){
+   const denied=Object.entries(x.catalogs).filter(([,m])=>m.source==='model_denied_cache')
+   if(denied.length)v.append(node('div',`有 ${denied.length} 个账号的上游模型目录接口返回 200114（当前请求无权访问模型服务），当前正使用其缓存目录回退服务，未将该账号整号封禁；网关每 5 分钟退避重试拉取目录（账号：${denied.map(([id])=>id).slice(0,5).join('、')}${denied.length>5?' 等':''}）。`,'caution mb10'))
   }
   const all=x?.data||[]
   const offCount=all.filter(m=>m.disabled).length
@@ -2253,7 +2351,7 @@ async function load(){
 
  const a=state.accounts||[]
  const enabledCount=a.filter(x=>!x.disabled).length
- const cooling=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>Date.now()/1000)).length
+ const cooling=a.filter(x=>!x.disabled&&accountLimited(x)).length
  const known=a.filter(x=>x.balance?.available_points!=null),stale=known.filter(x=>!x.credit_at||Date.now()/1000-x.credit_at>3600)
  const points=Number(known.reduce((n,x)=>n+Number(x.balance.available_points),0).toFixed(2))
  const proxies=(state.proxy_slots||[]).filter(x=>x.enabled).length

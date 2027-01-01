@@ -25,10 +25,26 @@ func (a *account) coolModelLocked(key string, now time.Time, wait int64) {
 	for id, until := range a.modelCooldowns {
 		if until <= now.Unix() {
 			delete(a.modelCooldowns, id)
+			delete(a.modelCooldownReasons, id)
+			delete(a.modelCooldownLabels, id)
 		}
 	}
 	start := now.Add(time.Second - time.Nanosecond).Unix()
 	a.modelCooldowns[key] = max(a.modelCooldowns[key], start+min(wait, 253402300799-start))
+}
+
+// Caller holds g.mu. Records display metadata for an active model cooldown.
+func (a *account) setModelCooldownMetaLocked(key, label, reason string) {
+	if a.modelCooldownReasons == nil {
+		a.modelCooldownReasons = make(map[string]string)
+	}
+	if a.modelCooldownLabels == nil {
+		a.modelCooldownLabels = make(map[string]string)
+	}
+	a.modelCooldownReasons[key] = reason
+	if label != "" {
+		a.modelCooldownLabels[key] = label
+	}
 }
 
 func (a *account) recent429Count(now time.Time) int {

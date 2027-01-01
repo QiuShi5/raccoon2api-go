@@ -347,8 +347,9 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 | 状态标识 | 触发条件 | 行为 | 恢复方式 |
 |---|---|---|---|
-| `hold = "review"` | `200108`、`200109`、明确策略封禁，或未指定模型 / 已关闭模型拒绝冷却时的 `200114` | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
-| `model_cooldowns` | 首次模型限流，或指定模型的 `200114` | 只暂停该账号上的目标模型，其他模型仍可用 | 限流优先使用 `Retry-After`，其次为该模型的 `cooldown_seconds`，为 `0` 时使用全局软冷却并加 ±15% 抖动；`200114` 默认冷却 1800 秒 |
+| `hold = "review"` | `200108`、`200109`、明确策略封禁，或**非目录接口且未指定模型**的 `200114`、已关闭模型拒绝冷却（`model_denied_cooldown_seconds=0`）时模型推理的 `200114` | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
+| `model_cooldowns` | 首次模型限流，或指定模型的 `200114` | 只暂停该账号上的目标模型，其他模型仍可用；面板徽标显示「模型冷却中 (N)」，并列出冷却模型、原因与倒计时（计入「受限 / 冷却」筛选与统计） | 限流优先使用 `Retry-After`，其次为该模型的 `cooldown_seconds`，为 `0` 时使用全局软冷却并加 ±15% 抖动；`200114` 默认冷却 1800 秒 |
+| 目录受限缓存回退（`model_denied_cache`） | 拉取 `/model_catalog` 返回 `200114`（当前请求无权访问模型服务） | **不设置 `hold="review"`**、不取消在途请求、不整号封禁；该账号模型目录拉取退避 5 分钟 | 退避期内优先回退使用最近一次成功的内存/磁盘缓存目录继续路由；无缓存时选号跳过该账号并尝试其他账号（不误判 `review`），退避到期或手动强制刷新成功后自动恢复实时目录 |
 | `hold = "login"` | 鉴权 401 且自动刷新令牌后仍失败 | 暂停该账号推理 | 临时故障可限次续期，余额探测成功后恢复；永久拒绝或续期结果未知须重新授权（`limits` 状态变化时带版本保护，旧刷新结果不会覆盖新登录） |
 | `hold = "credits"` | 上游 402 额度不足，或图片提交后结算结果不明 | 暂停普通请求，仍允许积分查询及每日签到核对 | 自动探测或手动刷新，余额严格高于 `reserve_credits` 时恢复 |
 | `rate_until` 未到期 | 账号连续第二次及以后的模型限流，或无模型上下文的限流 | 整个账号暂停分配；推理成功重置连续计数 | 按 `Retry-After` 或软冷却指数退避至上限；期间**不能**通过「解除冷却」绕过 |
@@ -418,7 +419,7 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 ### 任务中心与离线查看
 
-1. 在账号池勾选目标，点击「建任务」，或在任务中心选择全部启用账号。支持刷新余额、刷新模型目录、检查续期、核对每日积分和探测恢复。每批最多 500 个账号，单个工作线程按顺序执行，显示逐项结果，保留本次启动以来最近 32 个任务。取消任务或停止出站会取消正在进行的调用，重启后不会续跑旧任务。
+1. 在账号池勾选目标，点击「建任务」，或在任务中心选择全部启用账号。支持刷新余额、刷新模型目录、检查续期、核对每日积分和探测恢复。每批最多 500 个账号，单个工作线程按顺序执行，显示逐项结果，保留本次启动以来最近 32 个任务。取消任务或停止出站会取消正在进行的调用，重启后不会续跑旧任务。异步批量任务中遇到**本地单账号不可执行状态**（如人工审核 `review_required`、本地冷却/`rate_until` 产生的本地 429）只记录该账号失败并继续处理后续账号；遇到**上游非本地返回的 429/风控拒绝**或停止出站仍会中止剩余项并记入 `skipped` 与 `retry_after`。
 2. 也可以提交 `POST /admin/jobs/start`，例如 `{"action":"credits/refresh","uids":["one","two"]}`。`action` 还可用 `test`、`keepalive`、`checkin`、`probe-recover`。通过 `GET /admin/jobs` 查询进度和 `schedule.tasks.recovery` 调度状态，`POST /admin/jobs/cancel` 提交 `{"id":"任务 ID"}` 取消。
 3. 停止出站后，`GET /admin/models` 可查看与当前账号凭据、路由匹配的内存或磁盘目录。`catalogs` 标明来源、抓取时间与过期状态。磁盘目录仅供管理查看，恢复出站后推理仍需在线目录验证。
 4. 面板区分未查询、已知零余额及超过一小时的旧余额。单账号积分详情会实时刷新余额，并缓存最近 30 笔账单 10 分钟，显示该窗口收入、支出及净变化。账单接口暂时失败时标记旧值。账单缓存不参与图片结算或每日到账确认。
@@ -427,7 +428,7 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 自动恢复默认开启，独立于每日签到开关。任务按账号错峰执行，所有网络探测都计入出站配额。保存失败先重试本地写入；积分不足时按退避间隔查询，最迟在下一个北京时间 08:05 后的扫描重新尝试。临时登录异常须续期和余额探测都成功才解除暂停；冷却到期仍有异常记录时，探测成功才清除失败记录。
 
-「风险事件」和账号管理中的「探测恢复」对应 `POST /admin/accounts/probe-recover`，传 `{"uid":"one"}` 或 `{"uids":["one","two"]}`。手动操作可跳过扫描间隔，但不绕过续期次数上限、限流、冷却、停用、任务暂停或出站开关。使用中的账号、人工审核、续期结果未知以及登录遭永久拒绝（`200001`、`200003`、`200009`、`invalid_refresh`、`session_capped`）的账号不会被探测。尝试次数和探测时间仅保存在内存中；重启不会解除人工审核或清除续期结果未知标记。
+「风险事件」和账号管理中的「探测恢复」对应 `POST /admin/accounts/probe-recover`，传 `{"uid":"one"}` 或 `{"uids":["one","two"]}`。手动操作可跳过扫描间隔，但不绕过续期次数上限（`recovery_max_auth_attempts` 为保护一次性刷新令牌轮换的硬上限，达上限后需重新授权）、限流、冷却、停用、任务暂停或出站开关。任务中心「异常自动恢复 → 立即执行」在没有可探测账号时会按原因分类说明并给出跳转按钮；账号池列表和「管理账号」弹窗也为待人工确认账号直接提供「确认恢复」入口，为需重新授权账号提供「重新授权」入口。使用中的账号、人工审核、续期结果未知以及登录遭永久拒绝（`200001`、`200003`、`200009`、`invalid_refresh`、`session_capped`）的账号不会被探测。尝试次数和探测时间仅保存在内存中；重启不会解除人工审核或清除续期结果未知标记。
 
 ### 社区活动
 
@@ -649,7 +650,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
 | `model_aliases` | `{}` | 模型别名映射，支持 `前缀*` 通配 |
 | `model_limits` | `{}` | 每模型 `rpm`、`max_concurrent` 和 `cooldown_seconds`，均为非负整数。提交完整映射替换，`null` 或 `{}` 清空 |
-| `model_denied_cooldown_seconds` | `1800` | `200114` 模型服务拒绝冷却秒数，范围 `0–86400`；`0` 恢复人工审核 |
+| `model_denied_cooldown_seconds` | `1800` | 模型推理请求收到 `200114` 时的模型服务拒绝冷却秒数，范围 `0–86400`；`0` 恢复人工审核。拉取模型目录 `/model_catalog` 的 `200114` 不受此值影响，统一走缓存回退与 5 分钟目录退避 |
 | `json_stream_fallback` | `false` | 将完整 OpenAI JSON 响应转成 SSE |
 | `chat_failover` | `false` | 允许对话在未发出的拨号失败、指定积分拒绝（402 + `1000007`/`14018`）或上游 HTTP 429 限流时换号重试 |
 | `chat_failover_5xx` | `false` | 「对话故障切换」子开关。需主开关开启且 `chat_failover_retries > 0`，允许普通上游 HTTP 5xx 换号，可能导致重复生成或扣费 |
@@ -700,8 +701,8 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
   - 交互登录：`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/start`、`oauth/poll`、`oauth/callback`、`oauth/cancel`
   - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`probe-recover`、`tasks`
   - 属性修改：`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`
-  - `clear-model-cooldown`：传 `{"uid":"one","model":"sn-ok"}`，`model` 为空字符串时清除此账号的全部模型冷却。不改变人工审核、账号限流或近 10 分钟的 `recent_429` 计数。`/admin/state` 的 `model_cooldowns` 只返回尚未到期的模型及 Unix 秒时间戳。
-  - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断并保留 HTTP 错误状态。`results` 中列出已完成和失败的项，未执行的项标记为 `skipped:true`。
+  - `clear-model-cooldown`：传 `{"uid":"one","model":"sn-ok"}`，`model` 为空字符串时清除此账号的全部模型冷却。不改变人工审核、账号限流或近 10 分钟的 `recent_429` 计数。`/admin/state` 的 `model_cooldowns` 只返回尚未到期的模型及 Unix 秒时间戳，并附带对应的 `model_cooldown_reasons`（`429` 或 `200114`）与 `model_cooldown_labels`（展示用模型名）。
+  - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；**同步 HTTP 接口**若遇 429、人工保护码或停止出站，会提前中断并保留 HTTP 错误状态。`results` 中列出已完成和失败的项，未执行的项标记为 `skipped:true`。异步任务中心（`/admin/jobs/start`）对本地单账号拦截会继续执行后续账号，仅上游非本地拒绝或停止出站中止后续。
 
 账号字段校验注意：`weight` 须为 `1–100` 整数；`reserve_credits` 须为非负数；`disabled_models` 须为字符串数组且元素不能为空（传 `[]` 清空，不支持 `null`）。
 

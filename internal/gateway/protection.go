@@ -365,6 +365,13 @@ func (t *permit) observe(p *problem) {
 	if p.Status == 401 {
 		p.authVersion = t.version
 	}
+	if t.a != nil && p.Code == "200114" && t.kind == "catalog" {
+		// A model_catalog 200114 restricts catalog listing, not the whole account.
+		// Avoid routing it through model-less penalizeModel which marks Hold=review.
+		p.Handled = true
+		t.g.audit(obj{"event": "model_denied", "request_id": t.requestID, "kind": t.kind, "account": t.a.UID, "status": p.Status, "code": p.Code, "background": t.background})
+		return
+	}
 	if t.a != nil && (restricted(p.Code) || p.Status == 429 || p.Status == 402) {
 		p.clientModel = t.clientModel
 		t.g.penalizeModel(t.a, t.model, p)

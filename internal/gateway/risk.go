@@ -286,11 +286,13 @@ func (g *gateway) penalizeModel(a *account, model string, p *problem) {
 		p.Wait = int64(c.ModelDeniedCooldown)
 		p.Message = "上游拒绝了该模型服务，模型暂时冷却"
 		a.coolModelLocked(key, now, p.Wait)
+		a.setModelCooldownMetaLocked(key, model, "200114")
 		event = "limited"
 		return
 	}
 	if key != "" && p.Status == 429 && !restricted(p.Code) {
 		a.rateLimitModelLocked(c, key, now, p)
+		a.setModelCooldownMetaLocked(key, model, "429")
 		event = "limited"
 		if a.rateErrCount == 1 {
 			return

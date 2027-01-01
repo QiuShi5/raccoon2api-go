@@ -360,6 +360,9 @@ type account struct {
 	calls                                            []time.Time
 	picks                                            int64
 	modelCooldowns                                   map[string]int64
+	modelCooldownReasons                             map[string]string
+	modelCooldownLabels                              map[string]string
+	catalogDeniedUntil                               int64
 	rateErrCount                                     int
 	recent429                                        []time.Time
 	lastUsed                                         time.Time
@@ -700,6 +703,7 @@ func (g *gateway) commitAccountLocked(d Account) error {
 		a.version++
 		a.catalogErr = nil
 		a.catalogFinished = time.Time{}
+		a.catalogDeniedUntil = 0
 		a.models = nil
 		a.fetched = time.Time{}
 	}
