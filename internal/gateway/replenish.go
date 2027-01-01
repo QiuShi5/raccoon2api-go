@@ -41,6 +41,18 @@ type feihuConfig struct {
 	IncludeHK                bool     `json:"include_hk"`                 // Optional Feihu hk=1 (mix HK SIM cards into pool)
 }
 
+type feihuPendingOrder struct {
+	Reference string `json:"reference"`
+	CreatedAt int64  `json:"created_at"`
+	ProjectID int    `json:"project_id"`
+	OrderID   string `json:"order_id,omitempty"`
+}
+
+type feihuDiskConfig struct {
+	feihuConfig
+	PendingOrder *feihuPendingOrder `json:"pending_order,omitempty"`
+}
+
 func defaultFeihuConfig() feihuConfig {
 	return feihuConfig{
 		Enabled:              true,
@@ -62,18 +74,20 @@ type replenishLogEntry struct {
 }
 
 type replenishStatus struct {
-	Running     bool                `json:"running"`
-	Phase       string              `json:"phase"` // idle | running | ok | failed
-	Message     string              `json:"message"`
-	Attempt     int                 `json:"attempt"`
-	MaxAttempts int                 `json:"max_attempts"`
-	LastRunAt   int64               `json:"last_run_at"`
-	LastResult  string              `json:"last_result"`
-	LastError   string              `json:"last_error"`
-	NextRetryAt int64               `json:"next_retry_at"`
-	NextAutoAt  int64               `json:"next_auto_at"`
-	LastUID     string              `json:"last_uid"`
-	Logs        []replenishLogEntry `json:"logs"`
+	Running      bool                `json:"running"`
+	Phase        string              `json:"phase"` // idle | running | ok | failed
+	Message      string              `json:"message"`
+	Attempt      int                 `json:"attempt"`
+	NoPhoneWaits int                 `json:"no_phone_waits"`
+	PendingOrder *feihuPendingOrder  `json:"pending_order,omitempty"`
+	MaxAttempts  int                 `json:"max_attempts"`
+	LastRunAt    int64               `json:"last_run_at"`
+	LastResult   string              `json:"last_result"`
+	LastError    string              `json:"last_error"`
+	NextRetryAt  int64               `json:"next_retry_at"`
+	NextAutoAt   int64               `json:"next_auto_at"`
+	LastUID      string              `json:"last_uid"`
+	Logs         []replenishLogEntry `json:"logs"`
 }
 
 type replenishState struct {
@@ -85,10 +99,13 @@ type replenishState struct {
 	automatic     bool
 	configErr     error
 	maxLogEntries int
+	claimRuns     sync.Map
 	// Overridable hooks for unit tests.
 	smsSendOverride  func(ctx context.Context, rt route, phone, captcha string) error
 	smsLoginOverride func(ctx context.Context, rt route, phone, code string) (string, error)
 	browserRunner    browserRunnerFunc
+	now              func() time.Time
+	sleep            func(context.Context, time.Duration)
 }
 
 const (
@@ -176,9 +193,18 @@ func (g *gateway) syncFeihuLogLimit() {
 	rs.mu.Unlock()
 }
 
+func sleepReplenish(ctx context.Context, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
 func (g *gateway) feihuState() *replenishState {
 	g.replenishOnce.Do(func() {
-		rs := &replenishState{fc: newFeihuClient(), cfg: defaultFeihuConfig(), maxLogEntries: g.logMaxEntries()}
+		rs := &replenishState{fc: newFeihuClient(), cfg: defaultFeihuConfig(), maxLogEntries: g.logMaxEntries(), now: time.Now, sleep: sleepReplenish}
 		rs.fc.owner = g
 		rs.status.MaxAttempts = rs.cfg.MaxAttempts
 		g.replenish = rs
@@ -194,16 +220,17 @@ func (g *gateway) loadFeihuConfig() error {
 	rs := g.feihuState()
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	cfg := defaultFeihuConfig()
+	disk := feihuDiskConfig{feihuConfig: defaultFeihuConfig()}
 	b, err := os.ReadFile(rs.path(g))
 	if err == nil {
-		if decode(b, &cfg) != nil || strings.TrimSpace(string(b)) == "null" {
+		if decode(b, &disk) != nil || strings.TrimSpace(string(b)) == "null" {
 			return errors.New("invalid feihu.json")
 		}
 	} else if !os.IsNotExist(err) {
 		return errors.New("cannot read feihu.json")
 	}
-	cfg, err = sanitizeFeihuConfig(cfg)
+	rs.status.PendingOrder = disk.PendingOrder
+	cfg, err := sanitizeFeihuConfig(disk.feihuConfig)
 	if err != nil {
 		return err
 	}
@@ -222,7 +249,7 @@ func (rs *replenishState) configureLocked(g *gateway, cfg feihuConfig, persist b
 		}
 	}
 	if persist {
-		if err := atomicSave(rs.path(g), cfg); err != nil {
+		if err := atomicSave(rs.path(g), feihuDiskConfig{cfg, rs.status.PendingOrder}); err != nil {
 			return errors.New("无法保存飞狐配置")
 		}
 	}
@@ -239,6 +266,32 @@ func (rs *replenishState) configureLocked(g *gateway, cfg feihuConfig, persist b
 	rs.cfg, rs.fc, rs.configErr = cfg, fc, nil
 	rs.status.MaxAttempts = cfg.MaxAttempts
 	return nil
+}
+
+func (rs *replenishState) savePendingLocked(g *gateway, pending *feihuPendingOrder) error {
+	if err := atomicSave(rs.path(g), feihuDiskConfig{rs.cfg, pending}); err != nil {
+		return localFailure(503, "order_storage", "无法保存飞狐订单状态，请检查数据目录")
+	}
+	rs.status.PendingOrder = pending
+	return nil
+}
+
+func (rs *replenishState) verifyOrder(g *gateway, reference string) error {
+	rs.mu.Lock()
+	pending := rs.status.PendingOrder
+	if rs.status.Running || pending == nil || reference == "" || reference != pending.Reference {
+		rs.mu.Unlock()
+		return errors.New("请停止补号并核实待确认订单编号")
+	}
+	err := rs.savePendingLocked(g, nil)
+	if err == nil {
+		rs.appendLogLocked(replenishLogEntry{OK: true, Reason: "已人工核实取号结果：" + reference})
+	}
+	rs.mu.Unlock()
+	if err == nil {
+		g.audit(obj{"event": "feihu_order_verified", "reference": reference})
+	}
+	return err
 }
 
 func sanitizeFeihuConfig(c feihuConfig) (feihuConfig, error) {
@@ -315,8 +368,8 @@ func (g *gateway) feihuPublicState() obj {
 	configError := rs.configErr != nil
 	st.Logs = append([]replenishLogEntry{}, st.Logs...)
 	maxLogs := rs.logCapLocked()
+	now := rs.now().Unix()
 	rs.mu.Unlock()
-	now := time.Now().Unix()
 	if st.NextRetryAt > 0 && now >= st.NextRetryAt {
 		st.NextRetryAt = 0
 	}
@@ -335,6 +388,7 @@ func (g *gateway) feihuPublicState() obj {
 	for _, p := range g.cfg.Slots {
 		proxies = append(proxies, obj{"id": p.ID, "name": p.Name, "enabled": p.Enabled, "url": maskProxyDisplay(p.URL)})
 	}
+	usable, dispatchable := g.replenishAccountCountsLocked(now)
 	g.mu.Unlock()
 	return obj{
 		"ok": true,
@@ -359,12 +413,13 @@ func (g *gateway) feihuPublicState() obj {
 			"isp":                        cfg.ISP,
 			"include_hk":                 cfg.IncludeHK,
 		},
-		"log_max_entries":  maxLogs,
-		"outbound_stopped": stopped,
-		"proxies":          proxies,
-		"status":           st,
-		"browser":          detectBrowserInfo(),
-		"usable_accounts":  g.usableAccountCount(),
+		"log_max_entries":       maxLogs,
+		"outbound_stopped":      stopped,
+		"proxies":               proxies,
+		"status":                st,
+		"browser":               detectBrowserInfo(),
+		"usable_accounts":       usable,
+		"dispatchable_accounts": dispatchable,
 	}
 }
 
@@ -382,18 +437,35 @@ func maskProxyDisplay(raw string) string {
 func (g *gateway) usableAccountCount() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now().Unix()
-	n := 0
-	for _, a := range g.accounts {
-		if !a.Disabled && a.Hold == "" && a.Until <= now {
-			n++
+	usable, _ := g.replenishAccountCountsLocked(time.Now().Unix())
+	return usable
+}
+
+func (g *gateway) replenishAccountCountsLocked(now int64) (usable, dispatchable int) {
+	enabled := make(map[string]bool, len(g.cfg.Slots))
+	for _, slot := range g.cfg.Slots {
+		enabled[slot.ID] = slot.Enabled
+	}
+	for _, acct := range g.accounts {
+		if acct.Disabled || acct.storageError || acct.Hold != "" || acct.Slot != "" && !enabled[acct.Slot] {
+			continue
+		}
+		if acct.Until > now && acct.Until > acct.RateUntil {
+			continue
+		}
+		usable++
+		if acct.RateUntil <= now && acct.recovery == nil {
+			dispatchable++
 		}
 	}
-	return n
+	return usable, dispatchable
 }
 
 // updateFeihuSettings applies PATCH-like updates from the admin panel.
 func (g *gateway) updateFeihuSettings(m obj) error {
+	if reference, ok := m["verified_order"].(string); ok && len(m) == 1 {
+		return g.feihuState().verifyOrder(g, reference)
+	}
 	if err := checkKeys(m, feihuKeys, "feihu."); err != nil {
 		return err
 	}
@@ -556,11 +628,20 @@ func (g *gateway) resolveReplenishProxy(override string) (slotID, proxyURL strin
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	counts := map[string]int{}
+	for _, acct := range g.accounts {
+		if !acct.Disabled {
+			counts[acct.Slot]++
+		}
+	}
 	if pref != "" {
 		for _, p := range g.cfg.Slots {
 			if p.ID == pref {
 				if !p.Enabled {
 					return "", "", fmt.Errorf("指定代理 %s 已停用", pref)
+				}
+				if p.Max > 0 && counts[p.ID] >= p.Max {
+					return "", "", fmt.Errorf("指定代理 %s 容量已满", pref)
 				}
 				// Use the slot-seeded expansion so the browser bridge exits on the
 				// exact same URL as clientLocked(slotID) used for send_sms.
@@ -576,12 +657,6 @@ func (g *gateway) resolveReplenishProxy(override string) (slotID, proxyURL strin
 	// Auto pick: enabled slot with fewest active accounts (matching gateway scheduling).
 	best := ""
 	bestCount := 1 << 30
-	counts := map[string]int{}
-	for _, a := range g.accounts {
-		if !a.Disabled {
-			counts[a.Slot]++
-		}
-	}
 	for _, p := range g.cfg.Slots {
 		if !p.Enabled {
 			continue
@@ -681,17 +756,85 @@ func isDailyLimitError(err error) bool {
 }
 
 func isReplenishOrderRetryable(err error) bool {
-	return errors.Is(err, errOrderUnknown) || errors.Is(err, errNoPhoneAvailable)
+	return errors.Is(err, errNoPhoneAvailable) && !errors.Is(err, errOrderUnknown)
+}
+
+func (g *gateway) checkReplenishStorage() error {
+	probe, err := os.CreateTemp(filepath.Join(g.dir, "raccoon"), ".replenish-")
+	if err == nil {
+		_, err = probe.WriteString("{}")
+		closeErr := probe.Close()
+		removeErr := os.Remove(probe.Name())
+		err = errors.Join(err, closeErr, removeErr)
+	}
+	if err != nil {
+		return localFailure(503, "account_storage", "账号目录不可写，请检查数据目录和磁盘空间")
+	}
+	return nil
+}
+
+func (g *gateway) acquireReplenishOrder(ctx context.Context, fc *feihuClient, user, pass string, pid int, remaining *int) (*feihuOrder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := g.checkReplenishStorage(); err != nil {
+		return nil, err
+	}
+	rs := g.feihuState()
+	rs.mu.Lock()
+	if rs.status.PendingOrder != nil {
+		rs.mu.Unlock()
+		return nil, fmt.Errorf("%w，请先核实上次取号结果", errOrderUnknown)
+	}
+	pending := feihuPendingOrder{Reference: nonce(12), CreatedAt: rs.now().Unix(), ProjectID: pid}
+	err := rs.savePendingLocked(g, &pending)
+	rs.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	(*remaining)--
+	order, err := fc.startOrder(ctx, user, pass, pid)
+	uncertain := errors.Is(err, errOrderUnknown) || errors.Is(err, errOrderInterrupted)
+	rs.mu.Lock()
+	var saveErr error
+	if uncertain {
+		message := "取号结果待人工核实，核对编号：" + pending.Reference
+		if order != nil && order.OrderID != "" {
+			updated := pending
+			updated.OrderID = order.OrderID
+			message += "，飞狐订单号：" + strconv.Quote(updated.OrderID)
+			saveErr = rs.savePendingLocked(g, &updated)
+		}
+		rs.appendLogLocked(replenishLogEntry{Reason: message})
+		err = fmt.Errorf("%w；%s", err, message)
+	} else {
+		if err != nil {
+			(*remaining)++
+		}
+		saveErr = rs.savePendingLocked(g, nil)
+	}
+	rs.mu.Unlock()
+	if saveErr != nil || err != nil {
+		if order != nil {
+			fc.releaseOrder(ctx, user, pass, order.OrderID)
+		}
+		return nil, errors.Join(err, saveErr)
+	}
+	return order, nil
 }
 
 // --- Single replenishment round ---
 
-func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPhase func(string)) (string, string, error) {
+func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPhase func(string), session ...browserDriver) (string, string, error) {
 	rs := g.feihuState()
 	rs.mu.Lock()
 	user, pass, enabled := rs.credentialsLocked()
 	fc := rs.fc
+	runBrowser := rs.browserRunner
 	rs.mu.Unlock()
+	if runBrowser == nil {
+		runBrowser = g.runBrowserSession
+	}
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
@@ -700,7 +843,7 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 	}
 	slotID, proxyURL, err := g.resolveReplenishProxy("")
 	if err != nil {
-		return "", "", err
+		return "", "", localFailure(503, "proxy_capacity", err.Error())
 	}
 	var client *http.Client
 	if slotID == "" {
@@ -720,29 +863,50 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 	// Pin route to the exact proxy slot (same IP as the browser proxy bridge).
 	rt := route{client: client, slot: slotID, ua: randomElectronUA()}
 
-	runBrowser := rs.browserRunner
-	if runBrowser == nil {
-		runBrowser = g.runBrowserSession
-	}
-
 	var savedUID, usedMasked string
 	maxSwitch := *remaining
-	err = runBrowser(ctx, proxyURL, func(bd browserDriver) error {
+	if maxSwitch <= 0 {
+		return "", "", errors.New("本轮换号次数已用尽")
+	}
+	acquire := func() (*feihuOrder, error) {
+		if slotID != "" && *remaining < maxSwitch {
+			if _, _, err := g.resolveReplenishProxy(slotID); err != nil {
+				return nil, localFailure(503, "proxy_capacity", err.Error())
+			}
+		}
+		pid := rs.pidValue()
+		onPhase(fmt.Sprintf("正在从飞狐取号（项目 %d）…", pid))
+		return g.acquireReplenishOrder(ctx, fc, user, pass, pid, remaining)
+	}
+	order, err := acquire()
+	if err != nil {
+		return "", "", err
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			fc.releaseOrder(ctx, user, pass, order.OrderID)
+		}
+	}
+	defer release()
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	useDriver := func(bd browserDriver) error {
 		var lastInner error
 		for sw := 0; sw < maxSwitch; sw++ {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			onPhase(fmt.Sprintf("正在从飞狐取号（项目 %d）…", rs.pidValue()))
-			order, oerr := fc.startOrder(ctx, user, pass, rs.pidValue())
-			if oerr != nil {
-				return oerr
+			if sw > 0 {
+				next, err := acquire()
+				if err != nil {
+					return err
+				}
+				order, released = next, false
 			}
-			(*remaining)--
 			masked := maskPhone(order.Phone)
-			release := func() {
-				fc.releaseOrder(ctx, user, pass, order.OrderID)
-			}
 			onPhase(fmt.Sprintf("已取号 %s，准备图形验证…", masked))
 
 			serr := bd.sendWithCaptcha(ctx, func(param string) error {
@@ -779,7 +943,10 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 			release()
 			if lerr != nil {
 				var p *problem
-				if errors.As(lerr, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+				if !errors.As(lerr, &p) {
+					return localFailure(503, "account_storage", "短信登录后保存账号失败："+lerr.Error())
+				}
+				if p.Local || p.Status == 429 || restricted(p.Code) {
 					return lerr
 				}
 				lastInner = lerr
@@ -797,7 +964,12 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 			return lastInner
 		}
 		return errors.New("本轮换号次数已用尽")
-	})
+	}
+	if len(session) != 0 && session[0] != nil {
+		err = useDriver(session[0])
+	} else {
+		err = runBrowser(ctx, proxyURL, useDriver)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -884,15 +1056,18 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 		rs.mu.Unlock()
 		return errors.New("已有补号任务正在进行中")
 	}
+	if rs.status.PendingOrder != nil {
+		rs.mu.Unlock()
+		return fmt.Errorf("%w，请先核实上次取号结果", errOrderUnknown)
+	}
 	rs.status.Running = true
 	rs.status.Phase = "running"
 	rs.status.Message = "开始补号（" + trigger + "）"
 	rs.status.Attempt = 0
+	rs.status.NoPhoneWaits = 0
+	rs.status.NextRetryAt = 0
 	rs.status.LastError = ""
-	rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: "任务启动：" + trigger, Kind: "log"})
-	if isAuto {
-		rs.status.NextRetryAt = 0
-	}
+	rs.appendLogLocked(replenishLogEntry{Time: rs.now().Unix(), OK: true, Reason: "任务启动：" + trigger, Kind: "log"})
 	ctx, cancel := context.WithTimeout(context.Background(), replenishRoundTimeout)
 	rs.automatic = isAuto
 	if isAuto {
@@ -902,14 +1077,14 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 	maxAttempts := rs.cfg.MaxAttempts
 	retryMin := rs.cfg.RetryIntervalMinutes
 	replenishMin := rs.cfg.ReplenishIntervalMinutes
+	suppliedSession := rs.browserRunner
 	rs.mu.Unlock()
 
-	go func() {
-		defer cancel()
+	uid, phone := "", ""
+	runRound := func(driver browserDriver) error {
 		var lastErr error
-		uid, phone := "", ""
 		remaining := replenishmentMaxOrders
-		for attempt := 1; remaining > 0; attempt++ {
+		for attempt := 1; remaining > 0; {
 			if ctx.Err() != nil {
 				if lastErr == nil || !isReplenishOrderRetryable(lastErr) {
 					lastErr = errors.New("任务已取消")
@@ -917,14 +1092,11 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 				break
 			}
 			attemptLabel := fmt.Sprintf("第 %d/%d 次", attempt, maxAttempts)
-			if attempt > maxAttempts {
-				attemptLabel = fmt.Sprintf("取号重试第 %d 次", attempt-maxAttempts)
-			}
 			rs.mu.Lock()
 			rs.status.Attempt = attempt
 			rs.status.MaxAttempts = maxAttempts
 			if attempt > 1 {
-				rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: "开始" + attemptLabel + "…"})
+				rs.appendLogLocked(replenishLogEntry{Time: rs.now().Unix(), OK: true, Reason: "开始" + attemptLabel + "…"})
 			}
 			rs.mu.Unlock()
 
@@ -934,13 +1106,12 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 				if rs.status.Running {
 					msg := fmt.Sprintf("[%s] %s", attemptLabel, p)
 					rs.status.Message = msg
-					rs.appendLogLocked(replenishLogEntry{Time: time.Now().Unix(), OK: true, Reason: msg})
+					rs.appendLogLocked(replenishLogEntry{Time: rs.now().Unix(), OK: true, Reason: msg})
 				}
 				rs.mu.Unlock()
-			})
+			}, driver)
 			if err == nil {
-				lastErr = nil
-				break
+				return nil
 			}
 			lastErr = err
 			log.Printf("[feihu-replenish] %s failed", attemptLabel)
@@ -951,54 +1122,64 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 				rs.appendLogLocked(replenishLogEntry{OK: false, Reason: failMsg, Kind: "log"})
 			}
 			rs.mu.Unlock()
-			if isReplenishOrderRetryable(err) {
-				msg := fmt.Sprintf("取号暂时不可用：%s，1 分钟后自动重试（最长 1 小时）", err.Error())
-				rs.mu.Lock()
-				if rs.status.Running {
-					rs.status.Message = msg
-					rs.status.NextRetryAt = time.Now().Add(replenishOrderRetryInterval).Unix()
-					rs.appendLogLocked(replenishLogEntry{OK: true, Reason: msg, Kind: "log"})
-				}
-				rs.mu.Unlock()
-				timer := time.NewTimer(replenishOrderRetryInterval)
-				select {
-				case <-ctx.Done():
-					if errors.Is(ctx.Err(), context.Canceled) {
-						lastErr = ctx.Err()
-					}
-					_ = timer.Stop()
-					continue
-				case <-timer.C:
-				}
-				continue
-			}
-			var p *problem
-			if errors.As(err, &p) && (p.Local || p.Status == 429 || restricted(p.Code)) {
+			if errors.Is(err, errOrderUnknown) || errors.Is(err, errFeihuRejected) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				break
+			}
+			var issue *problem
+			if errors.As(err, &issue) && (issue.Local || issue.Status == 429 || restricted(issue.Code)) {
+				break
+			}
+			if isReplenishOrderRetryable(err) {
+				rs.mu.Lock()
+				rs.status.NoPhoneWaits++
+				msg := fmt.Sprintf("第 %d 次等待号码：%s，1 分钟后自动重试（最长 1 小时）", rs.status.NoPhoneWaits, err.Error())
+				rs.status.Message = msg
+				rs.status.NextRetryAt = rs.now().Add(replenishOrderRetryInterval).Unix()
+				rs.appendLogLocked(replenishLogEntry{OK: true, Reason: msg, Kind: "log"})
+				rs.mu.Unlock()
+				rs.sleep(ctx, replenishOrderRetryInterval)
+				rs.mu.Lock()
+				rs.status.NextRetryAt = 0
+				rs.mu.Unlock()
+				continue
 			}
 			if attempt >= maxAttempts {
 				break
 			}
+			attempt++
+		}
+		return lastErr
+	}
+	go func() {
+		defer cancel()
+		var lastErr error
+		if suppliedSession == nil {
+			lastErr = runRound(nil)
+		} else if _, proxy, err := g.resolveReplenishProxy(""); err != nil {
+			lastErr = err
+		} else {
+			lastErr = suppliedSession(ctx, proxy, runRound)
 		}
 
 		rs.mu.Lock()
 		rs.status.Running = false
+		rs.status.NextRetryAt = 0
 		rs.cancel = nil
 		if errors.Is(ctx.Err(), context.Canceled) {
 			lastErr = ctx.Err()
 		} else if lastErr != nil && ctx.Err() != nil && !isReplenishOrderRetryable(lastErr) {
 			lastErr = ctx.Err()
 		}
-		rs.status.LastRunAt = time.Now().Unix()
+		now := rs.now()
+		rs.status.LastRunAt = now.Unix()
 		if lastErr == nil {
 			rs.status.Phase = "ok"
 			rs.status.Message = fmt.Sprintf("补号成功，账号 %s 已加入账号池", uid)
 			rs.status.LastUID = uid
 			rs.status.LastResult = "ok"
 			rs.status.LastError = ""
-			rs.status.NextRetryAt = 0
 			if replenishMin > 0 {
-				rs.status.NextAutoAt = time.Now().Add(time.Duration(replenishMin) * time.Minute).Unix()
+				rs.status.NextAutoAt = now.Add(time.Duration(replenishMin) * time.Minute).Unix()
 			} else {
 				rs.status.NextAutoAt = 0
 			}
@@ -1018,8 +1199,8 @@ func (g *gateway) startReplenish(trigger string, isAuto bool) error {
 			rs.status.LastResult = "failed"
 			rs.status.LastError = msg
 			rs.status.NextAutoAt = 0
-			if isAuto {
-				rs.status.NextRetryAt = time.Now().Add(time.Duration(retryMin) * time.Minute).Unix()
+			if isAuto && rs.status.PendingOrder == nil {
+				rs.status.NextRetryAt = now.Add(time.Duration(retryMin) * time.Minute).Unix()
 			}
 			rs.appendLogLocked(replenishLogEntry{OK: false, Phone: phone, Reason: msg, Kind: "summary"})
 		}
@@ -1058,7 +1239,7 @@ func (g *gateway) feihuSchedulerLoop(ctx context.Context) {
 func (g *gateway) checkAutoReplenish() {
 	rs := g.feihuState()
 	rs.mu.Lock()
-	autoOn := rs.cfg.AutoReplenish && rs.cfg.Enabled
+	autoOn := rs.cfg.AutoReplenish && rs.cfg.Enabled && rs.status.PendingOrder == nil
 	minAcc := rs.cfg.MinAccounts
 	nextRetry := rs.status.NextRetryAt
 	nextAuto := rs.status.NextAutoAt
@@ -1066,11 +1247,11 @@ func (g *gateway) checkAutoReplenish() {
 	lastRun := rs.status.LastRunAt
 	lastResult := rs.status.LastResult
 	running := rs.status.Running
+	now := rs.now().Unix()
 	rs.mu.Unlock()
 	if !autoOn || minAcc <= 0 || running {
 		return
 	}
-	now := time.Now().Unix()
 	if nextRetry > 0 && now < nextRetry {
 		return
 	}

@@ -139,8 +139,8 @@ func TestClaimTicketStrictOriginSingleUseTTLAndScript(t *testing.T) {
 	if expired.Code != http.StatusNotFound {
 		t.Fatalf("expired ticket status = %d", expired.Code)
 	}
-	script := adminClaimRequest(g, http.MethodGet, "/claim/stay.user.js", nil, "")
-	if script.Code != http.StatusOK || script.Header().Get("Cache-Control") != "no-store" || !strings.Contains(script.Body.String(), "@match        https://xiaohuanxiong.com/work/home*") || !strings.Contains(script.Body.String(), g.origin) || !strings.Contains(script.Body.String(), "/claim/bm/") {
+	script := adminClaimRequest(g, http.MethodGet, g.localOrigin()+"/claim/stay.user.js", nil, "")
+	if script.Code != http.StatusOK || script.Header().Get("Cache-Control") != "no-store" || !strings.Contains(script.Body.String(), "@match        https://xiaohuanxiong.com/work/home*") || !strings.Contains(script.Body.String(), g.localOrigin()) || strings.Contains(script.Body.String(), g.origin) || !strings.Contains(script.Body.String(), "/claim/bm/") {
 		t.Fatalf("bad script response: %d %s", script.Code, script.Body)
 	}
 	if strings.Contains(script.Body.String(), "up-token") {

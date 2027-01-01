@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -28,44 +29,39 @@ func (g *gateway) callback(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "授权成功，可以关闭此页面。")
 }
 func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
-	started := time.Now()
-	automatic := ctx.Value(backgroundKey{}) == true
-	var (
-		status string
-		m      obj
-		p      *problem
-	)
-	func() {
-		a.claimMu.Lock()
-		defer a.claimMu.Unlock()
-		status, m, p = g.dailyStatus(ctx, a)
-	}()
+	ctx = context.WithValue(ctx, creditCheckKey{}, true)
+	run, p := g.beginClaimRun(ctx, a)
 	if p != nil {
-		g.recordCheckin(started, checkinAccountSummary{UID: a.UID, Status: "failed", Attempts: 1, Error: p.Code}, automatic)
 		return nil, p
 	}
-	browserTried := false
-	if status == "manual_required" {
+	defer g.endClaimRun(a, run)
+	a.claimMu.Lock()
+	status, m, p := g.dailyStatus(ctx, a)
+	a.claimMu.Unlock()
+	if p != nil {
+		g.recordCheckin(time.Now(), checkinAccountSummary{UID: a.UID, Status: "failed", Attempts: 1, Error: p.Code}, run.automatic)
+		return nil, p
+	}
+	if status == "manual_required" && (!run.automatic || g.config().CheckinAutoBrowser) {
 		// Try direct claim via the gateway's Chromium session first (Aliyun often
 		// passes with frictionless verification without any manual slider drag).
 		// Only when it cannot complete do we fall back to manual_required so the
 		// panel shows the manual slider claim button.
-		browserTried = true
 		timeout := 45 * time.Second
-		if ctx.Value(backgroundKey{}) == true {
+		if run.automatic {
 			timeout = 35 * time.Second
 		}
 		bctx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
 		res, berr := g.browserClaimPage(bctx, a, timeout, nil)
 		cancel()
+		a.claimMu.Lock()
+		defer a.claimMu.Unlock()
+		if run.result != nil {
+			return run.result, run.issue
+		}
 		if berr == nil && str(res["status"]) == "claimed" {
 			status = "claimed"
-			pts := res["granted_points"]
-			if pts == nil {
-				pts = res["points"]
-			}
-			m = obj{"points": pts, "business_date": time.Now().In(beijing).Format(time.DateOnly)}
-			_, _ = g.balanceForce(ctx, a, true)
+			m = obj{"points": number(first(res, "granted_points", "points")), "business_date": time.Now().In(beijing).Format(time.DateOnly)}
 		} else {
 			if berr != nil {
 				m["browser_error"] = berr.Error()
@@ -82,12 +78,24 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 		}
 	}
 	row := checkinAccountSummary{UID: a.UID, Status: status, Points: number(m["points"]), Attempts: 1}
-	g.recordCheckin(started, row, automatic)
-	balance, p := g.balanceForce(ctx, a, true)
-	if p != nil {
-		return obj{"status": status}, p
+	g.recordCheckin(time.Now(), row, run.automatic)
+	g.saveClaimStatus(a, status)
+	if status == "manual_required" {
+		g.alertManualRequired(a)
 	}
+	balance, p := g.balanceForce(ctx, a, true)
+	out := obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}
+	for _, key := range []string{"browser_error", "browser_status"} {
+		if m[key] != nil {
+			out[key] = m[key]
+		}
+	}
+	return out, p
+}
+
+func (g *gateway) saveClaimStatus(a *account, status string) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.accounts[a.UID] == a {
 		d := a.Account
 		d.Claim = status
@@ -95,21 +103,8 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 			log.Print(err)
 		}
 	}
-	g.mu.Unlock()
-	out := obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}
-	if browserTried {
-		if be := m["browser_error"]; be != nil {
-			out["browser_error"] = be
-		}
-		if bs := m["browser_status"]; bs != nil {
-			out["browser_status"] = bs
-		}
-	}
-	return out, nil
 }
 
-// One bounded worker prevents sweeps from overlapping each other or accumulating
-// a goroutine per account. Recheck all switches after the job leaves the queue.
 type maintenance struct {
 	account *account
 	name    string
@@ -366,18 +361,22 @@ func (g *gateway) maintain(ctx context.Context, job maintenance) {
 	}
 	g.penalize(a, p)
 }
+func (g *gateway) maintenanceWorker(ctx context.Context, queue <-chan maintenance) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-queue:
+			g.maintain(ctx, job)
+		}
+	}
+}
+
 func (g *gateway) scheduler(ctx context.Context) {
 	queue := make(chan maintenance, 16)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case job := <-queue:
-				g.maintain(ctx, job)
-			}
-		}
-	}()
+	checkins := make(chan maintenance, 16)
+	go g.maintenanceWorker(ctx, queue)
+	go g.maintenanceWorker(ctx, checkins)
 	lastRun := map[string]time.Time{}
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -428,6 +427,15 @@ func (g *gateway) scheduler(ctx context.Context) {
 						if !due {
 							continue
 						}
+					}
+					if name == "checkin" {
+						select {
+						case checkins <- maintenance{a, name}:
+						case <-ctx.Done():
+							return
+						default:
+						}
+						continue
 					}
 					select {
 					case queue <- maintenance{a, name}:
@@ -580,22 +588,32 @@ func writeJSONLinesAtomic(path string, lines [][]byte) error {
 	return os.Rename(f.Name(), path)
 }
 
+const (
+	usageJournalLimit = 32 << 20
+	usageCompactLimit = 24 << 20
+)
+
 func (g *gateway) compactUsageLocked(maxEntries int) {
-	if len(g.usageRows) > maxEntries {
-		drop := len(g.usageRows) - maxEntries
-		clear(g.usageRows[:drop])
-		g.usageRows = append([]obj(nil), g.usageRows[drop:]...)
+	lines := make([][]byte, 0, min(maxEntries, len(g.usageRows)))
+	remaining := usageCompactLimit
+	for index := len(g.usageRows) - 1; index >= 0 && len(lines) < maxEntries; index-- {
+		line := encode(g.usageRows[index])
+		remaining -= len(line) + 1
+		if remaining < 0 {
+			break
+		}
+		lines = append(lines, line)
 	}
-	lines := make([][]byte, 0, len(g.usageRows))
-	for _, row := range g.usageRows {
-		lines = append(lines, encode(row))
-	}
+	slices.Reverse(lines)
 	path := filepath.Join(g.dir, "usage.jsonl")
 	if err := writeJSONLinesAtomic(path, lines); err != nil {
 		log.Print("usage compaction failed")
 		return
 	}
 	_ = os.Remove(path + ".1")
+	if drop := len(g.usageRows) - len(lines); drop > 0 {
+		g.usageRows = slices.Clone(g.usageRows[drop:])
+	}
 	g.usageDiskLines = len(lines)
 }
 
@@ -610,7 +628,8 @@ func (g *gateway) record(row obj) {
 		return
 	}
 	path := filepath.Join(g.dir, "usage.jsonl")
-	if f, e := os.Stat(path); e == nil && f.Size() > 32<<20 {
+	line := append(encode(row), '\n')
+	if info, err := os.Stat(path); len(line) > usageJournalLimit || err == nil && info.Size()+int64(len(line)) > usageJournalLimit {
 		g.compactUsageLocked(maxEntries)
 		return
 	}
@@ -620,7 +639,7 @@ func (g *gateway) record(row obj) {
 		return
 	}
 	defer f.Close()
-	if _, e = f.Write(append(encode(row), '\n')); e != nil {
+	if _, e = f.Write(line); e != nil {
 		log.Print("usage write failed")
 	}
 }
@@ -714,16 +733,26 @@ func (g *gateway) rememberUsageLocked(row obj, maxEntries int) {
 }
 func (g *gateway) loadUsage() {
 	maxEntries := g.logMaxEntries()
+	compact, complete := false, true
 	for _, suffix := range []string{".1", ""} {
 		f, e := os.Open(filepath.Join(g.dir, "usage.jsonl"+suffix))
 		if e != nil {
+			if !os.IsNotExist(e) {
+				complete = false
+			}
 			continue
 		}
-		if st, e := f.Stat(); e == nil && st.Size() > 32<<20 {
-			_, _ = f.Seek(-(32 << 20), io.SeekEnd)
+		if suffix != "" {
+			compact = true
+		}
+		if info, err := f.Stat(); err == nil && info.Size() > usageJournalLimit {
+			compact = true
+			if _, err := f.Seek(-usageJournalLimit, io.SeekEnd); err != nil {
+				complete = false
+			}
 		}
 		s := bufio.NewScanner(f)
-		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		s.Buffer(make([]byte, 0, 64*1024), usageJournalLimit)
 		for s.Scan() {
 			g.usageDiskLines++
 			var row obj
@@ -731,6 +760,12 @@ func (g *gateway) loadUsage() {
 				g.rememberUsageLocked(row, maxEntries)
 			}
 		}
+		if s.Err() != nil {
+			complete = false
+		}
 		f.Close()
+	}
+	if complete && (compact || g.usageDiskLines > maxEntries) {
+		g.compactUsageLocked(maxEntries)
 	}
 }

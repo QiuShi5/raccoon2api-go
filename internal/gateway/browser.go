@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -188,6 +191,115 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
+var xvfbDisplays = struct {
+	sync.Mutex
+	used map[int]bool
+}{used: make(map[int]bool)}
+
+type xvfbDisplay struct {
+	number       int
+	socket, lock string
+}
+
+func reserveXvfbDisplay(dir string) (xvfbDisplay, error) {
+	xvfbDisplays.Lock()
+	defer xvfbDisplays.Unlock()
+	for number := 99; number < 250; number++ {
+		if xvfbDisplays.used[number] {
+			continue
+		}
+		socket := filepath.Join(dir, ".X11-unix", "X"+strconv.Itoa(number))
+		lock := filepath.Join(dir, fmt.Sprintf(".X%d-lock", number))
+		if _, err := os.Lstat(socket); !os.IsNotExist(err) {
+			continue
+		}
+		if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+			continue
+		}
+		xvfbDisplays.used[number] = true
+		return xvfbDisplay{number, socket, lock}, nil
+	}
+	return xvfbDisplay{}, errors.New("未找到可用的 Xvfb 显示编号")
+}
+
+func (display xvfbDisplay) release() {
+	xvfbDisplays.Lock()
+	delete(xvfbDisplays.used, display.number)
+	xvfbDisplays.Unlock()
+}
+
+func (display xvfbDisplay) ownedBy(pid int) bool {
+	info, err := os.Lstat(display.lock)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64 {
+		return false
+	}
+	raw, err := os.ReadFile(display.lock)
+	return err == nil && strings.TrimSpace(string(raw)) == strconv.Itoa(pid)
+}
+
+func (display xvfbDisplay) stop(cmd *exec.Cmd) {
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-done:
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
+	killed := cmd.Process.Kill() == nil
+	<-done
+	if killed && display.ownedBy(cmd.Process.Pid) {
+		_ = os.Remove(display.socket)
+		_ = os.Remove(display.lock)
+	}
+}
+
+func configureBrowserProcess(cmd *exec.Cmd) bool {
+	group := runtime.GOOS != "windows"
+	if group {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+		setGroup := reflect.ValueOf(cmd.SysProcAttr).Elem().FieldByName("Setpgid")
+		group = setGroup.CanSet()
+		if group {
+			setGroup.SetBool(true)
+		}
+	}
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = sync.OnceValue(func() error {
+		pid := cmd.Process.Pid
+		if group && pid > 1 {
+			if processes, err := os.FindProcess(-pid); err == nil {
+				defer processes.Release()
+				if err := processes.Kill(); err == nil {
+					return nil
+				}
+			}
+		} else if runtime.GOOS == "windows" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if exec.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(pid), "/T", "/F").Run() == nil {
+				return nil
+			}
+		}
+		return cmd.Process.Kill()
+	})
+	return group
+}
+
+func removeBrowserProfile(dir string) {
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+	}
+}
+
 func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run func(browserDriver) error) error {
 	browser := findChromium()
 	if browser == "" {
@@ -215,7 +327,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(profileDir)
+	defer removeBrowserProfile(profileDir)
 
 	env := os.Environ()
 	startedXvfb := false
@@ -224,34 +336,23 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		if lerr != nil {
 			return errors.New("当前为无桌面环境且未找到 Xvfb。请安装 xvfb，或使用浏览器版 Docker 镜像")
 		}
-		disp := ":99"
-		if _, serr := os.Stat("/tmp/.X11-unix/X99"); serr == nil {
-			disp = ""
-			for n := 100; n < 250; n++ {
-				if _, serr := os.Stat(fmt.Sprintf("/tmp/.X11-unix/X%d", n)); os.IsNotExist(serr) {
-					disp = ":" + strconv.Itoa(n)
-					break
-				}
-			}
+		display, err := reserveXvfbDisplay("/tmp")
+		if err != nil {
+			return err
 		}
-		if disp == "" {
-			return errors.New("未找到可用的 Xvfb 显示编号")
-		}
-		xvfb := exec.CommandContext(ctx, xvfbBin, disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp")
+		defer display.release()
+		disp := ":" + strconv.Itoa(display.number)
+		xvfb := exec.Command(xvfbBin, disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp")
 		if serr := xvfb.Start(); serr != nil {
 			return fmt.Errorf("启动 Xvfb 失败：%w", serr)
 		}
-		defer func() {
-			_ = xvfb.Process.Kill()
-			_ = xvfb.Wait()
-		}()
-		sock := fmt.Sprintf("/tmp/.X11-unix/X%s", strings.TrimPrefix(disp, ":"))
+		defer display.stop(xvfb)
 		ready := false
 		for i := 0; i < 40; i++ {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if _, serr := os.Stat(sock); serr == nil {
+			if _, serr := os.Stat(display.socket); serr == nil && display.ownedBy(xvfb.Process.Pid) {
 				ready = true
 				break
 			}
@@ -290,6 +391,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	}
 	args = append(args, origin+"/captcha.html")
 	cmd := exec.CommandContext(ctx, browser, args...)
+	group := configureBrowserProcess(cmd)
 	cmd.Env = env
 	stderrBuf := &cappedBuffer{max: 4096}
 	cmd.Stdout = io.Discard
@@ -301,8 +403,10 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	go func() { waitCh <- cmd.Wait() }()
 	exited := false
 	defer func() {
+		if group || !exited {
+			_ = cmd.Cancel()
+		}
 		if !exited {
-			_ = cmd.Process.Kill()
 			<-waitCh
 		}
 	}()
@@ -311,7 +415,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 	deadline := time.Now().Add(30 * time.Second)
 	cdpTransport := &http.Transport{Proxy: nil}
 	defer cdpTransport.CloseIdleConnections()
-	httpClient := &http.Client{Timeout: 2 * time.Second, Transport: cdpTransport}
+	httpClient := &http.Client{Timeout: 2 * time.Second, Transport: cdpTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -329,7 +433,7 @@ func (g *gateway) runBrowserSession(ctx context.Context, proxyURL string, run fu
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cdpListURL(port), nil)
 		resp, herr := httpClient.Do(req)
 		if herr == nil {
-			b, _ := io.ReadAll(resp.Body)
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			resp.Body.Close()
 			if wsURL, herr = parseCDPList(b, port); herr == nil {
 				break
@@ -360,6 +464,23 @@ type replenishBrowserDriver struct {
 	origin string
 }
 
+func (d *replenishBrowserDriver) clickVerify(ctx context.Context, path string) bool {
+	expr := `(function(){
+  if (location.pathname !== ` + string(encode(path)) + ` || location.origin !== ` + string(encode(d.origin)) + `) return;
+  const button = document.getElementById('verify');
+  if (!button || button.disabled) return;
+  for (const popup of document.querySelectorAll('#aliyunCaptcha-window-popup, #aliyunCaptcha-window, #aliyunCaptcha-sliding-wrapper, [id^="aliyunCaptcha-window"], [id*="aliyunCaptcha-sliding"]')) {
+    const style = getComputedStyle(popup);
+    if (style.display !== 'none' && style.visibility !== 'hidden' && popup.getClientRects().length && popup.offsetHeight > 0) return;
+  }
+  const rect = button.getBoundingClientRect();
+  if (rect.width && rect.height) return JSON.stringify({x:rect.x+rect.width/2,y:rect.y+rect.height/2});
+})()`
+	raw, err := d.cdp.evaluate(ctx, expr)
+	var pos struct{ X, Y float64 }
+	return err == nil && raw != "" && json.Unmarshal([]byte(raw), &pos) == nil && d.cdp.clickAt(ctx, pos.X, pos.Y) == nil
+}
+
 func (d *replenishBrowserDriver) sendWithCaptcha(ctx context.Context, sendFn func(captchaParam string) error, onPhase func(string)) error {
 	cdpCtx, cancel := context.WithTimeout(ctx, 200*time.Second)
 	defer cancel()
@@ -369,7 +490,6 @@ func (d *replenishBrowserDriver) sendWithCaptcha(ctx context.Context, sendFn fun
 	}
 	readyDeadline := time.Now().Add(200 * time.Second)
 	lastClick := time.Time{}
-	attempted := false
 	for time.Now().Before(readyDeadline) {
 		if ctx.Err() != nil {
 			return errors.New("补号任务已取消")
@@ -381,18 +501,9 @@ func (d *replenishBrowserDriver) sendWithCaptcha(ctx context.Context, sendFn fun
 		if err == nil && param != "" {
 			return d.finishCaptcha(cdpCtx, param, sendFn, onPhase)
 		}
-		enabledStr, _ := d.cdp.evaluate(cdpCtx, `(function(){var b=document.getElementById('verify');return b&&!b.disabled?'1':'0'})()`)
-		if enabledStr == "1" && (!attempted || time.Since(lastClick) > 25*time.Second) {
+		if time.Since(lastClick) > 25*time.Second && d.clickVerify(cdpCtx, "/captcha.html") {
 			onPhase("请在弹出的浏览器窗口完成滑块/拼图验证…")
-			rectRaw, err := d.cdp.evaluate(cdpCtx, `(function(){var r=document.getElementById('verify').getBoundingClientRect();return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2})})()`)
-			if err == nil && rectRaw != "" {
-				var pos struct{ X, Y float64 }
-				if json.Unmarshal([]byte(rectRaw), &pos) == nil {
-					_ = d.cdp.clickAt(cdpCtx, pos.X, pos.Y)
-					lastClick = time.Now()
-					attempted = true
-				}
-			}
+			lastClick = time.Now()
 		}
 		select {
 		case <-ctx.Done():

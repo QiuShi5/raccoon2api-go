@@ -135,6 +135,8 @@ func (acct *account) recoveryFailed(cfg Config, now time.Time, code string) {
 
 func (g *gateway) recoveredLocked(acct *account, code string) {
 	acct.lastRecoveredAt, acct.lastRecoveryReason = time.Now().Unix(), code
+	g.mu.Unlock()
+	defer g.mu.Lock()
 	g.audit(obj{"event": "recovered", "account": acct.UID, "code": code})
 }
 

@@ -172,6 +172,11 @@ func TestClaimPageTicketOriginAndDailyStatus(t *testing.T) {
 		return rw
 	}
 	hostOrigin := "http://" + htmlReq.Host
+	for _, path := range []string{"/daily-claim/start", "/daily-claim/submit"} {
+		if w := postJSON(path, g.origin, obj{"ticket": pageTicket}); w.Code != 403 {
+			t.Fatalf("upstream origin accepted for %s: %d", path, w.Code)
+		}
+	}
 
 	// CSRF: bad or missing Origin rejected before touching upstream.
 	if w := postJSON("/daily-claim/start", "https://evil.example", obj{"ticket": pageTicket}); w.Code != 403 {
@@ -194,6 +199,9 @@ func TestClaimPageTicketOriginAndDailyStatus(t *testing.T) {
 	}
 	if g.accounts["one"].Claim != "claimed" {
 		t.Fatalf("account claim status not updated: %q", g.accounts["one"].Claim)
+	}
+	if w := postJSON("/daily-claim/start", hostOrigin, obj{"ticket": pageTicket}); w.Code != 404 {
+		t.Fatalf("completed page ticket replay status = %d", w.Code)
 	}
 
 	// Invalid ticket -> 404.

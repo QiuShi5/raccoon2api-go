@@ -87,7 +87,7 @@ func (g *gateway) loadCheckinHistory() {
 
 func (g *gateway) checkinSnapshotLocked(now time.Time) checkinHistoryFile {
 	g.trimCheckinHistoryLocked(now)
-	history := checkinHistoryFile{Track: make(map[string]persistedCheckinRecord, len(g.checkinTrack)), Days: slices.Clone(g.checkinDays)}
+	history := checkinHistoryFile{Track: make(map[string]persistedCheckinRecord, len(g.checkinTrack)), Days: append([]checkinDaySummary{}, g.checkinDays...)}
 	for uid, track := range g.checkinTrack {
 		record := persistedCheckinRecord{Day: track.day, Tries: track.tries, Done: track.done, Status: track.status, Points: track.points, Error: track.err}
 		if !track.last.IsZero() {
@@ -108,19 +108,26 @@ func (g *gateway) writeCheckinHistory(history checkinHistoryFile) {
 }
 
 func (g *gateway) saveCheckinHistoryLocked(now time.Time) {
+	g.trimCheckinHistoryLocked(now)
+	if g.dir != "" {
+		go g.saveCheckinHistory(now)
+	}
+}
+
+func (g *gateway) saveCheckinHistory(now time.Time) {
 	g.checkinWriter.Lock()
 	defer g.checkinWriter.Unlock()
-	g.writeCheckinHistory(g.checkinSnapshotLocked(now))
+	g.mu.Lock()
+	history := g.checkinSnapshotLocked(now)
+	g.mu.Unlock()
+	g.writeCheckinHistory(history)
 }
 
 func (g *gateway) recordCheckin(at time.Time, row checkinAccountSummary, automatic bool) {
 	g.mu.Lock()
 	g.recordCheckinLocked(at, row, automatic)
-	history := g.checkinSnapshotLocked(at)
-	g.checkinWriter.Lock()
 	g.mu.Unlock()
-	defer g.checkinWriter.Unlock()
-	g.writeCheckinHistory(history)
+	g.saveCheckinHistory(at)
 }
 
 func (g *gateway) recordAutoCheckin(uid string, at time.Time, status string) {
@@ -129,7 +136,11 @@ func (g *gateway) recordAutoCheckin(uid string, at time.Time, status string) {
 
 func (g *gateway) markCheckinDoneLocked(uid string, at time.Time) {
 	g.recordCheckinLocked(at, checkinAccountSummary{UID: uid, Status: "claimed"}, false)
-	g.saveCheckinHistoryLocked(at)
+	if g.dir != "" {
+		g.mu.Unlock()
+		defer g.mu.Lock()
+		g.saveCheckinHistory(at)
+	}
 }
 
 func (g *gateway) recordCheckinLocked(at time.Time, row checkinAccountSummary, automatic bool) {
@@ -152,6 +163,7 @@ func (g *gateway) recordCheckinLocked(at time.Time, row checkinAccountSummary, a
 		row.Status, row.Points = "claimed", track.points
 	}
 	if row.Status == "claimed" {
+		row.Error = ""
 		track.done = true
 		if track.last.IsZero() {
 			track.last = at
