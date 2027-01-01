@@ -89,6 +89,10 @@ func newFeihuClient() *feihuClient {
 				MaxIdleConns:      16,
 				IdleConnTimeout:   60 * time.Second,
 				DisableKeepAlives: false,
+				// Feihu's CDN negotiates h2 via ALPN; a manually built
+				// Transport without this option speaks HTTP/1.1 to an h2
+				// peer and fails with malformed HTTP response errors.
+				ForceAttemptHTTP2: true,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
