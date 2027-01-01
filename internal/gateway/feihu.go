@@ -1,7 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,11 +32,11 @@ import (
 var feihuDefaultBases = []string{
 	"https://api.feihu2026.com/api/sms",
 	"https://se.feihu2026.com/api/sms",
+	"https://hk.feihu2026.xyz/api/sms",
 	"https://by.feihu2026.com/api/sms",
 	"https://dx.feihu2026.com/api/sms",
 	"https://lt.feihu2026.com/api/sms",
 	"https://yd.feihu2026.com/api/sms",
-	"https://hk.feihu2026.xyz/api/sms",
 }
 
 const feihuDefaultPID = 11825 // 办公小浣熊 (10499 = 商汤科技)
@@ -51,17 +54,22 @@ type feihuSMSResult struct {
 }
 
 type feihuClient struct {
-	mu         sync.Mutex
-	bases      []string
-	pid        int
-	token      string
-	tokenAt    time.Time
-	loginBusy  bool
-	loginDone  chan struct{}
-	pollState  map[string]feihuPollEntry
-	owner      *gateway
-	tokenKey   string
-	httpClient *http.Client
+	mu          sync.Mutex
+	bases       []string
+	pid         int
+	phoneMode   int
+	connectCode string
+	cardType    string
+	isp         string
+	includeHK   bool
+	token       string
+	tokenAt     time.Time
+	loginBusy   bool
+	loginDone   chan struct{}
+	pollState   map[string]feihuPollEntry
+	owner       *gateway
+	tokenKey    string
+	httpClient  *http.Client
 }
 
 type feihuPollEntry struct {
@@ -127,6 +135,81 @@ var (
 	errNoPhoneAvailable = errors.New("飞狐当前暂无可用号码")
 )
 
+// classifyFeihuReason maps known vendor messages to fixed, safe Chinese
+// diagnostic labels so reflected vendor text never leaks credentials or PII.
+func classifyFeihuReason(msg string) (label string, noPhone bool) {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return "", false
+	}
+	for _, kw := range []string{"无可用号码", "暂无可用号码", "暂无号码", "没有可用号码", "无号", "库存不足", "号码不足", "no phone", "no available"} {
+		if strings.Contains(s, kw) {
+			return "暂无可用号码", true
+		}
+	}
+	switch {
+	case strings.Contains(s, "余额不足") || strings.Contains(s, "insufficient"):
+		return "账户余额不足", false
+	case strings.Contains(s, "对接码") || strings.Contains(s, "专属"):
+		return "对接码配置异常或未加入", false
+	case strings.Contains(s, "模式"):
+		return "取号模式配置异常", false
+	case strings.Contains(s, "香港") || strings.Contains(s, "港卡"):
+		return "香港卡权限或参数异常", false
+	case strings.Contains(s, "频繁") || strings.Contains(s, "限流") || strings.Contains(s, "too many"):
+		return "请求过于频繁", false
+	case strings.Contains(s, "上限") || strings.Contains(s, "并发") || strings.Contains(s, "最大取号") || strings.Contains(s, "占用"):
+		return "已达同时取号数量上限，请释放旧号码", false
+	case strings.Contains(s, "项目") || strings.Contains(s, "禁用") || strings.Contains(s, "审核"):
+		return "项目 ID 无效或未启用", false
+	case strings.Contains(s, "token") || strings.Contains(s, "未登录") || strings.Contains(s, "失效"):
+		return "飞狐登录凭证已失效", false
+	default:
+		return "", false
+	}
+}
+
+// isFeihuPreRequestError reports transport errors that happen strictly before
+// any HTTP request bytes are sent to the upstream server (safe to fail over to
+// another Feihu base without risking duplicate orders).
+func isFeihuPreRequestError(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" && !op.Timeout() {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && !dnsErr.Timeout() {
+		return true
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var recErr tls.RecordHeaderError
+	return errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) || errors.As(err, &recErr)
+}
+
+func feihuTransportLabel(err error) string {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "请求超时"
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) || errors.As(err, &recErr) {
+		return "TLS 证书/握手失败"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "域名解析失败"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "连接被服务端提前关闭"
+	}
+	return "网络连接异常"
+}
+
 // Never expose url.Error or vendor messages: request URLs contain secrets.
 // A completed dial does not imply that a failed request was never processed.
 func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Values) (map[string]any, error) {
@@ -164,12 +247,11 @@ func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Val
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		var op *net.OpError
-		if errors.As(err, &op) && op.Op == "dial" && !op.Timeout() && req.Context().Err() == nil {
+		if isFeihuPreRequestError(err) && req.Context().Err() == nil {
 			return nil, errFeihuDial
 		}
 		if path == "/getPhone" {
-			return nil, errOrderUnknown
+			return nil, fmt.Errorf("%w（%s）", errOrderUnknown, feihuTransportLabel(err))
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -182,18 +264,36 @@ func (fc *feihuClient) get(ctx context.Context, base, path string, query url.Val
 	status = resp.StatusCode
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}))
 	var body obj
-	if err != nil || len(raw) > 4<<20 || decode(raw, &body) != nil || body == nil || status >= 500 || status < 200 || status >= 300 && status < 400 {
+	decodedOK := err == nil && len(raw) <= 4<<20 && decode(raw, &body) == nil && body != nil
+	if !decodedOK || status >= 500 || status < 200 || status >= 300 && status < 400 {
 		if path == "/getPhone" {
-			return nil, errOrderUnknown
+			if decodedOK {
+				label, noPhone := classifyFeihuReason(feihuRawMsg(body))
+				code := codeNum(body["code"])
+				if noPhone {
+					return nil, fmt.Errorf("%w（HTTP %d：%s）", errNoPhoneAvailable, status, label)
+				}
+				if label != "" {
+					return nil, fmt.Errorf("%w（HTTP %d, code=%d：%s）", errOrderUnknown, status, code, label)
+				}
+				return nil, fmt.Errorf("%w（HTTP %d, code=%d）", errOrderUnknown, status, code)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%w（HTTP %d，读取响应失败）", errOrderUnknown, status)
+			}
+			return nil, fmt.Errorf("%w（HTTP %d，非有效 JSON 响应）", errOrderUnknown, status)
 		}
 		return nil, fmt.Errorf("飞狐响应异常 (HTTP %d)", status)
 	}
 	if path == "/getPhone" && status == http.StatusRequestTimeout {
-		return nil, errOrderUnknown
+		return nil, fmt.Errorf("%w（HTTP 408）", errOrderUnknown)
 	}
 	if status >= 400 {
-		body = obj{"code": status}
+		if codeNum(body["code"]) <= 0 {
+			body["code"] = status
+		}
 	}
 	return body, nil
 }
@@ -301,8 +401,16 @@ func codeNum(v any) int {
 	}
 	return -1
 }
+func feihuRawMsg(body map[string]any) string {
+	for _, k := range []string{"msg", "message", "error"} {
+		if s, ok := body[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
 func feihuMsg(body map[string]any) string {
-	if s, ok := body["msg"].(string); ok && s != "" {
+	if s := feihuRawMsg(body); s != "" {
 		return s
 	}
 	return fmt.Sprintf("code=%v", body["code"])
@@ -370,30 +478,79 @@ func (fc *feihuClient) startOrder(ctx context.Context, user, pass string, pid in
 	if pid <= 0 {
 		pid = fc.pid
 	}
+	phoneMode := fc.phoneMode
+	connectCode := fc.connectCode
+	cardType := fc.cardType
+	isp := fc.isp
+	includeHK := fc.includeHK
 	fc.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	body, err := fc.authed(ctx, user, pass, "/getPhone", url.Values{"pid": {fmt.Sprint(pid)}})
+	q := url.Values{"pid": {fmt.Sprint(pid)}}
+	if phoneMode >= 1 && phoneMode <= 3 {
+		q.Set("mode", strconv.Itoa(phoneMode))
+	}
+	if connectCode != "" {
+		q.Set("code", connectCode)
+	}
+	if cardType != "" {
+		q.Set("cardType", cardType)
+	}
+	if isp != "" {
+		q.Set("isp", isp)
+	}
+	if includeHK {
+		q.Set("hk", "1")
+	}
+	body, err := fc.authed(ctx, user, pass, "/getPhone", q)
 	if err != nil {
 		return nil, err
 	}
 	d := mapFromAny(body["data"])
-	phone := firstFeihuField(d, "phone", "phone_num", "mobile", "mobile_phone", "number")
-	orderID := firstFeihuField(d, "order_id", "orderId", "orderid", "id")
+	phone := firstFeihuField(d, "phone", "phone_num", "phone_number", "phoneNumber", "mobile", "mobile_phone", "tel", "number")
+	if phone == "" {
+		phone = firstFeihuField(body, "phone", "phone_num", "phone_number", "phoneNumber", "mobile", "mobile_phone", "tel", "number")
+	}
+	orderID := firstFeihuField(d, "order_id", "orderId", "orderid", "order_no", "orderNo", "oid", "id")
+	if orderID == "" {
+		orderID = firstFeihuField(body, "order_id", "orderId", "orderid", "order_no", "orderNo", "oid")
+	}
 	code := codeNum(body["code"])
+	reason, noPhone := classifyFeihuReason(feihuRawMsg(body))
 	if phone != "" || orderID != "" {
 		if phone == "" || orderID == "" || code != 0 && code != 200 {
-			return nil, errOrderUnknown
+			missing := "状态码异常"
+			if phone == "" {
+				missing = "缺少 phone 字段"
+			} else if orderID == "" {
+				missing = "缺少 order_id 字段"
+			}
+			if reason != "" {
+				return nil, fmt.Errorf("%w（code=%d，%s：%s）", errOrderUnknown, code, missing, reason)
+			}
+			return nil, fmt.Errorf("%w（code=%d，%s）", errOrderUnknown, code, missing)
 		}
 		return &feihuOrder{OrderID: orderID, Phone: phone}, nil
 	}
+	if noPhone {
+		return nil, fmt.Errorf("%w（code=%d：%s）", errNoPhoneAvailable, code, reason)
+	}
 	if code == 0 || code == 200 {
+		if reason != "" {
+			return nil, fmt.Errorf("%w（%s）", errNoPhoneAvailable, reason)
+		}
 		return nil, errNoPhoneAvailable
 	}
 	if code == 408 || code >= 500 && code < 600 {
-		return nil, errOrderUnknown
+		if reason != "" {
+			return nil, fmt.Errorf("%w（code=%d：%s）", errOrderUnknown, code, reason)
+		}
+		return nil, fmt.Errorf("%w（code=%d）", errOrderUnknown, code)
 	}
 	if code != 200 {
+		if reason != "" {
+			return nil, fmt.Errorf("飞狐取号失败 (code=%d：%s)", code, reason)
+		}
 		return nil, fmt.Errorf("飞狐取号失败 (code=%d)", code)
 	}
 	return nil, errNoPhoneAvailable

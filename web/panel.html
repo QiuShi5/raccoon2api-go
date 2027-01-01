@@ -1085,6 +1085,34 @@ async function renderFeihu(v){
  for(const p of d.proxies||[])proxySel.append(new Option(`${p.name||p.id} (${p.id})${p.enabled?'':' [已停用]'}`,p.id))
  proxySel.value=cfg.proxy_slot||''
 
+ const modeSel=field(grid,'取号模式（mode，不指定则用飞狐账号 API 默认模式）','','select')
+ modeSel.append(new Option('默认（按账号 API 配置）','0'))
+ modeSel.append(new Option('1 · 平台共享号池','1'))
+ modeSel.append(new Option('2 · 专属对接码','2'))
+ modeSel.append(new Option('3 · 对接码优先，无号再走平台','3'))
+ modeSel.value=String(cfg.phone_mode??0)
+
+ addField('指定对接码（code，可选，配合模式 2/3 使用）','connect_code',cfg.connect_code||'','text','留空不指定')
+
+ const cardSel=field(grid,'卡类型（cardType，可选）','','select')
+ cardSel.append(new Option('不限',''))
+ cardSel.append(new Option('1 · 实卡','1'))
+ cardSel.append(new Option('2 · 虚卡','2'))
+ cardSel.value=cfg.card_type||''
+
+ const ispSel=field(grid,'运营商筛选（isp，可选）','','select')
+ ispSel.append(new Option('不限运营商',''))
+ ispSel.append(new Option('1 · 移动','1'))
+ ispSel.append(new Option('2 · 联通','2'))
+ ispSel.append(new Option('3 · 电信','3'))
+ ispSel.append(new Option('4 · 虚拟运营商','4'))
+ ispSel.append(new Option('5 · 广电','5'))
+ ispSel.append(new Option('hk · 仅香港卡','hk'))
+ ispSel.value=cfg.isp||''
+
+ const hkWrap=node('label',null,'inline-check mb10');const hkCb=node('input');hkCb.type='checkbox';hkCb.checked=!!cfg.include_hk;hkWrap.append(hkCb,document.createTextNode('允许混入香港卡（hk=1，需飞狐账号已开通香港卡权限）'))
+ form.append(hkWrap)
+
  const bases=field(form,'飞狐接口地址（每行一个，仅确认未连接时切换）',(cfg.bases||[]).join('\n'),'textarea')
  bases.style.minHeight='105px'
  if(cfg.bases_from_env){
@@ -1104,6 +1132,11 @@ async function renderFeihu(v){
     min_accounts:Number(fields.min_accounts.value),
     max_attempts:Number(fields.max_attempts.value),
     proxy_slot:proxySel.value,
+    phone_mode:Number(modeSel.value),
+    connect_code:fields.connect_code.value.trim(),
+    card_type:cardSel.value,
+    isp:ispSel.value,
+    include_hk:hkCb.checked,
     bases:bases.value.split(/[\n,]/).map(s=>s.trim()).filter(Boolean)
    }
    if(cfg.bases_from_env)delete patch.bases

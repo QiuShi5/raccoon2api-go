@@ -34,6 +34,11 @@ type feihuConfig struct {
 	RetryIntervalMinutes     int      `json:"retry_interval_minutes"`     // Cooldown after a failed round
 	ReplenishIntervalMinutes int      `json:"replenish_interval_minutes"` // Minimum interval after a successful round before next auto replenish
 	ProxySlot                string   `json:"proxy_slot"`                 // Preferred proxy ID ("" = auto pick from enabled pool, "-" = direct)
+	PhoneMode                int      `json:"phone_mode"`                 // Feihu getPhone mode: 0=account default, 1=platform, 2=connect code, 3=connect first then platform
+	ConnectCode              string   `json:"connect_code"`               // Optional Feihu connect code (对接码)
+	CardType                 string   `json:"card_type"`                  // Optional Feihu cardType: ""=any, "1"=physical, "2"=virtual
+	ISP                      string   `json:"isp"`                        // Optional Feihu isp: ""=any, "1".."5", "hk"
+	IncludeHK                bool     `json:"include_hk"`                 // Optional Feihu hk=1 (mix HK SIM cards into pool)
 }
 
 func defaultFeihuConfig() feihuConfig {
@@ -225,6 +230,11 @@ func (rs *replenishState) configureLocked(g *gateway, cfg feihuConfig, persist b
 	fc.owner = g
 	fc.bases = append([]string(nil), bases...)
 	fc.pid = cfg.ProjectID
+	fc.phoneMode = cfg.PhoneMode
+	fc.connectCode = cfg.ConnectCode
+	fc.cardType = cfg.CardType
+	fc.isp = cfg.ISP
+	fc.includeHK = cfg.IncludeHK
 	rs.fc.httpClient.CloseIdleConnections()
 	rs.cfg, rs.fc, rs.configErr = cfg, fc, nil
 	rs.status.MaxAttempts = cfg.MaxAttempts
@@ -266,6 +276,20 @@ func sanitizeFeihuConfig(c feihuConfig) (feihuConfig, error) {
 	}
 	if c.ReplenishIntervalMinutes > 1440 {
 		c.ReplenishIntervalMinutes = 1440
+	}
+	if c.PhoneMode < 0 || c.PhoneMode > 3 {
+		c.PhoneMode = 0
+	}
+	c.ConnectCode = strings.TrimSpace(c.ConnectCode)
+	c.CardType = strings.TrimSpace(c.CardType)
+	if c.CardType != "" && c.CardType != "1" && c.CardType != "2" {
+		c.CardType = ""
+	}
+	c.ISP = strings.TrimSpace(c.ISP)
+	switch c.ISP {
+	case "", "1", "2", "3", "4", "5", "hk":
+	default:
+		c.ISP = ""
 	}
 	c.User = strings.TrimSpace(c.User)
 	c.Pass = strings.TrimSpace(c.Pass)
@@ -329,6 +353,11 @@ func (g *gateway) feihuPublicState() obj {
 			"retry_interval_minutes":     cfg.RetryIntervalMinutes,
 			"replenish_interval_minutes": cfg.ReplenishIntervalMinutes,
 			"proxy_slot":                 cfg.ProxySlot,
+			"phone_mode":                 cfg.PhoneMode,
+			"connect_code":               cfg.ConnectCode,
+			"card_type":                  cfg.CardType,
+			"isp":                        cfg.ISP,
+			"include_hk":                 cfg.IncludeHK,
 		},
 		"log_max_entries":  maxLogs,
 		"outbound_stopped": stopped,
@@ -438,6 +467,35 @@ func (g *gateway) updateFeihuSettings(m obj) error {
 	}
 	if v, ok := m["proxy_slot"].(string); ok {
 		next.ProxySlot = strings.TrimSpace(v)
+	}
+	if v, ok := m["phone_mode"]; ok {
+		n := int(number(v))
+		if n < 0 || n > 3 {
+			return errors.New("取号模式需为 0–3")
+		}
+		next.PhoneMode = n
+	}
+	if v, ok := m["connect_code"].(string); ok {
+		next.ConnectCode = strings.TrimSpace(v)
+	}
+	if v, ok := m["card_type"].(string); ok {
+		ct := strings.TrimSpace(v)
+		if ct != "" && ct != "1" && ct != "2" {
+			return errors.New("卡类型仅支持 留空 / 1(实卡) / 2(虚卡)")
+		}
+		next.CardType = ct
+	}
+	if v, ok := m["isp"].(string); ok {
+		isp := strings.TrimSpace(v)
+		switch isp {
+		case "", "1", "2", "3", "4", "5", "hk":
+			next.ISP = isp
+		default:
+			return errors.New("运营商仅支持 留空 / 1-5 / hk")
+		}
+	}
+	if v, ok := m["include_hk"].(bool); ok {
+		next.IncludeHK = v
 	}
 	next, err := sanitizeFeihuConfig(next)
 	if err != nil {

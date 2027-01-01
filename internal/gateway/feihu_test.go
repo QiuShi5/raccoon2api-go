@@ -481,3 +481,74 @@ func TestProxyBridgeSocks5(t *testing.T) {
 		t.Fatalf("bad echo: %s", buf)
 	}
 }
+
+func TestFeihuStartOrderDiagnosticsTLSFallbackAndFilters(t *testing.T) {
+	// 1. Self-signed TLS server on bases[0] must fail over to healthy bases[1] before any HTTP request is sent.
+	badTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("untrusted TLS server should not receive request")
+	}))
+	defer badTLS.Close()
+
+	var capturedQuery url.Values
+	step := 0
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			fmt.Fprint(w, `{"code":200,"data":{"token":"tok-1"}}`)
+			return
+		}
+		if r.URL.Path == "/getPhone" {
+			capturedQuery = r.URL.Query()
+			step++
+			switch step {
+			case 1:
+				// Top-level phone/order_id + UTF-8 BOM
+				_, _ = w.Write([]byte("\xef\xbb\xbf" + `{"code":200,"phone":"13800138001","order_id":"ord-bom"}`))
+			case 2:
+				// code=500 with explicit no-number message -> errNoPhoneAvailable with details
+				fmt.Fprint(w, `{"code":500,"msg":"当前项目暂无可用号码"}`)
+			case 3:
+				// code=500 with other business message -> wraps errOrderUnknown with code & msg
+				fmt.Fprint(w, `{"code":500,"msg":"未加入专属对接码"}`)
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer good.Close()
+
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	check(t, request(g, "/admin/feihu/settings", obj{
+		"enabled":      true,
+		"user":         "alice",
+		"pass":         "secret",
+		"project_id":   11825,
+		"bases":        []string{badTLS.URL, good.URL},
+		"phone_mode":   3,
+		"connect_code": "MYCODE",
+		"card_type":    "1",
+		"isp":          "2",
+		"include_hk":   true,
+	}), 200)
+
+	rs := g.feihuState()
+	order, err := rs.fc.startOrder(context.Background(), "alice", "secret", 11825)
+	if err != nil {
+		t.Fatalf("expected TLS failover + BOM top-level order to succeed, got: %v", err)
+	}
+	if order.Phone != "13800138001" || order.OrderID != "ord-bom" {
+		t.Fatalf("unexpected order: %+v", order)
+	}
+	if capturedQuery.Get("mode") != "3" || capturedQuery.Get("code") != "MYCODE" || capturedQuery.Get("cardType") != "1" || capturedQuery.Get("isp") != "2" || capturedQuery.Get("hk") != "1" {
+		t.Fatalf("unexpected getPhone query params: %v", capturedQuery)
+	}
+
+	_, err = rs.fc.startOrder(context.Background(), "alice", "secret", 11825)
+	if !errors.Is(err, errNoPhoneAvailable) || !strings.Contains(err.Error(), "暂无可用号码") {
+		t.Fatalf("expected errNoPhoneAvailable with detail, got: %v", err)
+	}
+
+	_, err = rs.fc.startOrder(context.Background(), "alice", "secret", 11825)
+	if !errors.Is(err, errOrderUnknown) || !strings.Contains(err.Error(), "code=500") || !strings.Contains(err.Error(), "对接码配置异常") {
+		t.Fatalf("expected errOrderUnknown with code=500 and safe classified detail, got: %v", err)
+	}
+}
