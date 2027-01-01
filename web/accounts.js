@@ -117,6 +117,7 @@ function addAccount(initial='browser'){
    if(frame?.contentWindow)frame.contentWindow.postMessage({kind:'sms-phone',valid:/^1\d{10}$/.test(cleanPhone())},'*')
   }
   async function onCaptcha(event){
+   if(event.origin!=='null'&&event.origin!==location.origin)return
    if(!active()||!frame||event.source!==frame.contentWindow)return
    const kind=event.data?.kind
    if(kind==='sms-ready'){syncPhone();return}
@@ -282,7 +283,11 @@ function exportDialog(uid){
   if(!uids.length)throw Error('请先选择账号')
   if(!confirm('确定下载 '+uids.length+' 个账号的明文凭据？'))return
   const r=await fetch('/admin/accounts/export',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Raccoon-Admin':'1'},body:JSON.stringify({uids,format:format.value})})
-  if(!r.ok)throw Error((await r.json()).error?.message||'导出失败')
+  if(r.status===401){showLogin();return}
+  if(!r.ok){
+   const data=await r.json().catch(()=>null)
+   throw Error(data?.error?.message||data?.message||'导出失败 ('+r.status+')')
+  }
   const href=URL.createObjectURL(await r.blob()),link=node('a')
   link.href=href;link.download='raccoon-'+format.value+'-'+Date.now()+'.json'
   f.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(href),15000)

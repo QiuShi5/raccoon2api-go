@@ -39,10 +39,10 @@ button.ghost{background:#fff;color:#0b8a6e}
  const ticket=params.get('t')||'';
  const cdp=params.get('mode')==='cdp';
  let claimToken='',sdkReady=false,preparing=false,submitting=false,done=false,retryTimer=null;
- window.__raccoonClaimState={status:'loading',phase:'正在准备领取信息…',done:false};
+ window.__raccoonClaimState={status:'loading',phase:'正在准备领取信息…',done:false,granted_points:null};
 
- function setState(status,phase,msg,cls){
-  window.__raccoonClaimState={status:status||'',phase:phase||'',message:msg||'',done:done};
+ function setState(status,phase,msg,cls,grantedPoints=null){
+  window.__raccoonClaimState={status:status||'',phase:phase||'',message:msg||'',done:done,granted_points:grantedPoints};
   statusEl.textContent=msg||phase||'';
   statusEl.className=cls||'';
  }
@@ -71,7 +71,7 @@ button.ghost{background:#fff;color:#0b8a6e}
    done=true;
    pointsEl.textContent=d.points?Number(d.points)+' 积分':'已领取';
    verify.style.display='none';reloadBtn.style.display='none';
-   setState('claimed','领取成功','今日积分已领取，有效期已延长。','ok');
+   setState('claimed','已领取',d.message||'今日积分已领取。','ok',d.granted_points);
    return true;
   }
   if(st==='pending'){
@@ -97,9 +97,9 @@ button.ghost{background:#fff;color:#0b8a6e}
    const d=await post('/daily-claim/start',{ticket});
    applyPrepare(d);
   }catch(e){
+   if(cdp||e.status===403||e.status===404)done=true;
    setState('error','准备失败','准备失败：'+(e.message||e),'err');
    reloadBtn.style.display='';
-   if(cdp){done=true;window.__raccoonClaimState.done=true;}
   }finally{
    preparing=false;
    verify.disabled=!sdkReady||done||!claimToken;
@@ -115,16 +115,19 @@ button.ghost{background:#fff;color:#0b8a6e}
    slideStyle:{width:300,height:40},
    captchaVerifyCallback(param){
     return new Promise(resolve=>{
-     if(done||!claimToken){resolve({captchaResult:false,bizResult:false});return;}
+     if(done||submitting||!claimToken){resolve({captchaResult:false,bizResult:false});return;}
      submitting=true;verify.disabled=true;
      setState('claiming','滑块已通过，正在提交领取…','滑块已通过，正在提交每日积分领取…','warn');
      post('/daily-claim/submit',{ticket,claim_token:claimToken,captcha_param:param}).then(d=>{
       submitting=false;
       if(d.claim_token)claimToken=d.claim_token;
+      else if(d.clear_token)claimToken='';
       if(d.ok&&d.status==='claimed'){
        done=true;verify.style.display='none';reloadBtn.style.display='none';
-       pointsEl.textContent=Number(d.granted_points||0)+' 积分';
-       setState('claimed','领取成功','领取成功！本次到账 '+(d.granted_points||'--')+' 积分，当前可用 '+(d.available_points??'--')+'。','ok');
+       const already=d.granted_points==null;
+       pointsEl.textContent=already?'已领取':Number(d.granted_points)+' 积分';
+       const message=already?(d.message||'今日积分已领取。'):'领取成功！本次到账 '+d.granted_points+' 积分，当前可用 '+(d.available_points??'--')+'。';
+       setState('claimed',already?'已领取':'领取成功',message,'ok',d.granted_points);
        resolve({captchaResult:true,bizResult:true});
        return;
       }
@@ -136,11 +139,15 @@ button.ghost{background:#fff;color:#0b8a6e}
       if(!done&&!claimToken){prepare();}
       else{scheduleRetry(d.action==='confirming'?2000:1300);}
      }).catch(e=>{
-      submitting=false;verify.disabled=!sdkReady||!claimToken;
+      submitting=false;
+      if(e.status===403||e.status===404){
+       done=true;clearTimeout(retryTimer);reloadBtn.style.display='';
+      }
+      verify.disabled=done||!sdkReady||!claimToken;
       const msg='领取请求异常：'+(e.message||e);
-      setState('transport',msg,msg,'err');
+      setState(done?'error':'transport',msg,msg,'err');
       resolve({captchaResult:false,bizResult:false});
-      scheduleRetry(2000);
+      if(!done)scheduleRetry(2000);
      });
     });
    },

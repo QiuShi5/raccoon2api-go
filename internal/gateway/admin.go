@@ -22,6 +22,30 @@ func masked(s Settings) Settings {
 	}
 	return s
 }
+func cloneAdminData(value any) any {
+	switch data := value.(type) {
+	case obj:
+		out := maps.Clone(data)
+		for key, item := range data {
+			out[key] = cloneAdminData(item)
+		}
+		return out
+	case []obj:
+		out := slices.Clone(data)
+		for index, item := range data {
+			out[index] = cloneAdminData(item).(obj)
+		}
+		return out
+	case []any:
+		out := slices.Clone(data)
+		for index, item := range data {
+			out[index] = cloneAdminData(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
 func redactPublicSecrets(v any) {
 	switch x := v.(type) {
 	case obj:
@@ -32,6 +56,10 @@ func redactPublicSecrets(v any) {
 				continue
 			}
 			redactPublicSecrets(value)
+		}
+	case []obj:
+		for _, item := range x {
+			redactPublicSecrets(item)
 		}
 	case []any:
 		for _, item := range x {
@@ -50,7 +78,7 @@ func public(a *account, cfg Config) obj {
 	delete(m, "access_token")
 	if wallet := walletSummary(d.Balance); wallet != nil {
 		m["wallet"] = wallet
-		if expiry := object(d.Balance["earliest_expiry"]); expiry != nil {
+		if expiry := object(object(m["balance"])["earliest_expiry"]); expiry != nil {
 			m["earliest_expiry"] = expiry
 		}
 	}
@@ -91,6 +119,9 @@ func public(a *account, cfg Config) obj {
 func (g *gateway) state() obj {
 	all := g.all()
 	usageSum := g.usageSummary()
+	g.auditMu.Lock()
+	auditError := g.auditError
+	g.auditMu.Unlock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	accounts := []obj{}
@@ -110,9 +141,6 @@ func (g *gateway) state() obj {
 		stats[id] = *v
 	}
 	cfg := masked(g.cfg)
-	g.auditMu.Lock()
-	auditError := g.auditError
-	g.auditMu.Unlock()
 	return obj{
 		"ok": true, "api_key": g.key, "accounts": accounts, "settings": cfg, "raccoon": cfg.Config,
 		"proxy_slots": cfg.Slots, "upstream_http": stats, "enabled": cfg.Config.Enabled,
@@ -136,6 +164,27 @@ func normalizeModelList(raw []string) []string {
 		out = append(out, id)
 	}
 	return out
+}
+func markModelDisabled(model obj, target string, disabled []string) {
+	id := str(model["id"])
+	model["disabled"] = isModelDisabled(disabled, id)
+	delete(model, "disabled_by_target")
+	delete(model, "disabled_via")
+	if target != "" && !strings.EqualFold(id, target) && isModelDisabled(disabled, target) {
+		model["disabled_by_target"] = true
+		model["disabled_via"] = target
+		model["disabled"] = true
+	}
+}
+func (g *gateway) adminModels(ctx context.Context, view obj, force bool) ([]obj, *problem) {
+	models, issue := g.models(context.WithValue(ctx, catalogViewKey{}, view), force)
+	models = cloneAdminData(models).([]obj)
+	redactPublicSecrets(models)
+	disabled := g.config().DisabledModels
+	for _, model := range models {
+		markModelDisabled(model, str(model["alias_of"]), disabled)
+	}
+	return models, issue
 }
 func (g *gateway) toggleModel(m obj) (obj, error) {
 	id := strings.TrimSpace(str(m["id"]))
@@ -173,15 +222,22 @@ func (g *gateway) toggleModel(m obj) (obj, error) {
 		return nil, err
 	}
 	g.cfg = s
-	return obj{"ok": true, "id": id, "enabled": enabled, "disabled_models": slices.Clone(s.Config.DisabledModels)}, nil
+	result := obj{"ok": true, "id": id, "disabled_models": slices.Clone(s.Config.DisabledModels)}
+	markModelDisabled(result, alias(id, s.Config.Aliases), s.Config.DisabledModels)
+	result["enabled"] = result["disabled"] != true
+	return result, nil
 }
 func (g *gateway) settings(m obj) error {
 	g.mu.Lock()
 	prevLogMax := g.cfg.Config.LogMaxEntries
+	prevStop := g.cfg.Config.Stop
 	defer func() {
 		c := g.cfg.Config
 		g.mu.Unlock()
 		// Never acquire rs.mu, g.journal, or g.auditMu while holding g.mu.
+		if c.Stop != prevStop {
+			g.audit(obj{"event": "outbound", "stopped": c.Stop})
+		}
 		if c.LogMaxEntries != prevLogMax {
 			g.trimUsageToLimit()
 			g.trimAuditToLimit()
@@ -190,7 +246,8 @@ func (g *gateway) settings(m obj) error {
 		if c.Stop || !c.Enabled {
 			rs := g.feihuState()
 			rs.mu.Lock()
-			if rs.cancel != nil && (c.Stop || rs.automatic) {
+			current := g.config()
+			if rs.cancel != nil && (current.Stop || !current.Enabled && rs.automatic) {
 				rs.cancel()
 			}
 			rs.mu.Unlock()
@@ -312,9 +369,6 @@ func (g *gateway) settings(m obj) error {
 		for _, c := range g.clients {
 			c.CloseIdleConnections()
 		}
-	}
-	if s.Config.Stop != g.cfg.Config.Stop {
-		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
 	}
 	trimHistory := s.Config.historyDays() < g.cfg.Config.historyDays()
 	g.cfg = s
@@ -475,7 +529,21 @@ func (g *gateway) change(action string, a *account, m obj) error {
 			}
 		}
 	}
-	return g.saveLocked(a, d)
+	slotChanged := d.Slot != a.Slot
+	if err := g.saveLocked(a, d); err != nil {
+		return err
+	}
+	if slotChanged {
+		a.version++
+		a.models = nil
+		a.catalogErr = nil
+		a.catalogFinished = time.Time{}
+		a.fetched = time.Time{}
+	}
+	if action == "enable" || action == "set-all" && !d.Disabled || action == "clear-cooldown" {
+		g.signalCapacityLocked()
+	}
+	return nil
 }
 func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 	all := g.all()
@@ -597,7 +665,7 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	case "accounts/delete-disabled":
 		return g.deleteDisabled()
 	case "models/refresh":
-		v, p := g.models(context.WithValue(ctx, catalogViewKey{}, obj{}), true)
+		v, p := g.adminModels(ctx, obj{}, true)
 		if p != nil {
 			return nil, p
 		}
@@ -719,6 +787,11 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 				deleted++
 			}
 		}
+		if data := object(row["data"]); data != nil {
+			g.mu.Lock()
+			row["data"] = cloneAdminData(data)
+			g.mu.Unlock()
+		}
 		if p != nil {
 			g.penalize(a, p)
 			row["ok"] = false
@@ -765,11 +838,12 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, g.listJobs())
 		case "usage":
 			v := g.usage(r.URL.Query().Get("limit"))
+			v["rows"] = cloneAdminData(v["rows"])
 			redactPublicSecrets(v)
 			writeJSON(w, 200, v)
 		case "models":
 			view := obj{}
-			models, p := g.models(context.WithValue(r.Context(), catalogViewKey{}, view), false)
+			models, p := g.adminModels(r.Context(), view, false)
 			if p != nil {
 				writeProblemData(w, p, false, obj{"catalogs": view})
 				return
@@ -827,6 +901,7 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 	v, e := g.runAdmin(r.Context(), path, m)
 	if e != nil {
 		if prob, ok := e.(*problem); ok {
+			redactPublicSecrets(v)
 			writeProblemData(w, prob, false, v)
 		} else {
 			writeProblem(w, fail(400, "admin", e.Error()), false)

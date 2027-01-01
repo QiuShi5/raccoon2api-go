@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"raccoon2api-go/web"
@@ -51,33 +53,41 @@ func bearer(r *http.Request) string {
 	}
 	return ""
 }
-func adminIP(r *http.Request) string {
+func remoteHost(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		host = r.RemoteAddr
+		return r.RemoteAddr
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return host
-	}
-	ip = ip.Unmap()
+	return host
+}
+func trustedProxies() []netip.Prefix {
 	var trusted []netip.Prefix
 	for _, raw := range strings.Split(os.Getenv("RACCOON_TRUSTED_PROXIES"), ",") {
 		if p, e := netip.ParsePrefix(strings.TrimSpace(raw)); e == nil {
 			trusted = append(trusted, p)
 		}
 	}
-	if len(trusted) > 0 {
+	return trusted
+}
+func trustedProxy(ip netip.Addr, trusted []netip.Prefix) bool {
+	for _, prefix := range trusted {
+		if prefix.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+func adminIP(r *http.Request) string {
+	host := remoteHost(r)
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.Unmap()
+	if trusted := trustedProxies(); len(trusted) > 0 {
 		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 		for i := len(hops) - 1; i >= 0; i-- {
-			ok := false
-			for _, p := range trusted {
-				if p.Contains(ip) {
-					ok = true
-					break
-				}
-			}
-			if !ok {
+			if !trustedProxy(ip, trusted) {
 				break
 			}
 			addr, e := netip.ParseAddr(strings.TrimSpace(hops[i]))
@@ -116,6 +126,10 @@ func (g *gateway) checkAdminLocked(ip, password string) *problem {
 }
 
 const adminSessionTTL = 30 * 24 * time.Hour
+const maxAdminSessions = 64
+
+var adminSessionFileMu sync.Mutex
+var adminHandlers = make(chan struct{}, 32)
 
 type adminSessionDisk struct {
 	PasswordDigest string           `json:"password_digest"`
@@ -126,7 +140,11 @@ func requestIsHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return false
+	}
+	ip, err := netip.ParseAddr(remoteHost(r))
+	return err == nil && trustedProxy(ip, trustedProxies())
 }
 
 func (g *gateway) adminSessionsPath() string {
@@ -134,12 +152,19 @@ func (g *gateway) adminSessionsPath() string {
 }
 
 func (g *gateway) loadAdminSessions() {
+	g.mu.Lock()
+	clear(g.sessions)
+	password := g.password
+	g.mu.Unlock()
+	if password == "" {
+		return
+	}
 	b, err := os.ReadFile(g.adminSessionsPath())
 	if err != nil {
 		return
 	}
 	var disk adminSessionDisk
-	if decode(b, &disk) != nil || disk.PasswordDigest == "" || disk.PasswordDigest != digest(g.password) {
+	if decode(b, &disk) != nil || !equal(disk.PasswordDigest, digest(password)) {
 		return
 	}
 	now := time.Now()
@@ -147,87 +172,125 @@ func (g *gateway) loadAdminSessions() {
 	defer g.mu.Unlock()
 	for id, exp := range disk.Sessions {
 		if id != "" && exp > now.Unix() {
-			g.sessions[id] = time.Unix(exp, 0)
+			g.addAdminSessionLocked(id, time.Unix(exp, 0))
 		}
 	}
 }
 
-func (g *gateway) saveAdminSessionsLocked() {
+func (g *gateway) addAdminSessionLocked(id string, expires time.Time) {
+	g.sessions[id] = expires
+	if len(g.sessions) > maxAdminSessions {
+		oldest := id
+		for key, exp := range g.sessions {
+			if exp.Before(g.sessions[oldest]) {
+				oldest = key
+			}
+		}
+		delete(g.sessions, oldest)
+	}
+}
+
+func (g *gateway) saveAdminSessions() {
 	if g.dir == "" {
 		return
 	}
+	adminSessionFileMu.Lock()
+	defer adminSessionFileMu.Unlock()
+	g.mu.Lock()
 	now := time.Now()
-	out := make(map[string]int64, len(g.sessions))
+	disk := adminSessionDisk{PasswordDigest: digest(g.password), Sessions: make(map[string]int64, len(g.sessions))}
 	for id, exp := range g.sessions {
 		if exp.After(now) {
-			out[id] = exp.Unix()
+			disk.Sessions[id] = exp.Unix()
 		} else {
 			delete(g.sessions, id)
 		}
 	}
-	if err := atomicSave(g.adminSessionsPath(), adminSessionDisk{
-		PasswordDigest: digest(g.password),
-		Sessions:       out,
-	}); err != nil {
+	g.mu.Unlock()
+	if err := atomicSave(g.adminSessionsPath(), disk); err != nil {
 		log.Printf("admin session persistence failed: %v", err)
 	}
 }
 
-func (g *gateway) authorizeAdmin(r *http.Request) *problem {
-	ip := adminIP(r)
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func adminCookie(r *http.Request, value string) *http.Cookie {
+	maxAge := int(adminSessionTTL / time.Second)
+	if value == "" {
+		maxAge = -1
+	}
+	return &http.Cookie{Name: "raccoon_admin", Value: value, Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: requestIsHTTPS(r), MaxAge: maxAge}
+}
+
+func (g *gateway) authorizeAdmin(w http.ResponseWriter, r *http.Request) *problem {
 	if key := bearer(r); key != "" {
+		ip := adminIP(r)
+		g.mu.Lock()
+		defer g.mu.Unlock()
 		return g.checkAdminLocked(ip, key)
 	}
 	cookie, err := r.Cookie("raccoon_admin")
 	if err == nil && (r.Method == "GET" || r.Header.Get("X-Raccoon-Admin") == "1") {
 		now := time.Now()
 		key := digest(cookie.Value)
-		if exp := g.sessions[key]; exp.After(now) {
-			if exp.Sub(now) < adminSessionTTL/2 {
-				g.sessions[key] = now.Add(adminSessionTTL)
-				g.saveAdminSessionsLocked()
-			}
+		g.mu.Lock()
+		exp := g.sessions[key]
+		renew := exp.After(now) && exp.Sub(now) < adminSessionTTL/2
+		if renew {
+			g.sessions[key] = now.Add(adminSessionTTL)
+		}
+		g.mu.Unlock()
+		if renew {
+			g.saveAdminSessions()
+			http.SetCookie(w, adminCookie(r, cookie.Value))
+		}
+		if exp.After(now) {
 			return nil
 		}
 	}
 	return fail(401, "invalid_api_key", "admin authorization required")
 }
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeProblem(w, fail(403, "csrf", "JSON required"), false)
+		return false
+	}
+	return true
+}
 func (g *gateway) login(w http.ResponseWriter, r *http.Request, logout bool) {
+	if !requireJSON(w, r) {
+		return
+	}
 	m, p := readObj(w, r, 8192)
 	if p != nil {
 		writeProblem(w, p, false)
 		return
 	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		writeProblem(w, fail(403, "csrf", "JSON required"), false)
-		return
-	}
-	cookie := &http.Cookie{Name: "raccoon_admin", Path: "/admin", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: requestIsHTTPS(r), MaxAge: -1}
+	old, _ := r.Cookie("raccoon_admin")
+	var value string
+	changed := false
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if old, e := r.Cookie(cookie.Name); e == nil {
-		delete(g.sessions, digest(old.Value))
-	}
 	if !logout {
-		ip := adminIP(r)
-		now := time.Now()
-		for id, exp := range g.sessions {
-			if exp.Before(now) {
-				delete(g.sessions, id)
-			}
-		}
-		if p := g.checkAdminLocked(ip, str(m["password"])); p != nil {
+		if p := g.checkAdminLocked(adminIP(r), str(m["password"])); p != nil {
+			g.mu.Unlock()
 			writeProblem(w, p, false)
 			return
 		}
-		cookie.Value = nonce(32)
-		cookie.MaxAge = int(adminSessionTTL / time.Second)
-		g.sessions[digest(cookie.Value)] = now.Add(adminSessionTTL)
 	}
-	g.saveAdminSessionsLocked()
-	http.SetCookie(w, cookie)
+	if old != nil {
+		key := digest(old.Value)
+		_, changed = g.sessions[key]
+		delete(g.sessions, key)
+	}
+	if !logout {
+		value = nonce(32)
+		g.addAdminSessionLocked(digest(value), time.Now().Add(adminSessionTTL))
+		changed = true
+	}
+	g.mu.Unlock()
+	if changed {
+		g.saveAdminSessions()
+	}
+	http.SetCookie(w, adminCookie(r, value))
 	writeJSON(w, 200, obj{"ok": true})
 }
 func apiPath(path string) string {
@@ -243,9 +306,19 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
+	path := r.URL.Path
+	if path == "/health" && r.Method == http.MethodGet {
+		cfg := g.config()
+		writeJSON(w, 200, obj{"ok": true, "enabled": cfg.Enabled, "outbound_stopped": cfg.Stop})
+		return
+	}
+	handlers := g.handlers
+	if strings.HasPrefix(path, "/admin/") {
+		handlers = adminHandlers
+	}
 	select {
-	case g.handlers <- struct{}{}:
-		defer func() { <-g.handlers }()
+	case handlers <- struct{}{}:
+		defer func() { <-handlers }()
 	default:
 		// The handler gate runs before normal API dispatch. Only record
 		// authenticated inference calls, never guesses or arbitrary paths.
@@ -259,10 +332,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"http_status": 503, "status": 503, "local": true, "error": "busy", "alias_type": "unresolved", "attempts": 0, "upstream_posts": 0, "outbound_count": 0})
 			}
 		}
-		writeProblem(w, fail(503, "busy", "too many requests"), false)
+		anth := strings.HasPrefix(apiPath(path), "/messages")
+		writeProblem(w, fail(503, "busy", "too many requests"), anth)
 		return
 	}
-	path := r.URL.Path
 	switch {
 	case strings.HasPrefix(path, "/claim/bm/"):
 		g.claimBM(w, r, strings.TrimPrefix(path, "/claim/bm/"))
@@ -277,6 +350,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(web.DailyClaimPage)
 		return
 	case (path == "/daily-claim/start" || path == "/daily-claim/submit") && r.Method == http.MethodPost:
+		if !requireJSON(w, r) {
+			return
+		}
 		m, p := readObj(w, r, 1<<20)
 		if p != nil {
 			writeProblem(w, p, false)
@@ -347,6 +423,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(web.SMSLoginPage)
 		return
 	case (path == "/sms-login/send" || path == "/sms-login/verify") && r.Method == "POST":
+		if !requireJSON(w, r) {
+			return
+		}
 		m, p := readObj(w, r, 1<<20)
 		if p != nil {
 			writeProblem(w, p, false)
@@ -371,9 +450,6 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, v)
 		return
-	case path == "/health" && r.Method == "GET":
-		writeJSON(w, 200, obj{"ok": true, "enabled": g.config().Enabled, "outbound_stopped": g.config().Stop})
-		return
 	case path == "/auth/callback" && r.Method == "GET":
 		g.callback(w, r)
 		return
@@ -382,7 +458,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.login(w, r, path == "/admin/logout")
 			return
 		}
-		if p := g.authorizeAdmin(r); p != nil {
+		if p := g.authorizeAdmin(w, r); p != nil {
 			writeProblem(w, p, false)
 			return
 		}
@@ -454,23 +530,41 @@ func Run(ctx context.Context, addr string, g *gateway) error {
 		g.callbackPort, _ = strconv.Atoi(port)
 	}
 	srv := http.Server{Addr: addr, Handler: g, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 90 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
-	go g.scheduler(ctx)
-	go g.activityLoop(ctx)
-	go g.feihuSchedulerLoop(ctx)
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	var workers sync.WaitGroup
+	for _, loop := range []func(context.Context){g.scheduler, g.activityLoop, g.feihuSchedulerLoop} {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			loop(runCtx)
+		}()
+	}
 	done := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		<-runCtx.Done()
 		g.jobs.stop("", true)
 		drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(drain)
+		stopped := make(chan struct{})
+		go func() {
+			workers.Wait()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-drain.Done():
+		}
 		close(done)
 	}()
 	log.Printf("raccoon2api-go listening on http://%s/", srv.Addr)
-	if e := srv.ListenAndServe(); e != http.ErrServerClosed {
-		return e
-	}
+	err := srv.ListenAndServe()
+	runCancel()
 	<-done
+	if err != http.ErrServerClosed {
+		return err
+	}
 	return nil
 }
 

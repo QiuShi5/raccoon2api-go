@@ -361,7 +361,8 @@ function icon(name){
 $('close').append(icon('close'))
 $('reload').append(icon('refresh'))
 
-let state,tab='home',timer,settingsDirty=false,setMode='form',homeShowKey=true
+let state,tab='home',timer,settingsDirty=false,setMode='form',homeShowKey=false
+let renderSeq=0,loadSeq=0,feihuTimer=null,jobsTimer=null
 const creditPending=new Set()
 let accountFilter={q:'',status:'all'},modelFilter={q:'',vis:'all'},usageFilter={q:'',status:'all',code:'',account:'',reqModel:'',rule:'',upstream:'',limit:200}
 
@@ -403,6 +404,9 @@ async function api(path,data,method){
  return x
 }
 function showLogin(){
+ renderSeq++;loadSeq++;homeShowKey=false
+ clearTimeout(feihuTimer);feihuTimer=null
+ clearTimeout(jobsTimer);jobsTimer=null
  $('app').hidden=true;$('top-actions').hidden=true;$('login-wrap').hidden=false
  if($('modal').open)$('modal').close()
 }
@@ -582,7 +586,6 @@ function edit(a){
  const f=modal('管理账号 · '+(a.nickname||a.uid))
  limits(f,a)
  f.append(modelHealth(a,true))
- if(assist)f.append(assist)
 
  const sec=node('div',null,'card card-flat')
  sec.append(node('div','基础配置','strong mb10'))
@@ -825,8 +828,7 @@ function buildTagsField(f,initial){
  item.tags=tags;setDraft[f.k]=item
  return item
 }
-function renderSettingsForm(){
- const r=state.raccoon
+function renderSettingsForm(r=state.raccoon){
  const container=node('div')
  setAliasRows=[];webhookClear=false;setDraft={}
 
@@ -938,8 +940,9 @@ function renderSettingsForm(){
  sticky.append(
   btn('恢复默认推荐值',async()=>{
    if(!confirm('将表单填充为内置默认值（不会自动保存，确认无误后再点击保存设置）。确定继续？'))return
-   state={...state,raccoon:{...DEFAULT_RACCOON,enabled:state.raccoon.enabled}}
-   rebuildSettingsBody()
+   const draftCfg={...DEFAULT_RACCOON,enabled:state.raccoon.enabled}
+   rebuildSettingsBody(draftCfg)
+   setDirty(true)
   },'sm'),
   btn('保存设置',saveSettingsForm,'primary lg')
  )
@@ -966,9 +969,11 @@ function renderSettingsShell(){
  hl.append(node('h1','服务设置'),node('p','通过表单配置网关运行参数，保存后立即生效并持久化。所有超时、并发与冷却参数会自动校验取值范围。'))
  const actions=node('div',null,'actions')
  actions.append(
-  btn(setMode==='json'?'切换到表单模式':'JSON 源码模式',async()=>{
+  btn(setMode==='json'?'切换到表单模式':'JSON 源码模式',ev=>{
    if(settingsDirty&&!confirm('当前有未保存的更改，切换模式将重新加载已保存的配置。确定切换？'))return
+   setDirty(false)
    setMode=setMode==='json'?'form':'json'
+   ev.currentTarget.textContent=setMode==='json'?'切换到表单模式':'JSON 源码模式'
    rebuildSettingsBody()
   },'sm'),
   btn('连接统计',()=>inspect('上游连接统计',{ok:true,data:state.upstream_http}),'sm')
@@ -978,11 +983,11 @@ function renderSettingsShell(){
  wrap.lastChild.append(renderSettingsBody())
  return wrap
 }
-function rebuildSettingsBody(){
+function rebuildSettingsBody(draftCfg){
  const host=document.querySelector('.set-body-host')
- if(host)host.replaceChildren(renderSettingsBody())
+ if(host)host.replaceChildren(renderSettingsBody(draftCfg))
 }
-function renderSettingsBody(){
+function renderSettingsBody(draftCfg){
  if(setMode==='json'){
   const c=node('div',null,'card')
   const h=node('div',null,'card-head'),h2=node('h2','服务配置 · JSON 源码（高级）')
@@ -997,7 +1002,7 @@ function renderSettingsBody(){
   c.append(bar)
   return c
  }
- return renderSettingsForm()
+ return renderSettingsForm(draftCfg)
 }
 
 /* ---------- Shared renderers ---------- */
@@ -1050,9 +1055,8 @@ function metricCard(k,v,sub,ic,cls){
 }
 
 
-let feihuTimer=null
-async function renderFeihu(v){
- const d=await api('feihu');if(tab!=='feihu')return
+async function renderFeihu(v,seq){
+ const d=await api('feihu');if(seq!==renderSeq||tab!=='feihu')return
  const cfg=d.feihu,st=d.status||{},br=d.browser||{},maxLogEntries=Number(d.log_max_entries||state?.raccoon?.log_max_entries||5000)
  v.append(pageHeader('自动补号（飞狐接码）','对接飞狐接码平台，自动获取手机号、通过阿里云图形验证并完成短信登录；可用账号低于阈值时自动补号。',[btn('刷新状态',()=>{render().catch(handle)},'sm')]))
 
@@ -1261,25 +1265,26 @@ async function renderFeihu(v){
 
  // Live polling while task is running: refresh logs in place without resetting form inputs
  if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
- if(st.running){
-  feihuTimer=setTimeout(pollFeihuLiveTick,1500)
+ if(st.running&&!$('app').hidden){
+  feihuTimer=setTimeout(pollFeihuLiveTick,1500,seq)
  }
 }
 
-async function pollFeihuLiveTick(){
- if(tab!=='feihu')return
+async function pollFeihuLiveTick(seq){
+ const active=()=>seq===renderSeq&&tab==='feihu'&&!$('app').hidden
+ if(!active())return
  try{
-  const nd=await api('feihu');if(tab!=='feihu')return
+  const nd=await api('feihu');if(!active())return
   if(typeof window.__paintFeihuLive==='function')window.__paintFeihuLive(nd.status||{})
   if((nd.status||{}).running){
    if(feihuTimer)clearTimeout(feihuTimer)
-   feihuTimer=setTimeout(pollFeihuLiveTick,1500)
+   feihuTimer=setTimeout(pollFeihuLiveTick,1500,seq)
   }else{
    if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
    render().catch(()=>{})
   }
  }catch{
-  if(tab==='feihu'){if(feihuTimer)clearTimeout(feihuTimer);feihuTimer=setTimeout(pollFeihuLiveTick,3000)}
+  if(active()){clearTimeout(feihuTimer);feihuTimer=setTimeout(pollFeihuLiveTick,3000,seq)}
  }
 }
 
@@ -1302,7 +1307,7 @@ function modelLimitsEditor(cfg,dirty=()=>{}){
  const add=(model='',limit={})=>{
   const row=node('div',null,'model-limit-row'),id=field(row,'模型 ID 或别名',model)
   id.placeholder='例如 raccoon-8c4485';id.spellcheck=false;id.required=true
-  if(cfg===state.raccoon&&tab==='settings')id.setAttribute('list',modelDatalistId)
+  if(tab==='settings')id.setAttribute('list',modelDatalistId)
   const fields={rpm:numeric(row,'每分钟上限',limit.rpm??0),max_concurrent:numeric(row,'最大并发',limit.max_concurrent??0),cooldown_seconds:numeric(row,'冷却 (秒)',limit.cooldown_seconds??0)}
   const entry={id,fields}
   const remove=iconBtn('close',()=>{entries.delete(entry);row.remove();dirty()})
@@ -1383,7 +1388,7 @@ function renderBudgets(v){
  v.append(list)
 }
 let showAudit=false
-async function renderRisks(v){
+async function renderRisks(v,seq){
  v.append(pageHeader('风险事件','账号受限后必须人工核实。重新导入和普通解除冷却均不会恢复受限账号。',[outboundButton()]))
  const list=cardShell('账号保护状态','shield','续期次数按北京时间当天发出的续期请求统计。').card
  list.append(buildTable(['账号','状态','原因','发生时间','近 60 秒','今日','续期','操作'],state.accounts.map(a=>{
@@ -1409,7 +1414,7 @@ async function renderRisks(v){
  )
  head.append(riskOps)
  const data=await api(showAudit?'audit':'risks')
- if(tab!=='risks')return
+ if(seq!==renderSeq||tab!=='risks')return
  const labels={review:'待人工确认',limited:'限流',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
  card.append(buildTable(['时间','账号','事件','类型 / 原因','HTTP','耗时'],data.rows.map(r=>[
   fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
@@ -1435,7 +1440,6 @@ if(TAB_DEFS.some(t=>t.id===initialHash))tab=initialHash
 
 const jobNames={'credits/refresh':'刷新余额',test:'刷新目录',keepalive:'检查续期',checkin:'核对每日积分','probe-recover':'探测恢复'}
 const jobLabels={queued:'等待中',running:'执行中',completed:'已完成',failed:'有失败',cancelled:'已取消',cancelling:'取消中'}
-let jobsTimer
 function newJob(uids){
  if(!uids.length)throw Error('请先勾选账号')
  const form=modal('新建维护任务')
@@ -1468,14 +1472,14 @@ function checkinHistoryCard(history){
  card.append(node('div','近日报表','strong mt16 mb10'),buildTable(['北京日期','核对账号','已领取','待手动领取','待核对','失败','已领取积分'],days,'尚无签到记录。'))
  return card
 }
-async function renderJobs(v){
+async function renderJobs(v,seq){
  const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
  v.append(pageHeader('任务中心','查看和修改后台定时维护频率，或在账号池勾选账号提交批量任务。手动任务按顺序执行，保留本次启动以来最近 32 条记录。',[
   btn('刷新',()=>render().catch(handle),'sm'),btn('为全部启用账号建任务',()=>newJob(all),'primary')
  ]))
 
  const [firstData,history]=await Promise.all([api('jobs'),api('checkin/history')])
- if(tab!=='jobs')return
+ if(seq!==renderSeq||tab!=='jobs')return
  const sch=firstData.schedule||{},tasks=sch.tasks||{},cfg=state.raccoon||{}
 
  // 1. Scheduled maintenance status table
@@ -1655,14 +1659,18 @@ async function renderJobs(v){
  }
  const poll=async()=>{
   const data=await api('jobs')
-  if(tab!=='jobs'||!host.isConnected)return
+  if(seq!==renderSeq||tab!=='jobs'||!host.isConnected)return
   paintJobs(data)
-  if(!data.jobs.some(job=>!job.finished_at))historyHost.replaceChildren(checkinHistoryCard(await api('checkin/history')))
+  if(!data.jobs.some(job=>!job.finished_at)){
+   const updated=await api('checkin/history')
+   if(seq!==renderSeq||tab!=='jobs')return
+   historyHost.replaceChildren(checkinHistoryCard(updated))
+  }
  }
  paintJobs(firstData)
 }
-async function renderActivity(v){
- const x=await api('activity');if(tab!=='activity')return
+async function renderActivity(v,seq){
+ const x=await api('activity');if(seq!==renderSeq||tab!=='activity')return
  v.append(pageHeader('社区活动','2026 冬季活动 · 北京时间 08:00 后每 30 分钟核对一次。仅选择你有权使用并已完成活动授权的账号。',[btn('刷新状态',render)]))
  const {card}=cardShell('签到与抽奖','bell','参加活动、同意规则和发送当日案例需要本人在官方桌面端完成。网关会复核签到，未确认时不会抽奖。')
  const chosen=new Set(x.uids),choices=node('div',null,'activity-accounts'),count=node('div',null,'strong mb10')
@@ -1917,6 +1925,8 @@ function renderHome(v){
  v.append(grid)
 }
 async function render(){
+ const seq=++renderSeq
+ if($('app').hidden)return
  clearTimeout(jobsTimer)
  if(feihuTimer){clearTimeout(feihuTimer);feihuTimer=null}
  const v=$('view');v.replaceChildren()
@@ -1934,10 +1944,10 @@ async function render(){
  }
  if(tab==='home')return renderHome(v)
  if(tab==='budgets')return renderBudgets(v)
- if(tab==='risks')return renderRisks(v)
- if(tab==='feihu')return renderFeihu(v)
- if(tab==='jobs')return renderJobs(v)
- if(tab==='activity')return renderActivity(v)
+ if(tab==='risks')return renderRisks(v,seq)
+ if(tab==='feihu')return renderFeihu(v,seq)
+ if(tab==='jobs')return renderJobs(v,seq)
+ if(tab==='activity')return renderActivity(v,seq)
  if(tab==='accounts'){
   v.append(pageHeader('账号池管理','管理商汤小浣熊账号凭据、并发额度、代理绑定与调度权重',[
    btn('导入 JSON',()=>addAccount('json')),
@@ -2095,7 +2105,7 @@ async function render(){
   ]))
   let x=null,loadErr=''
   try{x=await api('models');loadErr=x.error?.message||''}catch(e){loadErr=e.message}
-  if(tab!=='models')return
+  if(seq!==renderSeq||tab!=='models')return
   if(x?.catalogs&&state.raccoon.outbound_stopped){
    const box=cardShell('离线目录 · 仅供查看','clock').card
    box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,({disk:'磁盘',memory:'内存',missing:'无缓存'})[m.source],m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.stale?'过期或缺失':'有效'])))
@@ -2131,6 +2141,10 @@ async function render(){
      notice((m.disabled?'已开启模型 ':'已关闭模型 ')+m.id)
      await load()
     },m.disabled?'sm primary':'sm danger')
+    if(m.disabled_by_target){
+     toggleBtn.disabled=true
+     toggleBtn.title='请先开启目标模型 '+m.disabled_via+'，再启用此别名'
+    }
     return [idCell,nameTxt,m.context_window?Number(m.context_window).toLocaleString():'—',m.max_tokens?Number(m.max_tokens).toLocaleString():'—',m.visible===false?badge('隐藏','gray'):badge('公开','green'),m.disabled?badge('已关闭','red'):badge('已启用','green'),toggleBtn]
    })
    host.replaceChildren(buildTable(['模型 ID','名称','上下文窗口','最大输出','可见性','状态','操作'],rows,'没有匹配的模型。可尝试刷新模型目录或调整筛选条件。'))
@@ -2156,7 +2170,7 @@ async function render(){
   ]))
   const maxEntries=Number(state.raccoon.log_max_entries||5000)
   if(usageFilter.limit>maxEntries)usageFilter.limit=maxEntries
-  const x=await api('usage?limit='+usageFilter.limit);if(tab!=='usage')return
+  const x=await api('usage?limit='+usageFilter.limit);if(seq!==renderSeq||tab!=='usage')return
   const sum=x.summary||{},req=Number(sum.requests||0),fail=Number(sum.failed||0)
   const storedCount=Number(x.stored??req),capCount=Number(x.max_entries||maxEntries)
   const mg=node('div',null,'metrics')
@@ -2269,7 +2283,10 @@ async function render(){
 }
 
 async function load(){
- state=await api('state')
+ const seq=++loadSeq
+ const next=await api('state')
+ if(seq!==loadSeq)return
+ state=next
  $('login-wrap').hidden=true;$('app').hidden=false;$('top-actions').hidden=false
  const st=$('status')
  st.className='status-pill '+(state.enabled&&!state.raccoon.outbound_stopped?'ok':'paused')

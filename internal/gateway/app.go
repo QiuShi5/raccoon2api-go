@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 )
 
 type localKeys struct {
@@ -54,10 +56,23 @@ func Main() {
 	local := flag.Bool("local", runtime.GOOS == "windows" && len(os.Args) == 1 && os.Getenv("RACCOON_API_KEY") == "" && os.Getenv("RACCOON_ADMIN_PASSWORD") == "", "loopback with private per-user configuration")
 	host := flag.String("host", base("RACCOON_HOST", "127.0.0.1"), "listen address")
 	port := flag.Int("port", envInt("RACCOON_PORT", 8788), "listen port")
+	healthcheck := flag.Bool("healthcheck", false, "check the local gateway health and exit")
 	dir := flag.String("data-dir", base("RACCOON_DATA_DIR", "./data"), "writable data directory")
 	key := flag.String("api-key", os.Getenv("RACCOON_API_KEY"), "gateway key (prefer environment)")
 	pw := flag.String("admin-password", os.Getenv("RACCOON_ADMIN_PASSWORD"), "admin password (prefer environment)")
 	flag.Parse()
+	if *healthcheck {
+		client := http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", *port))
+		if err != nil {
+			log.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			log.Fatal(resp.Status)
+		}
+		return
+	}
 	if *local {
 		root, e := os.UserConfigDir()
 		if runtime.GOOS == "windows" {
@@ -83,6 +98,7 @@ func Main() {
 		log.Fatal(e)
 	}
 	g.key, g.password = *key, *pw
+	g.loadAdminSessions()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if e := Run(ctx, net.JoinHostPort(*host, fmt.Sprint(*port)), g); e != nil {

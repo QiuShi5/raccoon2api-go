@@ -15,14 +15,14 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      chromium fonts-noto-cjk xvfb x11vnc ca-certificates openssl \
+      chromium fonts-noto-cjk xvfb x11vnc tini ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -r -u 65532 -m -d /data nonroot \
- && mkdir -p /data/.vnc && chown -R 65532:65532 /data
+ && chown -R 65532:65532 /data
 
 COPY --from=build /gateway /gateway
-COPY deploy/browser-entry.sh /usr/local/bin/raccoon-browser-entry.sh
-RUN sed -i 's/\r$//' /usr/local/bin/raccoon-browser-entry.sh && chmod 0755 /usr/local/bin/raccoon-browser-entry.sh /gateway
+COPY deploy/browser-entry.sh /usr/local/bin/browser-entry.sh
+RUN sed -i 's/\r$//' /usr/local/bin/browser-entry.sh && chmod 0755 /usr/local/bin/browser-entry.sh /gateway
 
 USER 65532:65532
 ENV HOME=/data \
@@ -31,4 +31,5 @@ ENV HOME=/data \
     RACCOON_CHROMIUM_PATH=/usr/bin/chromium
 EXPOSE 8788 5900
 VOLUME ["/data"]
-ENTRYPOINT ["/usr/local/bin/raccoon-browser-entry.sh"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/gateway", "-healthcheck"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/browser-entry.sh"]
