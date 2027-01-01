@@ -781,6 +781,10 @@ func TestLateRefreshCannotInvalidateNewLogin(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			started, finish := make(chan struct{}), make(chan struct{})
 			g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/web/desktop/v1/login/points/grant" {
+					fmt.Fprint(w, `{"code":0,"data":{"granted":false}}`)
+					return
+				}
 				if r.URL.Path != "/api/web/auth/v1/refresh" {
 					t.Error("unexpected request")
 					return

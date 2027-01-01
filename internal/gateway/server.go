@@ -345,6 +345,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Outbound stopped", http.StatusServiceUnavailable)
 			return
 		}
+		if !g.claimPageTicketValid(r.URL.Query().Get("t")) {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>领取会话已过期</title><body style="font:14px/1.6 system-ui,-apple-system,sans-serif;padding:48px 20px;text-align:center;color:#15262e;background:#f5f7f9"><div style="max-width:400px;margin:0 auto;background:#fff;border:1px solid #e5eaee;border-radius:14px;padding:28px 24px"><h2 style="margin:0 0 8px;font-size:18px">领取会话已过期或无效</h2><p style="margin:0;color:#4f636e">请返回管理面板重新打开每日积分领取页。</p></div></body></html>`))
+			return
+		}
 		w.Header().Set("Content-Security-Policy", dailyClaimCSP())
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(web.DailyClaimPage)
@@ -375,7 +382,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, out)
 		return
 	case path == "/claim/stay.user.js" && r.Method == http.MethodGet:
-		g.serveStayScript(w)
+		g.serveStayScriptForOrigin(w, requestOriginOf(r))
 		return
 	case path == "/" && r.Method == "GET":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

@@ -253,7 +253,13 @@ func TestQRFlow(t *testing.T) {
 				t.Error("profile auth")
 			}
 			fmt.Fprint(w, `{"code":0,"data":{"id":"qr-account","name":"demo","office_identity":"org"}}`)
+		case "/api/web/desktop/v1/login/points/grant":
+			fmt.Fprint(w, `{"code":0,"data":{"granted":true}}`)
 		default:
+			if strings.HasSuffix(r.URL.Path, "/balance") {
+				fmt.Fprint(w, `{"code":0,"data":{"available_points":3000}}`)
+				return
+			}
 			t.Error("unknown path", r.URL.Path)
 		}
 	})
@@ -281,6 +287,14 @@ func TestInteractiveSMS(t *testing.T) {
 	var calls atomic.Int32
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if r.URL.Path == "/api/web/desktop/v1/login/points/grant" {
+			fmt.Fprint(w, `{"code":0,"data":{"granted":true}}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/balance") {
+			fmt.Fprint(w, `{"code":0,"data":{"available_points":3000}}`)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		var m obj
 		_ = decode(b, &m)
@@ -317,7 +331,7 @@ func TestInteractiveSMS(t *testing.T) {
 	check(t, request(g, "/admin/accounts/sms/send", send), 400)
 	m := obj{"session_id": x["session_id"], "sms_code": "000001"}
 	out := decoded(t, request(g, "/admin/accounts/sms/login", m))
-	if out["status"] != "complete" || g.accounts["demo"].Access != "sms-at" || calls.Load() != 2 {
+	if out["status"] != "complete" || g.accounts["demo"].Access != "sms-at" || calls.Load() != 4 {
 		t.Fatal("login failed")
 	}
 	check(t, request(g, "/admin/accounts/sms/login", m), 400)
@@ -435,6 +449,14 @@ func TestCaptchaSandboxHeadersAndPostMessage(t *testing.T) {
 func TestIsolatedSMSLoginPage(t *testing.T) {
 	var calls atomic.Int32
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/web/desktop/v1/login/points/grant" {
+			fmt.Fprint(w, `{"code":0,"data":{"granted":false}}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/balance") {
+			fmt.Fprint(w, `{"code":0,"data":{"available_points":3000}}`)
+			return
+		}
 		calls.Add(1)
 		b, _ := io.ReadAll(r.Body)
 		var m obj

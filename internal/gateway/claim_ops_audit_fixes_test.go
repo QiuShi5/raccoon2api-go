@@ -551,7 +551,7 @@ func TestAuditSlowWritersReleaseGatewayLock(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			g := localAccounts(t)
 			acct := g.accounts["one"]
-			writer := &g.checkinWriter
+			var writer sync.Locker = &g.checkinWriter
 			if kind == "recovery" {
 				writer = &g.auditMu
 				acct.storageError = true

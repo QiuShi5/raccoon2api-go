@@ -353,6 +353,7 @@ type Account struct {
 	Reason      string   `json:"reason"`
 	Failures    int      `json:"failures"`
 	Claim       string   `json:"checkin_status,omitempty"`
+	LoginBonus  string   `json:"login_bonus_status,omitempty"`
 	DeviceState string   `json:"device_state,omitempty"`
 	DeviceID    string   `json:"client_device_id,omitempty"`
 }
