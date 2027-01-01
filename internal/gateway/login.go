@@ -115,6 +115,9 @@ func (g *gateway) saveLogin(ctx context.Context, rt route, m obj) (string, error
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if old := g.accounts[id]; old != nil && old.Hold == "review" {
+		return "", localFailure(403, "review_required", "受限账号需要先人工确认恢复")
+	}
 	if rt.owner != nil && (rt.owner.UID != id || g.accounts[id] != rt.owner || rt.owner.version != rt.version) {
 		return "", errors.New("登录账号与返回的身份不一致")
 	}

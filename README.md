@@ -408,11 +408,11 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 - 默认间隔：续期 `1800` 秒（同时受 `min(refresh_skew_seconds, 300)` 约束）、积分 `3600` 秒、自动签到候选扫描 `60` 秒。扫描默认从北京时间 `08:00` 开始，可在「任务中心」用 `checkin_daily_time` 调整开始时间，例如 `08:05`。手动核对不受此限制。
 - 令牌续期提前量 `refresh_skew_seconds` 默认 `300` 秒（有效窗口上限也是 `300` 秒），成功刷新后 `1` 分钟内复用有效凭据。IAM 令牌在续期后或首次使用前会做一次来源与有效期校验（`/iam/confirm`）。
 - 在提交刷新令牌之前，网关先在账号文件中保存该令牌的摘要与时间。遇到网络中断、不完整响应或进程中断，`refresh_uncertain` 会提示需要重新授权。重启后不会自动重复提交同一枚结果未知的令牌。旧访问令牌尚未过期且未遭明确拒绝时可继续使用。重新授权取得新的刷新令牌后解除标记。导入和刷新时检查明确的身份冲突，JWT 声明仅用于排除冲突。
-- `credits_auto_claim` **默认关闭**。开启后按账号做当日幂等签到，不再让所有账号每 6 小时整批重跑：
+- `checkin_auto` **默认关闭**。开启后按账号做当日幂等签到，不再让所有账号每 6 小时整批重跑；`credits_auto_claim` 只控制自动刷新积分余额，与每日签到独立：
   - 先查 `type=income` 流水确认今日 `daily_grant` 已到账（按 `created_at` 日期判定）；已到账的账号当天标记 `done` 直接跳过，不再调 `daily-claim/prepare` 或刷余额。面板手动「签到」确认到账同样会记入当日完成状态。
   - 未到账、需人工验证或查询失败的账号按重试间隔补试（默认 `30` 分钟，`RACCOON_CHECKIN_RETRY_MINUTES` 覆盖），每日自动尝试次数封顶（默认 `5` 次含首次，`RACCOON_CHECKIN_MAX_ATTEMPTS` 覆盖，范围 `1–20`）。重启保留当日完成状态和重试进度，次日按北京时间重置。
   - 「任务中心」或 `GET /admin/checkin/history` 可查看今日各账号及最近 `checkin_history_days` 天的签到记录。历史中的尝试次数包含手动核对，手动核对不消耗自动重试额度。缩短保留天数会清理旧记录。
-  - 批量签到前打乱账号顺序，且每个自动签到任务之间带 `3–8` 秒随机延时（可被停机取消中断），避免整池同一秒触发领取请求。需要人工滑块时只返回官方页面链接，不在服务端自动点击。
+  - 批量签到前打乱账号顺序，且每个自动签到任务之间带 `3–8` 秒随机延时（可被停机取消中断），避免整池同一秒触发领取请求。`checkin_auto_browser` 默认关闭；仅在任务中心同时开启它时，自动签到才会尝试服务端浏览器直领。手动点击「签到」始终优先尝试直领，需要人工滑块时只返回官方页面链接。
 - 限制/风控类事件可配置 Webhook 告警：`alert_webhook_url` + `alert_webhook_kind`（`json` / `feishu` / `wecom`），告警默认 `alert_dedup_seconds = 1800` 秒内按账号去重。Webhook 请求同样计入全局预算并受「停止全部出站」约束，但不使用账号绑定的代理池（使用独立 HTTP 客户端，10 秒超时，禁止跳转）。面板设置页把地址显示为 `***`，在面板勾选清除或接口显式置空可删除 Webhook。
 - `usage.jsonl` 记录每次推理的元数据与用量（模型、账号、耗时、状态、token 用量），达到 `32 MiB` 轮转为 `usage.jsonl.1`。统计 `total_tokens` 优先于输入+输出分项，不会重复累加。通过鉴权的推理请求在解析失败、暂停、并发拒绝时也会留下记录，本地 `count_tokens` 不计入推理。`X-Request-ID` 关联用量与出站审计。`http_status` 是客户端响应状态，`status` 表示最终处理结果，`upstream_status`、`upstream_posts` 记录最后一次推理响应状态和已写出或已获响应的推理请求数。统计项 `local_rejections` 单列未出站的本地拒绝，`outbound_count` 包含目录、续期等控制请求。会话日志还记录脱敏 `session_tag`、来源、复用状态和 429 关联情况，面板汇总会话新建数、复用率及关联的限流次数。查询从内存读取最近 2000 条，重启时从两份日志尾部恢复。
 
@@ -582,16 +582,16 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
   ```
   浏览器打开 `http://127.0.0.1:8788/` 即可。
 - **反向代理要求**：
-  - 启用 HTTPS 并将 `RACCOON_PUBLIC_ORIGIN` 设为 `https://你的域名`（使管理 Cookie 带上 `Secure` 属性）。
+  - 管理 Cookie 只有在请求本身使用 TLS，或 TLS 在可信反向代理处终止且该代理位于 `RACCOON_TRUSTED_PROXIES`、并发送 `X-Forwarded-Proto: https` 时才会带 `Secure` 属性；`RACCOON_PUBLIC_ORIGIN` 不会强制该属性。
   - 关闭响应缓冲（网关 SSE 已发送 `X-Accel-Buffering: no` 头，Nginx 侧仍建议确认 `proxy_buffering off`），读取超时调大到大于流式空闲上限（如 `600s`），并为 `/admin/*` 管理路径配置额外访问控制。
   - **务必在反向代理访问日志中关闭或脱敏 `/auth/callback` 的查询参数**（其中含一次性 OAuth `code` 与 `state`）。
 
 **管理鉴权与防爆破**
 
-- 管理端支持两种凭证：管理口令作为 `Authorization: Bearer`（客户端 API Key 与管理口令不能相同），或面板登录后的 `raccoon_admin` Cookie（`HttpOnly`、`SameSite=Strict`，有效期 12 小时）。
+- 管理端支持两种凭证：管理口令作为 `Authorization: Bearer`（客户端 API Key 与管理口令不能相同），或面板登录后的 `raccoon_admin` Cookie（`HttpOnly`、`SameSite=Strict`、`Path=/admin`，持久有效期 30 天）。Cookie 剩余有效期少于 15 天时会滑动续期为 30 天，并持久化到 `admin-sessions.json`；密码轮换、退出登录或过期会使会话失效，内存中最多保留 64 个会话。
 - Cookie 请求必须满足 CSRF 防护：登录接口要求 `Content-Type: application/json`；除 `GET` 外的所有 Cookie 认证请求必须带请求头 `X-Raccoon-Admin: 1`。跨源预检不会放行 `/admin/*`（`/v1/*` 开放 CORS，但要求 Bearer Key）。
 - **失败限流**：管理登录接口和直接 Bearer 口令认证**共享**按 IP 统计的失败窗口——滚动 60 秒内失败 `8` 次后返回 `429 admin_rate_limit` 及 `Retry-After`（未携带任何口令的首次访问不计入猜测次数）。成功认证后清空该 IP 计数。
-- **可信反向代理 `RACCOON_TRUSTED_PROXIES`**：默认按直连来源 IP（`RemoteAddr`）限流。放在反向代理后时，必须配置真实代理网段（逗号分隔 CIDR，例如 `127.0.0.1/32,::1/128`）。仅当直连对端属于可信网段时，网关才会从 `X-Forwarded-For` **从右向左**提取第一个非可信地址作为客户端 IP，避免伪造请求头绕过限流或误封代理地址。
+- **可信反向代理 `RACCOON_TRUSTED_PROXIES`**：默认按直连来源 IP（`RemoteAddr`）限流。放在反向代理后时，必须配置真实代理网段（逗号分隔 CIDR，例如 `127.0.0.1/32,::1/128`）。仅当直连对端属于可信网段时，网关才会信任 `X-Forwarded-Proto: https` 来设置 Cookie 的 `Secure`，并从 `X-Forwarded-For` **从右向左**提取第一个非可信地址作为客户端 IP，避免伪造请求头绕过限流或误封代理地址。
 
 ---
 
@@ -617,11 +617,10 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `RACCOON_CHAT_DEADLINE_SECONDS` | 不覆盖（配置默认 `360`） | 启动时强制覆盖对话总预算秒数，`0` 表示关闭总预算 |
 | `RACCOON_KEEPALIVE_INTERVAL` | `1800` | 后台续期检查间隔（秒），实际还会与 `min(skew,300)` 取小 |
 | `RACCOON_CREDITS_INTERVAL` | `3600` | 自动积分刷新间隔（秒），仅 `credits_auto_claim` 开启时生效 |
-| `RACCOON_CHECKIN_INTERVAL` | `60` | 自动签到候选扫描间隔（秒，最小 15），仅在 `credits_auto_claim` 开启且达到每日开始时间后扫描 |
+| `RACCOON_CHECKIN_INTERVAL` | `60` | 自动签到候选扫描间隔（秒，最小 15），仅在 `checkin_auto` 开启且达到每日开始时间后扫描 |
 | `RACCOON_CHECKIN_RETRY_MINUTES` | `30` | 单个账号自动签到未到账/失败后的最小重试间隔（分钟） |
 | `RACCOON_CHECKIN_MAX_ATTEMPTS` | `5` | 单个账号当日自动签到最大尝试次数（含首次，`1–20`） |
-| `RACCOON_PUBLIC_ORIGIN` | 空 | HTTPS 公网来源；以 `https://` 开头时强制管理 Cookie 带 `Secure` |
-| `RACCOON_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR（逗号分隔），决定 `X-Forwarded-For` 是否被信任 |
+| `RACCOON_TRUSTED_PROXIES` | 空 | 可信反向代理 CIDR（逗号分隔），决定 `X-Forwarded-For` 与 `X-Forwarded-Proto` 是否被信任 |
 | `RACCOON_CHROMIUM_PATH` | 自动探测 | 自动补号使用的 Chrome / Chromium / Edge 可执行文件路径 |
 | `RACCOON_LOCAL_ORIGIN` | `http://127.0.0.1:<回调端口>` | 补号浏览器访问本机验证页的 origin（一般无需修改） |
 | `FEIHU_API_USER` / `FEIHU_API_PASS` | 空 | 飞狐平台 API 账号/密码（覆盖面板值） |
@@ -732,7 +731,13 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 
 ### GitHub Releases 自动发布
 
-[Release 工作流](https://github.com/cjw414522569/raccoon2api-go/actions/workflows/release.yml) 在推送 `v主版本.次版本.修订号` 格式的标签时发布正式版。普通分支推送不会发布。建议先在 Actions 页面选择 **Run workflow** 手动试跑。试跑只生成可下载的 `release-packages` 构建产物，保留 7 天。
+[Release 工作流](https://github.com/cjw414522569/raccoon2api-go/actions/workflows/release.yml) 的触发行为如下。`publish` 只有在同一次运行的 Docker 全矩阵成功后才会更新 Release；Docker 失败时不会留下声称镜像可用的发布说明。
+
+| 触发方式 | GitHub Release | Docker 镜像 |
+|---|---|---|
+| Actions **Run workflow**（`workflow_dispatch`） | 只构建并上传 `release-packages` 工件，保留 7 天；不创建或更新 Release | 不运行 Docker 发布 |
+| 推送到 `main` | 创建或更新 `latest` 预发布 Release，说明对应提交和滚动镜像 | GHCR 更新滚动标签 `latest` / `slim`、`main` / `main-slim` 及 `sha-*`；配置 Docker Hub 凭据时同步镜像 |
+| 推送精确的 `vX.Y.Z` 标签 | 创建正式 Release；已存在的同名 Release 会用 `--clobber` 更新已验证的压缩包 | 只更新版本标签 `vX.Y.Z` / `vX.Y.Z-slim` 及 `sha-*`，不会更新 `latest` / `slim`；配置 Docker Hub 凭据时同步镜像 |
 
 确认待发布提交后创建并推送一个新标签。例如，发布下一修订版时可执行以下命令。
 
@@ -741,7 +746,7 @@ git tag -a v1.2.1 -m "Raccoon2API-Go v1.2.1"
 git push origin refs/tags/v1.2.1
 ```
 
-工作流会运行 `go vet`、竞态测试和 `go run ./scripts/pack`，核对压缩包中的程序与编译结果，再将 Windows x64、Linux x64、Linux ARM64 三个压缩包及其 `SHA256SUMS` 发布至 [Releases](https://github.com/cjw414522569/raccoon2api-go/releases)。发布说明由 GitHub 自动生成。只有发布任务使用内置令牌的仓库写权限，无需配置个人访问令牌。已有正式版本不会被覆盖。
+工作流会运行 `go vet`、竞态测试和 `go run ./scripts/pack`，核对压缩包中的程序与编译结果，再将 Windows x64、Linux x64、Linux ARM64 三个压缩包及其 `SHA256SUMS` 发布至 [Releases](https://github.com/cjw414522569/raccoon2api-go/releases)。正式版发布说明由 GitHub 自动生成并补充对应的 Docker 镜像信息。只有发布任务使用内置令牌的仓库写权限，无需配置个人访问令牌。
 
 ### 参考来源与行为边界
 

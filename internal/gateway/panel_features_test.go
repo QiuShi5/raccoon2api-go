@@ -38,6 +38,7 @@ func TestAdminSessionPersistsAcrossRestartAndHTTPSFlag(t *testing.T) {
 	}
 
 	// Reverse-proxied HTTPS login sets Secure.
+	t.Setenv("RACCOON_TRUSTED_PROXIES", "192.0.2.0/24")
 	reqHTTPS := httptest.NewRequest("POST", "/admin/login", strings.NewReader(`{"password":"admin"}`))
 	reqHTTPS.Header.Set("Content-Type", "application/json")
 	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")

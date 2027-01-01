@@ -81,9 +81,10 @@ button:disabled{opacity:.5;cursor:not-allowed}
   },1000)
  }
  async function submitSmsSend(captchaParam){
+  if(sending||done||cooldown>0)return false
   const phone=cleanPhone()
-  if(!/^1\d{10}$/.test(phone)){setStatus('请输入有效的 11 位手机号','err');return}
-  if(!ticket){setStatus('登录会话无效，请返回管理面板重新发起','err');return}
+  if(!/^1\d{10}$/.test(phone)){setStatus('请输入有效的 11 位手机号','err');return false}
+  if(!ticket){setStatus('登录会话无效，请返回管理面板重新发起','err');return false}
   sending=true;syncSendBtn();setStatus('正在发送短信验证码…')
   try{
    const r=await fetch('/sms-login/send',{
@@ -96,6 +97,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
     setStatus('验证码已发送，5 分钟内有效，请查收短信。','ok')
     startCooldown(60)
     smsCodeInput.focus()
+    return true
    }else{
     setStatus(data.error?.message||data.message||'短信发送失败，请重试','err')
    }
@@ -104,6 +106,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
   }finally{
    sending=false;syncSendBtn()
   }
+  return false
  }
  async function submitLogin(){
   if(done||loggingIn)return
@@ -149,10 +152,9 @@ button:disabled{opacity:.5;cursor:not-allowed}
    window.initAliyunCaptcha({
     SceneId:'1pkmy0x3',prefix:'hk1r5l',mode:'popup',element:'#captcha-element',button:'#sendCode',language:'cn',
     slideStyle:{width:320,height:40},
-    captchaVerifyCallback(captchaParam){
-     if(!captchaParam)return {captchaResult:false,bizResult:false}
-     submitSmsSend(captchaParam)
-     return {captchaResult:true,bizResult:true}
+    async captchaVerifyCallback(captchaParam){
+     const ok=!!captchaParam&&await submitSmsSend(captchaParam)
+     return {captchaResult:ok,bizResult:ok}
     },
     onBizResultCallback(){return null},
     getInstance(){
