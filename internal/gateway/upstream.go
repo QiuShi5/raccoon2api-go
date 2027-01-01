@@ -20,6 +20,7 @@ import (
 )
 
 type problem struct {
+	clientModel   string
 	Status        int
 	Code, Message string
 	Wait          int64
@@ -56,6 +57,8 @@ type metric struct {
 	TTFB       int64 `json:"ttfb_ms"`
 }
 type route struct {
+	model                    string
+	inference                *call
 	reauth                   bool
 	owner                    *account
 	client                   *http.Client
@@ -177,6 +180,10 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 		// ambiguous image charge or an upstream account failure.
 		p.Local = true
 		return nil, p
+	}
+	if attempt := rt.inference; attempt != nil && len(attempt.excluded) > 0 && !attempt.canFailover(g.config()) {
+		ticket.finish(0)
+		return nil, localFailure(409, "failover_stopped", "failover stopped before submission")
 	}
 	resp, e := rt.client.Do(req.WithContext(httptrace.WithClientTrace(child, trace)))
 	if tr, ok := ctx.Value(traceKey{}).(*requestTrace); ok {

@@ -75,6 +75,7 @@ func saveAccountFile(path string, d Account) error {
 }
 
 var configKeys = jsonFields(reflect.TypeOf(Config{}))
+var modelLimitKeys = jsonFields(reflect.TypeOf(ModelLimit{}))
 var proxyKeys = jsonFields(reflect.TypeOf(Slot{}))
 var settingsKeys = jsonFields(reflect.TypeOf(Settings{}))
 var feihuKeys = jsonFields(reflect.TypeOf(feihuConfig{}))
@@ -97,8 +98,21 @@ func checkSettingsKeys(m obj) error {
 			return fmt.Errorf("raccoon must be an object")
 		}
 		for k, val := range object(v) {
-			if val == nil && k != "chat_extra_fields" && k != "model_aliases" && k != "disabled_models" {
+			if val == nil && k != "chat_extra_fields" && k != "model_aliases" && k != "disabled_models" && k != "model_limits" {
 				return fmt.Errorf("raccoon.%s must not be null", k)
+			}
+		}
+		for id, limit := range object(object(v)["model_limits"]) {
+			if object(limit) == nil {
+				return fmt.Errorf("model_limits.%s must be an object", id)
+			}
+			if err := checkKeys(object(limit), modelLimitKeys, "model_limits."+id+"."); err != nil {
+				return err
+			}
+			for key, value := range object(limit) {
+				if value == nil {
+					return fmt.Errorf("model_limits.%s.%s must not be null", id, key)
+				}
 			}
 		}
 		if err := checkKeys(object(v), configKeys, "raccoon."); err != nil {

@@ -207,9 +207,9 @@ curl -N http://127.0.0.1:8788/v1/responses \
 - **账号亲和联动**：内部会话 token 同时作为 `sticky` 会话亲和键（粘性保持 2 小时），因此分叉后的分支在账号分配上也彼此独立。
 - **工具调用历史**。OpenAI 的每个 `tool_calls[].id` 应唯一，下一轮对话前必须有且只有一条匹配的 `role=tool` 结果。相邻且不含正文和其他元数据的工具声明会合并。缺少结果、重复 ID、孤立结果均返回 `400 tool_history`，不丢弃历史消息。
 - **对话故障切换**。在「服务设置 → 失败冷却与调度」开启 `chat_failover`，用 `chat_failover_retries` 设置单个请求最多换号几次。设为 `2` 时，首个账号失败后最多再试两个不同账号。每次换号都重新检查模型、冷却、并发和预算，所有尝试共用原请求的截止时间和全局推理名额。没有其他可用账号时提前结束。`err_threshold` 单独控制每个账号连续失败多少次后冷却。
-  - Chat Completions、Messages 和 Responses 默认在两类错误下换号：网关确认请求尚未发出的拨号失败，以及上游 HTTP `402` 且业务码为 `1000007` 或 `14018` 的明确积分拒绝。
+  - Chat Completions、Messages 和 Responses 可在以下情况换号：网关确认尚未发出的拨号失败、上游 HTTP `402` 且业务码为 `1000007` 或 `14018` 的明确积分拒绝，以及上游实际返回且归类为限流的 HTTP `429`。连续 `429` 使用独立的 `chat_failover_429_retries`（默认 `2`），每次随机等待 `150–400` 毫秒后选择未用过的账号。
   - **普通 5xx 换号（`chat_failover_5xx`）** 是「对话故障切换」卡片内的独立子开关，默认 `false`。只有主开关开启、换号重试次数大于 `0` 且子开关开启时，上游实际返回并分类为服务故障的 HTTP `5xx` 才会触发换号。旧配置即使已开启 `chat_failover`，升级后也不会自动启用 5xx 换号。**5xx 返回前上游可能已开始生成或扣费，网关无法提供跨账号幂等保证，重试可能导致重复生成或扣费。** 请求进行中关闭子开关会立即停止后续换号；请求开始后才打开子开关不会扩大该请求的换号范围。
-  - 限流、风控、权限拒绝、内容审核、上下文超限、连接建立后超时或中断、SSE 错误帧以及图像请求均不换号。已收到生成内容或用量，或已向客户端写出心跳或正文时也停止换号。原账号刷新令牌不占换号次数。
+  - 本地限流、非 429 响应中的限流业务码、风控、权限拒绝、内容审核、上下文超限、连接建立后超时或中断、SSE 错误帧以及图像请求均不换号。已收到生成内容或用量，或已向客户端写出心跳或正文时也停止换号。原账号刷新令牌不占换号次数。
   - 用量日志中的 `attempts` 记录尝试过的账号数，`previous_account` 和 `failover_reason` 记录最后一次换号前的账号及原因。`upstream_posts` 单独统计实际提交次数。
 - **Chat Completions 非流式响应**按上游原始 JSON 字节返回，保留真实模型、多 `choices`、`provider_specific_fields` 和 `usage`。客户端 API Key 无效返回 `401`。上游鉴权失败最多自动刷新令牌并重试一次，仍失败返回网关错误（不会透传上游原始错误正文，避免泄露敏感回显）。
 - **细分错误分类（不罚号与换号边界）**：上游 HTTP 和 SSE 错误帧统一按以下优先级归类，业务码支持从顶层、`error` 和 `data` 嵌套容器提取（`code` / `error_code`）：
@@ -260,6 +260,8 @@ curl -N http://127.0.0.1:8788/v1/responses \
 
 - 并发取值范围为 `1–1000`（账号覆盖值可为 `0` 表示继承）。
 - 全局推理名额已满立即返回 `429`；单账号已满时优先分配其他匹配账号，全部繁忙时最多等待 `busy_wait_seconds`（默认 `10` 秒，设为 `0` 立即拒绝），超时返回 `429`（带 `Retry-After`）。
+- **模型限制**：在「服务设置」或「请求限制」中配置，例如 `"model_limits":{"sn-ok":{"rpm":30,"max_concurrent":3,"cooldown_seconds":45}}`。单个网关内所有账号共享模型并发和滚动 60 秒的尝试次数，`0` 表示不限。别名和目标模型都配置时须同时满足，忽略大小写和末尾 `-p`。并发已满时等待名额释放，RPM 超限直接返回 `429`。模型计数与模型冷却保存在内存中。
+- **选号顺序**：跳过当前模型处于冷却的账号。优先使用有余量的粘性账号，否则先比较并发占用比例，再把已知无积分的账号排后，然后比较近 10 分钟 429 次数、按积分和权重调整的选中次数、上次使用时间和 UID。
 - 模型目录、积分查询等后台或管理出站会同时受出站并发约束。本地 token 估算不占任何出站名额。独立的 HTTP 处理总数上限（`RACCOON_MAX_HANDLERS`）始终生效，建议为管理请求预留余量。
 
 **控制预留（`control_reserve`）**
@@ -344,10 +346,11 @@ curl -fsS "$admin/accounts/limits" -H "$auth" -H 'Content-Type: application/json
 
 | 状态标识 | 触发条件 | 行为 | 恢复方式 |
 |---|---|---|---|
-| `hold = "review"` | 上游返回 `200108`、`200109`、`200114` 或明确策略封禁文本 | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
+| `hold = "review"` | `200108`、`200109`、明确策略封禁，或未指定模型 / 已关闭模型拒绝冷却时的 `200114` | 立即停止该账号并取消其在途请求；当前请求失败，**不换号重放**（流已开始则发错误事件） | 核实官方限制解除后，由管理员逐个调用 `/admin/accounts/recover` 并带 `{"confirm":true}`（需账号无在途请求） |
+| `model_cooldowns` | 首次模型限流，或指定模型的 `200114` | 只暂停该账号上的目标模型，其他模型仍可用 | 限流优先使用 `Retry-After`，其次为该模型的 `cooldown_seconds`，为 `0` 时使用全局软冷却并加 ±15% 抖动；`200114` 默认冷却 1800 秒 |
 | `hold = "login"` | 鉴权 401 且自动刷新令牌后仍失败 | 暂停该账号推理 | 重新授权登录或导入新 `access_token`（`limits` 状态变化时带版本保护，旧刷新结果不会覆盖新登录） |
 | `hold = "credits"` | 上游 402 额度不足，或图片提交后结算结果不明 | 暂停该账号普通请求，仍允许积分查询 | 点击「刷新积分」，余额高于 `reserve_credits` 时自动恢复 |
-| `rate_until` 未到期 | 上游 429 限流 | 账号在冷却期内不被分配 | 等待 `Retry-After` 到期；期间**不能**通过「解除冷却」绕过 |
+| `rate_until` 未到期 | 账号连续第二次及以后的模型限流，或无模型上下文的限流 | 整个账号暂停分配；推理成功重置连续计数 | 按 `Retry-After` 或软冷却指数退避至上限；期间**不能**通过「解除冷却」绕过 |
 | 冷却 `cooldown_until` | 普通网络/5xx 错误连续达到阈值（`err_threshold`） | 暂时移出候选池 | 到期自动恢复；非限流/非保护状态下可点「解除冷却」 |
 | `disabled` | 管理员手动停用 | 拒绝新分配，正在传输的流自然结束 | 点击「启用」恢复（会重新检查代理可用性） |
 
@@ -635,10 +638,13 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
 | `include_upstream_hidden` | `true` | `/v1/models` 是否列出上游标记为隐藏的模型 |
 | `images_enabled` | `true` | 是否开放图像生成/编辑端点与图像别名 |
 | `model_aliases` | `{}` | 模型别名映射，支持 `前缀*` 通配 |
+| `model_limits` | `{}` | 每模型 `rpm`、`max_concurrent` 和 `cooldown_seconds`，均为非负整数。提交完整映射替换，`null` 或 `{}` 清空 |
+| `model_denied_cooldown_seconds` | `1800` | `200114` 模型服务拒绝冷却秒数，范围 `0–86400`；`0` 恢复人工审核 |
 | `json_stream_fallback` | `false` | 将完整 OpenAI JSON 响应转成 SSE |
-| `chat_failover` | `false` | 允许对话在未发出的拨号失败或指定积分拒绝（402 + `1000007`/`14018`）时换号重试 |
+| `chat_failover` | `false` | 允许对话在未发出的拨号失败、指定积分拒绝（402 + `1000007`/`14018`）或上游 HTTP 429 限流时换号重试 |
 | `chat_failover_5xx` | `false` | 「对话故障切换」子开关。需主开关开启且 `chat_failover_retries > 0`，允许普通上游 HTTP 5xx 换号，可能导致重复生成或扣费 |
-| `chat_failover_retries` | `1` | 开启对话故障切换后，每个请求最多额外换号 `0–10` 次，首次尝试不计。`0` 表示不换号，旧配置未填写时沿用 `1` 次 |
+| `chat_failover_retries` | `1` | 一般错误额外换号 `0–10` 次，首次尝试不计。`0` 关闭所有换号 |
+| `chat_failover_429_retries` | `2` | 连续 HTTP 429 额外换号 `0–10` 次。通过设置接口只提交 `chat_failover_retries` 时同步更新此值 |
 | `activity_uid` | 空 | 启用社区活动日历核对的授权账号，留空关闭 |
 | `activity_auto_draw` | `false` | 签到确认后每天至多抽奖一次 |
 | `chat_extra_fields` | `[]` | OpenAI 白名单之外额外放行的请求字段名 |
@@ -675,6 +681,7 @@ docker run -d --name raccoon --env-file .env --shm-size=256m \
   - 交互登录：`qr/start`、`qr/poll`、`sms/send`、`sms/login`、`oauth/start`、`oauth/poll`、`oauth/callback`、`oauth/cancel`
   - 运维与批量操作：`enable`、`disable`、`set-all`（需 `enabled: true/false`）、`delete`、`test`、`credits`、`checkin`、`tasks`
   - 属性修改：`note`、`group`、`weight`、`disabled-models`、`reserve-credits`、`clear-cooldown`、`proxy`、`user-agent`
+  - `clear-model-cooldown`：传 `{"uid":"one","model":"sn-ok"}`，`model` 为空字符串时清除此账号的全部模型冷却。不改变人工审核、账号限流或近 10 分钟的 `recent_429` 计数。`/admin/state` 的 `model_cooldowns` 只返回尚未到期的模型及 Unix 秒时间戳。
   - 批量操作可传 `uids` 数组（`set-all` 支持空选择表示全部），逐项执行；若遇 429、人工保护码或停止出站，会提前中断并保留 HTTP 错误状态。`results` 中列出已完成和失败的项，未执行的项标记为 `skipped:true`。
 
 账号字段校验注意：`weight` 须为 `1–100` 整数；`reserve_credits` 须为非负数；`disabled_models` 须为字符串数组且元素不能为空（传 `[]` 清空，不支持 `null`）。

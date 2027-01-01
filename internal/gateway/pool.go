@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -303,35 +302,14 @@ func (g *gateway) model(ctx context.Context, requested string) (obj, *problem) {
 	return out, nil
 }
 
-func (g *gateway) candidates(session string) []*account {
+func (g *gateway) candidates(session string, models ...string) []*account {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now()
-	pref := g.sticky[session]
-	var out []*account
-	for _, a := range g.accounts {
-		if a.Disabled {
-			continue
-		}
-		if _, err := g.clientLocked(a.Slot); err != nil {
-			continue
-		}
-		out = append(out, a)
+	model := ""
+	if len(models) > 0 {
+		model = models[0]
 	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if pref.until.After(now) && (a.UID == pref.uid || b.UID == pref.uid) {
-			return a.UID == pref.uid
-		}
-		if a.busy != b.busy {
-			return a.busy < b.busy
-		}
-		x, y := a.picks*int64(b.Weight), b.picks*int64(a.Weight)
-		if x == y {
-			return a.UID < b.UID
-		}
-		return x < y
-	})
+	out, _ := g.candidatesLocked(session, model, nil)
 	return out
 }
 
@@ -368,12 +346,22 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 	}
 	stop := time.Now().Add(seconds(cfg.Busy))
 	for {
+		if ctx.Err() != nil {
+			return nil, "", netProblem(ctx.Err())
+		}
+		g.mu.Lock()
+		if g.cfg.Config.Stop {
+			g.mu.Unlock()
+			return nil, "", localFailure(503, "outbound_stopped", "所有出站请求已停止")
+		}
+		if g.capacityChanged == nil {
+			g.capacityChanged = make(chan struct{})
+		}
+		changed := g.capacityChanged
+		candidates, last := g.candidatesLocked(session, id, x.excluded)
+		g.mu.Unlock()
 		busy, unknown, missing := false, false, false
-		var last *problem
-		for _, a := range g.candidates(session) {
-			if slices.Contains(x.excluded, a.UID) {
-				continue
-			}
+		for _, a := range candidates {
 			if ctx.Err() != nil {
 				return nil, "", netProblem(ctx.Err())
 			}
@@ -433,7 +421,13 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 				}
 			}
 			g.mu.Lock()
-			if g.accounts[a.UID] != a || a.blocked(time.Now().Unix(), false) != nil || (!image && a.models == nil) {
+			now := time.Now()
+			if g.accounts[a.UID] != a || a.blocked(now.Unix(), false) != nil || (!image && a.models == nil) {
+				g.mu.Unlock()
+				continue
+			}
+			if a.modelCoolingLocked(model, now) {
+				last = rateError("model_cooldown", a.modelCooldowns[modelKey(model)]-now.Unix())
 				g.mu.Unlock()
 				continue
 			}
@@ -474,6 +468,14 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 				g.mu.Unlock()
 				continue
 			}
+			if issue := g.reserveModelLocked(x, model, now); issue != nil {
+				g.mu.Unlock()
+				if issue.Code == "model_busy" {
+					busy = true
+					break
+				}
+				return nil, "", issue
+			}
 			if cost > 0 && a.Balance != nil {
 				x.imageCharge = cost
 				a.imagePending += cost
@@ -498,13 +500,21 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 			return a, model, nil
 		}
 		if busy {
-			if time.Now().After(stop) {
-				return nil, "", fail(429, "busy", "all accounts busy")
+			remaining := time.Until(stop)
+			if remaining <= 0 {
+				return nil, "", rateError("busy", 1)
 			}
+			timer := time.NewTimer(min(remaining, 250*time.Millisecond))
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, "", netProblem(ctx.Err())
-			case <-time.After(75 * time.Millisecond):
+			case <-changed:
+				timer.Stop()
+			case <-timer.C:
+				if !time.Now().Before(stop) {
+					return nil, "", rateError("busy", 1)
+				}
 			}
 			continue
 		}
@@ -520,16 +530,22 @@ func (g *gateway) acquire(ctx context.Context, x *call, previous *problem) (*acc
 		return nil, "", fail(503, "no_accounts", "no available account or proxy")
 	}
 }
-func (g *gateway) release(a *account, p *problem) {
+func (g *gateway) release(a *account, x *call, p *problem) {
 	if p != nil {
-		g.penalize(a, p)
+		g.penalizeModel(a, x.model, p)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	a.busy--
+	g.releaseModelLocked(x, p != nil && !x.modelSubmitted)
+	g.signalCapacityLocked()
 	if p == nil {
-		a.calls = append(a.calls, time.Now())
-		if a.Hold == "" && !a.storageError && a.Until <= time.Now().Unix() && a.Failures != 0 {
+		now := time.Now()
+		delete(a.modelCooldowns, modelKey(x.model))
+		a.rateErrCount = 0
+		a.lastUsed = now
+		a.calls = append(a.calls, now)
+		if a.Hold == "" && !a.storageError && a.Until <= now.Unix() && a.Failures != 0 {
 			d := a.Account
 			d.Failures = 0
 			d.Reason = ""

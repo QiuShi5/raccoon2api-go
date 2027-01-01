@@ -95,6 +95,12 @@ func atomicSave(path string, x any) error {
 	return os.Rename(f.Name(), path)
 }
 
+type ModelLimit struct {
+	RPM             int `json:"rpm"`
+	MaxConcurrent   int `json:"max_concurrent"`
+	CooldownSeconds int `json:"cooldown_seconds"`
+}
+
 type Config struct {
 	ActivityUID            string            `json:"activity_uid"`
 	AutoDraw               bool              `json:"activity_auto_draw"`
@@ -144,6 +150,7 @@ type Config struct {
 	JSONStream             bool              `json:"json_stream_fallback"`
 	Failover               bool              `json:"chat_failover"`
 	FailoverRetries        int               `json:"chat_failover_retries"`
+	FailoverMaxRetries     int               `json:"chat_failover_429_retries"`
 	Failover5xx            bool              `json:"chat_failover_5xx"`
 	Guard                  bool              `json:"loop_guard"`
 	ContextSoftLimitPct    int               `json:"context_soft_limit_pct"`
@@ -154,6 +161,9 @@ type Config struct {
 	Webhook                string            `json:"alert_webhook_url,omitempty"`
 	HookKind               string            `json:"alert_webhook_kind"`
 	Dedup                  int               `json:"alert_dedup_seconds"`
+
+	ModelLimits         map[string]ModelLimit `json:"model_limits,omitempty"`
+	ModelDeniedCooldown int                   `json:"model_denied_cooldown_seconds"`
 }
 type Slot struct {
 	ID      string `json:"id"`
@@ -169,13 +179,15 @@ type Settings struct {
 
 func defaults() Settings {
 	return Settings{Slots: []Slot{}, Config: Config{
-		Enabled:          true,
-		FailoverRetries:  1,
-		GlobalConcurrent: 32, ControlReserve: 4,
+		Enabled:             true,
+		FailoverRetries:     1,
+		FailoverMaxRetries:  2,
+		ModelDeniedCooldown: 1800,
+		GlobalConcurrent:    32, ControlReserve: 4,
 		Images: true, Hidden: true, Concurrent: 2, Busy: 10, TTL: 600, Skew: 300, Timeout: 30, StreamTimeout: 600, BodyTimeout: 300, Heartbeat: 15, Deadline: 360, ImageTimeout: 300, ImageWait: 2, Soft: 60, SoftMax: 600, Auth: 60, AuthMax: 1800, Err: 600, Threshold: 3, Credit: 43200, Restrict: 14400, Guard: true, ContextSoftLimitPct: 80, LogMaxEntries: 5000, AutoClaim: false, HookKind: "json", Dedup: 1800, Aliases: map[string]string{}, DisabledModels: []string{},
 	}}
 }
-func (s Settings) validate() error {
+func (s *Settings) validate() error {
 	c := s.Config
 	if c.ActivityUID != "" && !validID.MatchString(c.ActivityUID) || c.AutoDraw && c.ActivityUID == "" {
 		return errors.New("请选择有效的活动账号")
@@ -183,11 +195,28 @@ func (s Settings) validate() error {
 	if min(c.GlobalHourly, c.GlobalRPM, c.GlobalDaily, c.RPM, c.Daily) < 0 {
 		return errors.New("request limits must be non-negative integers")
 	}
+	if c.ModelDeniedCooldown < 0 || c.ModelDeniedCooldown > 86400 {
+		return errors.New("model_denied_cooldown_seconds must be between 0 and 86400")
+	}
+	if c.ModelLimits != nil {
+		limits := make(map[string]ModelLimit, len(c.ModelLimits))
+		for id, limit := range c.ModelLimits {
+			key := modelKey(id)
+			if _, duplicate := limits[key]; key == "" || duplicate || min(limit.RPM, limit.MaxConcurrent, limit.CooldownSeconds) < 0 {
+				return fmt.Errorf("invalid or duplicate model_limits entry %q", id)
+			}
+			limits[key] = limit
+		}
+		s.Config.ModelLimits = limits
+	}
 	if c.ControlReserve < 0 || c.ControlReserve > 1000 {
 		return errors.New("control_reserve must be an integer from 0 to 1000")
 	}
 	if c.FailoverRetries < 0 || c.FailoverRetries > 10 {
 		return errors.New("chat_failover_retries must be an integer from 0 to 10")
+	}
+	if c.FailoverMaxRetries < 0 || c.FailoverMaxRetries > 10 {
+		return errors.New("chat_failover_429_retries must be an integer from 0 to 10")
 	}
 	if c.GlobalConcurrent < 1 || c.GlobalConcurrent > 1000 || c.Concurrent < 1 || c.Concurrent > 1000 {
 		return errors.New("global_max_concurrent and max_concurrent must be integers from 1 to 1000")
@@ -293,6 +322,10 @@ type account struct {
 	busy                                  int
 	calls                                 []time.Time
 	picks                                 int64
+	modelCooldowns                        map[string]int64
+	rateErrCount                          int
+	recent429                             []time.Time
+	lastUsed                              time.Time
 	version                               uint64
 	confirmed                             string // digest of the IAM token confirmed for this session
 	alertAt                               time.Time
@@ -326,6 +359,7 @@ type gateway struct {
 	budgetError, auditError                                bool
 	active, controls                                       int
 	capacityChanged                                        chan struct{}
+	modelUsage                                             map[string]*modelUsage
 	outbound                                               map[*permit]struct{}
 	mu                                                     sync.Mutex
 	dir, origin, llm, auth, points, points2, key, password string
