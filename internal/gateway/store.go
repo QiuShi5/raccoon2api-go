@@ -126,6 +126,7 @@ type Config struct {
 	Skew                   int               `json:"refresh_skew_seconds"`
 	KeepaliveInterval      int               `json:"keepalive_interval_seconds"`
 	CreditsInterval        int               `json:"credits_interval_seconds"`
+	BalanceCacheTTLSeconds int               `json:"balance_cache_ttl_seconds"`
 	CheckinInterval        int               `json:"checkin_interval_seconds"`
 	CheckinRetryMinutes    int               `json:"checkin_retry_minutes"`
 	CheckinMaxAttempts     int               `json:"checkin_max_attempts"`
@@ -188,6 +189,7 @@ func defaults() Settings {
 		CreditProbeIntervalSeconds: defaultCreditProbeInterval,
 		RecoveryMaxAuthAttempts:    defaultRecoveryAttempts,
 		Enabled:                    true,
+		BalanceCacheTTLSeconds:     300,
 		FailoverRetries:            1,
 		FailoverMaxRetries:         2,
 		ModelDeniedCooldown:        1800,
@@ -243,7 +245,8 @@ func (s *Settings) validate() error {
 		(c.KeepaliveInterval != 0 && (c.KeepaliveInterval < 15 || c.KeepaliveInterval > 86400)) ||
 		(c.CheckinInterval != 0 && (c.CheckinInterval < 15 || c.CheckinInterval > 86400)) ||
 		(c.CheckinRetryMinutes != 0 && (c.CheckinRetryMinutes < 1 || c.CheckinRetryMinutes > 1440)) ||
-		(c.CheckinMaxAttempts != 0 && (c.CheckinMaxAttempts < 1 || c.CheckinMaxAttempts > 20)) {
+		(c.CheckinMaxAttempts != 0 && (c.CheckinMaxAttempts < 1 || c.CheckinMaxAttempts > 20)) ||
+		c.BalanceCacheTTLSeconds < 0 || c.BalanceCacheTTLSeconds > 86400 {
 		return errors.New("invalid maintenance schedule settings")
 	}
 	for _, id := range c.DisabledModels {
@@ -285,41 +288,43 @@ func (s *Settings) validate() error {
 }
 
 type Account struct {
-	extra      map[string]json.RawMessage
-	pending    string
-	pendingAt  int64
-	rejected   string
-	RPM        int      `json:"rpm"`
-	Daily      int      `json:"daily_limit"`
-	Hold       string   `json:"hold,omitempty"`
-	HeldAt     int64    `json:"held_at,omitempty"`
-	RateUntil  int64    `json:"rate_until,omitempty"`
-	UID        string   `json:"uid"`
-	Name       string   `json:"nickname"`
-	Access     string   `json:"access_token"`
-	Refresh    string   `json:"refresh_token,omitempty"`
-	Office     string   `json:"office_identity,omitempty"`
-	Phone      string   `json:"phone,omitempty"`
-	JetID      string   `json:"jet_id,omitempty"`
-	JetRef     string   `json:"jet_ref,omitempty"`
-	Created    int64    `json:"created_at,omitempty"`
-	Exp        int64    `json:"expires_at"`
-	UA         string   `json:"user_agent"`
-	Slot       string   `json:"proxy_slot"`
-	Disabled   bool     `json:"disabled"`
-	TasksOff   bool     `json:"tasks_disabled"`
-	Note       string   `json:"note"`
-	Group      string   `json:"group"`
-	Weight     int      `json:"weight"`
-	Concurrent int      `json:"max_concurrent"` // Zero inherits the current per-account default.
-	Reserve    float64  `json:"reserve_credits"`
-	Block      []string `json:"disabled_models"`
-	Balance    obj      `json:"balance,omitempty"`
-	CreditAt   int64    `json:"credit_at,omitempty"`
-	Until      int64    `json:"cooldown_until"`
-	Reason     string   `json:"reason"`
-	Failures   int      `json:"failures"`
-	Claim      string   `json:"checkin_status,omitempty"`
+	extra       map[string]json.RawMessage
+	pending     string
+	pendingAt   int64
+	rejected    string
+	RPM         int      `json:"rpm"`
+	Daily       int      `json:"daily_limit"`
+	Hold        string   `json:"hold,omitempty"`
+	HeldAt      int64    `json:"held_at,omitempty"`
+	RateUntil   int64    `json:"rate_until,omitempty"`
+	UID         string   `json:"uid"`
+	Name        string   `json:"nickname"`
+	Access      string   `json:"access_token"`
+	Refresh     string   `json:"refresh_token,omitempty"`
+	Office      string   `json:"office_identity,omitempty"`
+	Phone       string   `json:"phone,omitempty"`
+	JetID       string   `json:"jet_id,omitempty"`
+	JetRef      string   `json:"jet_ref,omitempty"`
+	Created     int64    `json:"created_at,omitempty"`
+	Exp         int64    `json:"expires_at"`
+	UA          string   `json:"user_agent"`
+	Slot        string   `json:"proxy_slot"`
+	Disabled    bool     `json:"disabled"`
+	TasksOff    bool     `json:"tasks_disabled"`
+	Note        string   `json:"note"`
+	Group       string   `json:"group"`
+	Weight      int      `json:"weight"`
+	Concurrent  int      `json:"max_concurrent"` // Zero inherits the current per-account default.
+	Reserve     float64  `json:"reserve_credits"`
+	Block       []string `json:"disabled_models"`
+	Balance     obj      `json:"balance,omitempty"`
+	CreditAt    int64    `json:"credit_at,omitempty"`
+	Until       int64    `json:"cooldown_until"`
+	Reason      string   `json:"reason"`
+	Failures    int      `json:"failures"`
+	Claim       string   `json:"checkin_status,omitempty"`
+	DeviceState string   `json:"device_state,omitempty"`
+	DeviceID    string   `json:"client_device_id,omitempty"`
 }
 
 // gateway.mu protects mutable account state. Network traffic and budget syncs run outside it.
@@ -327,30 +332,32 @@ type account struct {
 	// Immutable identity also available when there is no lock on the mutable snapshot.
 	UID string
 	Account
-	refreshMu, catalogMu, claimMu, billMu sync.Mutex
-	models                                map[string]obj
-	fetched, refreshed                    time.Time
-	busy                                  int
-	calls                                 []time.Time
-	picks                                 int64
-	modelCooldowns                        map[string]int64
-	rateErrCount                          int
-	recent429                             []time.Time
-	lastUsed                              time.Time
-	version                               uint64
-	confirmed                             string // digest of the IAM token confirmed for this session
-	alertAt                               time.Time
-	storageError                          bool
-	recovery                              *recoveryRun
-	recoveryAttempts                      int
-	nextRecoveryAt, lastRecoveredAt       int64
-	lastRecoveryReason                    string
-	imagePending                          float64
-	imageReservations                     int
-	imageVersion                          uint64
-	active, controls                      int
-	catalogFinished                       time.Time
-	catalogErr                            *problem
+	refreshMu, catalogMu, claimMu, billMu, balanceMu sync.Mutex
+	balanceBackoff                                   time.Time
+	balanceFailure                                   *problem
+	models                                           map[string]obj
+	fetched, refreshed                               time.Time
+	busy                                             int
+	calls                                            []time.Time
+	picks                                            int64
+	modelCooldowns                                   map[string]int64
+	rateErrCount                                     int
+	recent429                                        []time.Time
+	lastUsed                                         time.Time
+	version                                          uint64
+	confirmed                                        string // digest of the IAM token confirmed for this session
+	alertAt                                          time.Time
+	storageError                                     bool
+	recovery                                         *recoveryRun
+	recoveryAttempts                                 int
+	nextRecoveryAt, lastRecoveredAt                  int64
+	lastRecoveryReason                               string
+	imagePending                                     float64
+	imageReservations                                int
+	imageVersion                                     uint64
+	active, controls                                 int
+	catalogFinished                                  time.Time
+	catalogErr                                       *problem
 }
 type affinity struct {
 	uid   string
@@ -404,6 +411,7 @@ type gateway struct {
 	convs                                                  *convTracker
 	checkinTrack                                           map[string]checkinRecord
 	maintLast                                              map[string]time.Time
+	claimTickets                                           map[string]claimTicket
 }
 
 func newGateway(dir string) (*gateway, error) {
@@ -415,7 +423,7 @@ func newGateway(dir string) (*gateway, error) {
 		key:          os.Getenv("RACCOON_API_KEY"), password: os.Getenv("RACCOON_ADMIN_PASSWORD"),
 		cfg: defaults(), accounts: map[string]*account{}, clients: map[string]*http.Client{},
 		stats: map[string]*metric{}, sessions: map[string]time.Time{}, sessionSeen: map[string]time.Time{}, sessionUsage: map[string]sessionContextUsage{}, sticky: map[string]affinity{},
-		oauth: map[string]*login{}, attempts: map[string][]time.Time{}, smsSent: map[string]time.Time{},
+		oauth: map[string]*login{}, attempts: map[string][]time.Time{}, smsSent: map[string]time.Time{}, claimTickets: map[string]claimTicket{},
 		handlers: make(chan struct{}, envInt("RACCOON_MAX_HANDLERS", 96)),
 	}
 	// Existing installations may have configured only the environment variable.

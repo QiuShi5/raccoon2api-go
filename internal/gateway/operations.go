@@ -34,10 +34,13 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	if p != nil {
 		return nil, p
 	}
+	if status == "manual_required" {
+		g.alertManualRequired(a)
+	}
 	g.mu.Lock()
 	g.markCheckinDoneIfClaimedLocked(a.UID, status)
 	g.mu.Unlock()
-	balance, p := g.balance(ctx, a)
+	balance, p := g.balanceForce(ctx, a, true)
 	if p != nil {
 		return obj{"status": status}, p
 	}
