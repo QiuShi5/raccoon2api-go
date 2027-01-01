@@ -561,8 +561,13 @@ func (g *gateway) release(a *account, x *call, p *problem) {
 	g.signalCapacityLocked()
 	if p == nil {
 		now := time.Now()
-		delete(a.modelCooldowns, modelKey(x.model))
-		a.rateErrCount = 0
+		key := modelKey(x.model)
+		if until := a.modelCooldowns[key]; until != 0 && until <= now.Unix() {
+			delete(a.modelCooldowns, key)
+		}
+		if x.modelStart.After(a.lastModelLimit) {
+			a.rateErrCount = 0
+		}
 		a.lastUsed = now
 		a.calls = append(a.calls, now)
 		if a.Hold == "" && !a.storageError && a.Until <= now.Unix() && a.Failures != 0 {

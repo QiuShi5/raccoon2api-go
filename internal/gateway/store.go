@@ -371,6 +371,7 @@ type account struct {
 	calls                                            []time.Time
 	picks                                            int64
 	modelCooldowns                                   map[string]int64
+	lastModelLimit                                   time.Time
 	rateErrCount                                     int
 	recent429                                        []time.Time
 	lastUsed                                         time.Time

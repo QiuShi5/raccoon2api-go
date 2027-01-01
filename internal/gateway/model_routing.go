@@ -29,6 +29,7 @@ func (a *account) coolModelLocked(key string, now time.Time, wait int64) {
 	}
 	start := now.Add(time.Second - time.Nanosecond).Unix()
 	a.modelCooldowns[key] = max(a.modelCooldowns[key], start+min(wait, 253402300799-start))
+	a.lastModelLimit = now
 }
 
 func (a *account) recent429Count(now time.Time) int {

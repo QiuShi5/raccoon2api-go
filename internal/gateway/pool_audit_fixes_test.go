@@ -336,6 +336,123 @@ func TestPoolCatalogStopConditions(t *testing.T) {
 	}
 }
 
+func TestLateStreamDoesNotClearNewModelCooldown(t *testing.T) {
+	for _, refusal := range []struct {
+		code, status int
+	}{{200113, 429}, {200114, 403}} {
+		for _, successFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/successFirst=%t", refusal.code, successFirst), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				started := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+				finish := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+				done := [2]chan *httptest.ResponseRecorder{make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)}
+				var posts atomic.Int32
+				g := setup(t, func(w http.ResponseWriter, req *http.Request) {
+					if req.URL.Path == catalogPath {
+						models(w)
+						return
+					}
+					index := posts.Add(1) - 1
+					if index >= 2 {
+						http.Error(w, "unexpected replay", 500)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if index == 0 {
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+					} else {
+						w.Header().Set("Retry-After", "120")
+					}
+					w.(http.Flusher).Flush()
+					close(started[index])
+					select {
+					case <-finish[index]:
+					case <-ctx.Done():
+						return
+					}
+					if index == 0 {
+						fmt.Fprint(w, "data: [DONE]\n\n")
+					} else {
+						fmt.Fprintf(w, "event: error\ndata: {\"code\":%d}\n\n", refusal.code)
+					}
+				})
+				g.cfg.Config.Concurrent, g.cfg.Config.GlobalConcurrent = 2, 4
+				g.cfg.Config.ModelDeniedCooldown, g.cfg.Config.Heartbeat, g.cfg.Config.Failover = 120, 0, false
+				acct := g.accounts["one"]
+				if refusal.code == 200114 {
+					g.penalizeModel(acct, "other", fail(429, "rate_limit", "limited"))
+				}
+				const path = "/v1/chat/completions"
+				body := strings.Replace(sample, "{", `{"stream":true,`, 1)
+				for index := range started {
+					go func() { done[index] <- request(g, path, body) }()
+					select {
+					case <-started[index]:
+					case resp := <-done[index]:
+						t.Fatalf("stream %d returned before admission: %d %s", index, resp.Code, resp.Body)
+					case <-ctx.Done():
+						t.Fatal("stream did not start", index)
+					}
+				}
+				order := [2]int{1, 0}
+				if successFirst {
+					order = [2]int{0, 1}
+				}
+				before := time.Now().Unix()
+				for _, index := range order {
+					close(finish[index])
+					select {
+					case resp := <-done[index]:
+						check(t, resp, [2]int{200, refusal.status}[index])
+					case <-ctx.Done():
+						t.Fatal("stream did not finish", index)
+					}
+				}
+				wantCount := 1
+				if refusal.code == 200114 && successFirst {
+					wantCount = 0
+				}
+				if acct.modelCooldowns["sn-ok"] < before+120 || acct.rateErrCount != wantCount || acct.busy != 0 || acct.active != 0 {
+					t.Fatalf("cooldowns=%v rateErrCount=%d (want %d) busy=%d active=%d", acct.modelCooldowns, acct.rateErrCount, wantCount, acct.busy, acct.active)
+				}
+				check(t, request(g, path, sample), 429)
+				if posts.Load() != 2 {
+					t.Fatal("cooled model reached upstream again")
+				}
+			})
+		}
+	}
+}
+
+func TestPoolStickyFailoverAtCapacity(t *testing.T) {
+	g := setup(t, func(w http.ResponseWriter, req *http.Request) { models(w) })
+	if _, err := g.importOne(obj{"uid": "two", "access_token": "second"}); err != nil {
+		t.Fatal(err)
+	}
+	g.cfg.Config.Failover, g.cfg.Config.FailoverRetries = true, 1
+	now := time.Now()
+	g.stickySweepAt = now
+	for index := range 8192 {
+		g.sticky[strconv.Itoa(index)] = affinity{"one", now.Add(time.Hour)}
+	}
+	retry := &call{model: "other", session: "0", excluded: []string{"one"}}
+	owner, _, issue := g.acquire(context.Background(), retry, fail(402, "credits", "exhausted"))
+	if issue != nil || owner.UID != "two" {
+		t.Fatal("failover did not select second account", issue)
+	}
+	g.release(owner, retry, nil)
+	if entry := g.sticky["0"]; entry.uid != "two" || !entry.until.After(now.Add(time.Hour)) || len(g.sticky) != 8192 || g.stickySweepAt != now {
+		t.Fatal("full table failed to replace affinity in place", entry, len(g.sticky), g.stickySweepAt)
+	}
+	next := &call{model: "other", session: "0"}
+	selected, _, issue := g.acquire(context.Background(), next, nil)
+	if issue != nil || selected != owner {
+		t.Fatal("next turn lost replacement affinity", issue)
+	}
+	g.release(selected, next, nil)
+}
+
 func TestPoolStickyBoundedUpdates(t *testing.T) {
 	g := localAccounts(t)
 	now := time.Now()
