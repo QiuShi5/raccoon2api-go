@@ -215,7 +215,7 @@ func (t *convTracker) touchPath(keys []string, now time.Time) {
 // slidingToken finds a unique suffix-to-prefix overlap. A one-message
 // overlap is accepted only for a multi-message request, which keeps the
 // common "latest user message only" shape from accidentally joining sessions.
-func (t *convTracker) slidingToken(keys []string, now time.Time, minimumOverlap int) (string, bool) {
+func (t *convTracker) slidingToken(keys []string, now time.Time) (string, bool) {
 	if len(keys) < 2 {
 		return "", false
 	}
@@ -244,7 +244,7 @@ func (t *convTracker) slidingToken(keys []string, now time.Time, minimumOverlap 
 				break
 			}
 		}
-		if overlap < minimumOverlap {
+		if overlap == 0 {
 			continue
 		}
 		if overlap > best {
@@ -359,18 +359,11 @@ func (t *convTracker) tokenEvent(messages []any) (string, []string, bool) {
 		t.remember(keys, cur.token, now)
 		return cur.token, keys, false
 	}
-	minimumOverlap := 1
-	if depth > 0 {
-		// A one-message overlap after an existing root edge is commonly just
-		// two unrelated conversations sharing a greeting. Require two stable
-		// messages in that case to preserve branch isolation.
-		minimumOverlap = 2
-	}
-	if tok, ok := t.slidingToken(keys, now, minimumOverlap); ok {
-		// The sequence can be a window that conflicts with an existing root
-		// edge. Keep it in the digest index even when no trie edge is added.
-		t.remember(keys, tok, now)
-		return tok, keys, false
+	if depth == 0 {
+		if tok, ok := t.slidingToken(keys, now); ok {
+			t.remember(keys, tok, now)
+			return tok, keys, false
+		}
 	}
 
 	needed := len(keys) - depth
@@ -442,17 +435,22 @@ func (t *convTracker) restore(keys []string, token string, seen time.Time) bool 
 	}
 	cur := t.root
 	cur.lastSeen = seen
+	rootChild := t.root.children[keys[0]]
 	for i, key := range keys {
 		n := cur.children[key]
 		if n == nil {
-			if t.nodes+len(keys)-i > convMaxNodes && !t.evictLRU(len(keys)-i, cur) {
+			if t.nodes+len(keys)-i > convMaxNodes && !t.evictLRU(len(keys)-i, rootChild) {
 				break
 			}
 			n = newConvNode(token, seen)
 			cur.children[key] = n
 			t.nodes++
+		} else if n.token == "" {
+			n.token = token
 		}
-		n.token = token
+		if i == len(keys)-1 {
+			token = n.token
+		}
 		n.lastSeen = seen
 		cur = n
 	}

@@ -49,7 +49,7 @@ func (g *gateway) settleImage(a *account, x *call, p *problem) {
 }
 
 func (g *gateway) learnCost(ctx context.Context, a *account, before obj, n int) {
-	after, p := g.balance(ctx, a)
+	after, p := g.balanceForce(ctx, a, true)
 	if p != nil {
 		return
 	}

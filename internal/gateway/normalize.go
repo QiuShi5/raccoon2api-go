@@ -8,6 +8,10 @@ import (
 
 var functionName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
+func hasCompactionFlag(data obj) bool {
+	return data["compact_context"] == true || data["context_compaction"] == true || data["summarize_context"] == true
+}
+
 // This only touches the OpenAI dialect. Native Anthropic content blocks and
 // input_schema must retain their original structure.
 func normalizeOpenAI(m obj, c Config) {

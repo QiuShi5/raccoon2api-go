@@ -9,10 +9,10 @@ import (
 )
 
 type sessionContextUsage struct {
-	totalTokens int
-	estTokens   int
-	textBytes   int
-	at          time.Time
+	promptTokens int
+	estTokens    int
+	textBytes    int
+	at           time.Time
 }
 
 const (
@@ -114,10 +114,8 @@ func estimateChatTokens(data obj) (tokens, textBytes int) {
 // isCompactionRequest detects summarization/compaction calls so proactive context
 // guards never deadlock a client attempting to compact its conversation history.
 func isCompactionRequest(data obj) bool {
-	for _, key := range []string{"compact_context", "context_compaction", "summarize_context"} {
-		if b, ok := data[key].(bool); ok && b {
-			return true
-		}
+	if hasCompactionFlag(data) {
+		return true
 	}
 	msgs := list(data["messages"])
 	checkText := func(raw string) bool {
@@ -228,7 +226,7 @@ func (g *gateway) observedSessionTokens(session, model string, estTokens, textBy
 	g.mu.Lock()
 	prev, ok := g.sessionUsage[key]
 	g.mu.Unlock()
-	if !ok || time.Since(prev.at) >= contextUsageTTL || prev.totalTokens <= 0 {
+	if !ok || time.Since(prev.at) >= contextUsageTTL || prev.promptTokens <= 0 {
 		return estTokens
 	}
 	// If payload text shrank materially (e.g. client just compacted history),
@@ -237,7 +235,7 @@ func (g *gateway) observedSessionTokens(session, model string, estTokens, textBy
 		return estTokens
 	}
 	delta := max(0, estTokens-prev.estTokens)
-	return max(estTokens, prev.totalTokens+delta)
+	return max(estTokens, prev.promptTokens+delta)
 }
 
 func (g *gateway) recordSessionTokens(session, model string, usage obj, estTokens, textBytes int, contextParts ...string) {
@@ -249,8 +247,6 @@ func (g *gateway) recordSessionTokens(session, model string, usage obj, estToken
 	if in <= 0 {
 		return
 	}
-	out := int(number(first(u, "completion_tokens", "output_tokens")))
-	total := in + max(0, out)
 	key := contextUsageKey(session, model, contextParts...)
 	now := time.Now()
 	g.mu.Lock()
@@ -278,11 +274,15 @@ func (g *gateway) recordSessionTokens(session, model string, usage obj, estToken
 		}
 	}
 	g.sessionUsage[key] = sessionContextUsage{
-		totalTokens: total,
-		estTokens:   estTokens,
-		textBytes:   textBytes,
-		at:          now,
+		promptTokens: in,
+		estTokens:    estTokens,
+		textBytes:    textBytes,
+		at:           now,
 	}
+}
+
+func (x *call) isCompaction() bool {
+	return x.compaction || isCompactionRequest(x.data)
 }
 
 func (g *gateway) checkContextSoftLimit(a *account, x *call, model string, c Config) (estTokens, textBytes int, p *problem) {
@@ -294,7 +294,7 @@ func (g *gateway) checkContextSoftLimit(a *account, x *call, model string, c Con
 		return 0, 0, nil
 	}
 	estTokens, textBytes = estimateChatTokens(x.data)
-	if isCompactionRequest(x.data) {
+	if x.isCompaction() {
 		return estTokens, textBytes, nil
 	}
 	lineage := x.contextLineage

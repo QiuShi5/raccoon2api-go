@@ -133,10 +133,8 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 			role = "user"
 		}
 		blocks := list(m["content"])
-		if blocks == nil {
-			if m["content"] != nil {
-				blocks = []any{obj{"type": "text", "text": str(m["content"])}}
-			}
+		if blocks == nil && m["content"] != nil {
+			blocks = []any{obj{"type": "text", "text": anthTextOf(m["content"])}}
 		}
 		var toolCalls []any
 		var toolResults []any
@@ -207,6 +205,9 @@ func anthToOpenAI(payload obj) (obj, *problem) {
 	}
 
 	out := obj{"messages": messages, "stream": payload["stream"] == true}
+	if out["stream"] == true {
+		out["stream_options"] = obj{"include_usage": true}
+	}
 	if s := str(payload["model"]); s != "" {
 		out["model"] = s
 	}
@@ -387,6 +388,10 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 		b := []byte("event: " + event + "\ndata: " + string(encode(payload)) + "\n\n")
 		out.mu.Lock()
 		defer out.mu.Unlock()
+		if event == "message_stop" {
+			out.closed = true
+			out.stop()
+		}
 		if !out.writeLocked(b) {
 			res.p = fail(499, "cancelled", "client disconnected")
 			return false
@@ -402,7 +407,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 	nextIndex := 0
 	toolSlots := map[int]*anthToolSlot{}
 	var streaming *anthToolSlot
-	var queued []*anthToolSlot
+	var allSlots, queued []*anthToolSlot
 	buffered := 0
 	pendingFinish := ""
 	usageIn, usageOut, usageCached := int64(0), int64(0), int64(0)
@@ -473,7 +478,7 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 		if stopReason == "" {
 			stopReason = "end_turn"
 		}
-		if stopReason == "end_turn" && len(toolSlots) > 0 {
+		if stopReason == "end_turn" && len(allSlots) > 0 {
 			stopReason = "tool_use"
 		}
 		deltaUsage := obj{"input_tokens": usageIn, "output_tokens": usageOut}
@@ -534,6 +539,10 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 			res.p = netProblem(context.DeadlineExceeded)
 			return
 		case f, ok := <-frames:
+			if ctx.Err() != nil {
+				res.p = netProblem(ctx.Err())
+				return
+			}
 			if !ok || f.err != nil {
 				if !ok && pendingFinish != "" {
 					finishTail()
@@ -661,15 +670,10 @@ func relayAnthropic(ctx context.Context, out *streamOutput, body io.Reader, c Co
 				args := anthStr(fn["arguments"])
 				callID := str(callObj["id"])
 				slot := toolSlots[key]
-				if slot != nil && callID != "" && slot.id != "" && callID != slot.id {
-					for toolSlots[key] != nil {
-						key++
-					}
-					slot = nil
-				}
-				if slot == nil {
+				if slot == nil || callID != "" && slot.id != "" && callID != slot.id {
 					slot = &anthToolSlot{}
 					toolSlots[key] = slot
+					allSlots = append(allSlots, slot)
 					queued = append(queued, slot)
 				}
 				// Claude consumes one contiguous block at a time. Stream the

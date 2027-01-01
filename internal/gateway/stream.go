@@ -290,7 +290,7 @@ func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, obs
 				if choice["index"] != nil {
 					i = int(number(choice["index"]))
 				}
-				choices[i] = choices[i] || choice["finish_reason"] != nil
+				choices[i] = choices[i] || str(choice["finish_reason"]) != ""
 			}
 			if object(m["delta"])["stop_reason"] != nil {
 				stopped = true

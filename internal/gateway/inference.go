@@ -22,7 +22,7 @@ type call struct {
 	contextScope                                               string
 	data                                                       obj
 	raw                                                        []byte
-	stream, anth, image                                        bool
+	stream, anth, image, compaction                            bool
 	count                                                      int
 	headers                                                    http.Header
 	output                                                     *streamOutput
@@ -169,6 +169,7 @@ func prepareChat(r *http.Request, data obj, anth bool, c Config) (*call, *proble
 		return nil, fail(400, "model_not_found", "invalid chat model")
 	}
 	x := &call{model: id, ct: "application/json", data: data, stream: data["stream"] == true, anth: anth, path: "/chat/completions", kind: "chat", clientModel: requested, aliasRule: rule, aliasType: kind, headers: http.Header{}}
+	x.compaction = hasCompactionFlag(data)
 	if x.stream {
 		x.headers.Set("Accept", "text/event-stream")
 	}
@@ -319,7 +320,11 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		requested, _ = m["model"].(string)
 		if path == "/responses" {
+			compaction := hasCompactionFlag(m)
 			x, p = g.prepareResponses(r, m, c)
+			if p == nil {
+				x.compaction = compaction
+			}
 		} else {
 			x, p = prepareChat(r, m, anth, c)
 		}
@@ -401,7 +406,7 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		if x.modelSubmitted {
 			postedModel = model
 		}
-		if res.p == nil && !x.image && !isCompactionRequest(x.data) {
+		if res.p == nil && !x.image && !x.isCompaction() {
 			if estTokens == 0 {
 				estTokens, textBytes = estimateChatTokens(x.data)
 			}
@@ -568,17 +573,22 @@ func (g *gateway) forward(parent context.Context, w http.ResponseWriter, rt rout
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	timer := time.AfterFunc(seconds(timeout), cancel)
-	defer timer.Stop()
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(seconds(timeout), func() { timedOut.Store(true); cancel() })
 	resp, p := g.send(ctx, rt, g.llm+x.path, x.ct, b, x.headers)
+	if !timer.Stop() {
+		<-ctx.Done()
+	}
 	if x.image {
 		x.imageSubmitted = p == nil || !p.Local
 	}
-	timer.Stop()
-	if p != nil {
-		if ctx.Err() != nil && parent.Err() == nil {
-			p = netProblem(context.DeadlineExceeded)
+	if timedOut.Load() && parent.Err() == nil {
+		if resp != nil {
+			resp.Body.Close()
 		}
+		return result{p: netProblem(context.DeadlineExceeded)}
+	}
+	if p != nil {
 		if p.unsent && !p.Local {
 			return result{p: p, retry: retryUnsent}
 		}
