@@ -261,7 +261,7 @@ func relay(ctx context.Context, out *streamOutput, body io.Reader, c Config, obs
 				continue
 			}
 			if string(f.data) == "[DONE]" {
-				if !anth && (out.expected > 1 || len(choices) > 1) && !complete() {
+				if !anth && (len(choices) == 0 || (out.expected > 1 || len(choices) > 1) && !complete()) {
 					res.p = fail(502, "incomplete_stream", "upstream choices incomplete")
 					return
 				}

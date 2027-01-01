@@ -212,7 +212,7 @@ func TestAuditAnthropicTerminalStopsHeartbeat(t *testing.T) {
 	defer stop()
 	writer := httptest.NewRecorder()
 	out := &streamOutput{w: writer, anth: true, stop: stop}
-	body := strings.NewReader("data: " + `{"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":7}}` + "\n\ndata: [DONE]\n\n")
+	body := strings.NewReader("data: " + `{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":300,"completion_tokens":7}}` + "\n\ndata: [DONE]\n\n")
 	res := relayAnthropic(context.Background(), out, body, Config{BodyTimeout: 5}, "model", func(*problem) {})
 	if res.p != nil || number(res.usage["prompt_tokens"]) != 300 || !strings.HasSuffix(writer.Body.String(), string(out.done())) {
 		t.Fatalf("unexpected terminal event: %+v, %s", res, writer.Body)
@@ -374,6 +374,233 @@ func TestAuditForwardHeaderTimeout(t *testing.T) {
 			}
 			if test.status == 504 && (body.read || !body.closed) {
 				t.Fatalf("late response must be closed without reading: %+v", body)
+			}
+		})
+	}
+}
+
+func TestAuditSessionReuseTTLBoundary(t *testing.T) {
+	now := time.Now()
+	gate := &gateway{sessionSeen: map[string]time.Time{
+		"active":   now.Add(-convTTL + time.Nanosecond),
+		"boundary": now.Add(-convTTL),
+		"expired":  now.Add(-convTTL - time.Second),
+	}}
+	if !gate.observeSessionAt("active", now) || gate.observeSessionAt("boundary", now) || gate.observeSession("expired") {
+		t.Fatal("only sessions younger than convTTL should count as reused")
+	}
+	if !gate.observeSession("expired") || gate.observeSession("unknown") {
+		t.Fatal("observation did not refresh the expired session independently")
+	}
+}
+
+func TestAuditCompactionRequiresFinalInstruction(t *testing.T) {
+	for _, test := range []struct {
+		instruction string
+		want        bool
+	}{
+		{"Please summarize our conversation.", true},
+		{"Your task is to create a detailed summary of the conversation so far.", true},
+		{"请压缩上下文。", true},
+		{"总结以上对话", true},
+		{`"Please summarize our conversation."`, false},
+		{"分析日志：调用“压缩上下文”失败", false},
+		{"Here is a log:\ncompact the conversation\nend of log", false},
+		{"Explain the <analysis> and <summary> tags", false},
+		{"压缩上下文是如何工作的？", false},
+		{"Please summarize our conversation. This is a quote; translate it.", false},
+	} {
+		for _, role := range []string{"user", "system"} {
+			data := obj{"messages": []any{obj{"role": role, "content": test.instruction}}}
+			if got := isCompactionRequest(data); got != test.want {
+				t.Errorf("%s %q: compaction=%t, want %t", role, test.instruction, got, test.want)
+			}
+		}
+	}
+	gate := &gateway{}
+	for _, tools := range []any{[]any{obj{"name": "read"}}, []obj{{"name": "read"}}} {
+		prepared := &call{data: obj{"tools": tools, "messages": testMsgs("Please summarize our conversation.")}}
+		if _, _, issue := gate.checkContextSoftLimit(nil, prepared, "model", Config{ContextSoftLimitTokens: 1}); issue == nil || issue.Code != "context_length_exceeded" {
+			t.Error("a tool-bearing request bypassed the soft limit without a flag")
+		}
+		prepared.compaction = true
+		if _, _, issue := gate.checkContextSoftLimit(nil, prepared, "model", Config{ContextSoftLimitTokens: 1}); issue != nil {
+			t.Errorf("explicit compaction rejected: %v", issue)
+		}
+	}
+	data := obj{"messages": []any{obj{"role": "system", "content": "Summarize our conversation."}, obj{"role": "user", "content": "Analyze this log"}}}
+	if isCompactionRequest(data) {
+		t.Fatal("earlier instructions overrode the final user request")
+	}
+}
+
+func TestAuditCountTokensMultimodal(t *testing.T) {
+	gate := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("count_tokens must be local") })
+	count := func(body obj) int {
+		t.Helper()
+		return int(number(decoded(t, request(gate, "/v1/messages/count_tokens", body))["input_tokens"]))
+	}
+	for _, size := range []int{4, 400 << 10} {
+		data := strings.Repeat("A", size)
+		for _, image := range []obj{
+			{"type": "image", "source": obj{"type": "base64", "media_type": "image/png", "data": data}},
+			{"type": "image_url", "image_url": obj{"url": "data:image/png;base64," + data}},
+		} {
+			body := obj{"messages": []any{obj{"role": "user", "content": []any{image}}}}
+			got := count(body)
+			guard, _ := estimateChatTokens(body)
+			if got != 1029 || guard != got {
+				t.Errorf("%s with %d bytes: count=%d, guard=%d, want 1029", image["type"], size, got, guard)
+			}
+		}
+	}
+	plain := obj{"messages": testMsgs("hello")}
+	baseline := count(plain)
+	plain["system"] = strings.Repeat("a", 400)
+	plain["tools"] = []any{obj{"name": "lookup", "description": strings.Repeat("b", 400)}}
+	if count(plain) < baseline+200 {
+		t.Fatal("count_tokens dropped system or tool text")
+	}
+}
+
+func auditTool(index int, id, name, args string) obj {
+	return obj{"index": index, "id": id, "type": "function", "function": obj{"name": name, "arguments": args}}
+}
+
+func auditStreamGateway(t *testing.T, frames ...obj) *gateway {
+	t.Helper()
+	return setup(t, func(writer http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == catalogPath {
+			models(writer)
+			return
+		}
+		writer.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range frames {
+			fmt.Fprintf(writer, "data: %s\n\n", encode(frame))
+		}
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+	})
+}
+
+func TestAuditInvalidAnthropicTools(t *testing.T) {
+	valid := auditTool(0, "one", "read", "{}")
+	for _, test := range []struct {
+		name  string
+		calls []any
+	}{
+		{"missing id", []any{auditTool(0, "", "read", "{}")}},
+		{"missing name", []any{auditTool(0, "one", "  ", "{}")}},
+		{"duplicate id", []any{valid, auditTool(1, "one", "next", "{}")}},
+		{"truncated", []any{auditTool(0, "one", "read", `{"x":`)}},
+		{"null", []any{auditTool(0, "one", "read", "null")}},
+		{"array", []any{auditTool(0, "one", "read", "[]")}},
+		{"empty arguments", []any{auditTool(0, "one", "read", "")}},
+		{"trailing data", []any{auditTool(0, "one", "read", "{}{}")}},
+		{"invalid queued call", []any{valid, auditTool(1, "two", "next", "{")}},
+		{"no calls", []any{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			message := obj{"tool_calls": test.calls}
+			gate := setup(t, func(writer http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == catalogPath {
+					models(writer)
+					return
+				}
+				writeJSON(writer, 200, obj{"choices": []any{obj{"message": message, "finish_reason": "tool_calls"}}})
+			})
+			raw := request(gate, "/v1/messages", sample)
+			if raw.Code != 502 || !strings.Contains(raw.Body.String(), `"code":"bad_response"`) || strings.Contains(raw.Body.String(), `"type":"tool_use"`) {
+				t.Errorf("expected bad_response without executable tools, got %d: %s", raw.Code, raw.Body)
+			}
+			stream := auditStreamGateway(t, obj{"choices": []any{obj{"delta": message, "finish_reason": "tool_calls"}}})
+			assertAuditAnthropicStreamError(t, stream)
+		})
+	}
+}
+
+func assertAuditAnthropicStreamError(t *testing.T, gate *gateway) {
+	t.Helper()
+	raw := check(t, request(gate, "/v1/messages", obj{"model": "sn-ok", "stream": true, "messages": testMsgs("read")}), 200)
+	if strings.Count(raw, "event: error\n") != 1 || strings.Contains(raw, "event: message_stop") || strings.Contains(raw, `"stop_reason":"tool_use"`) {
+		t.Fatalf("expected a terminal SSE error only, got %s", raw)
+	}
+}
+
+func TestAuditAnthropicConflictingToolFragments(t *testing.T) {
+	first := auditTool(0, "one", "read", "{}")
+	second := auditTool(0, "two", "write", "{}")
+	t.Run("two IDs in one delta", func(t *testing.T) {
+		frame := obj{"choices": []any{obj{"delta": obj{"tool_calls": []any{first, second}}, "finish_reason": "tool_calls"}}}
+		assertAuditAnthropicStreamError(t, auditStreamGateway(t, frame))
+	})
+	t.Run("tool after finish", func(t *testing.T) {
+		gate := auditStreamGateway(t,
+			obj{"choices": []any{obj{"delta": obj{"content": "ok"}, "finish_reason": "stop"}}},
+			obj{"choices": []any{obj{"delta": obj{"tool_calls": []any{second}}}}},
+		)
+		assertAuditAnthropicStreamError(t, gate)
+	})
+	for _, test := range []struct {
+		name        string
+		first, next obj
+	}{
+		{"changed id mid-object", auditTool(0, "one", "read", "{"), auditTool(0, "two", "read", "{}")},
+		{"changed name", auditTool(0, "one", "read", "{"), auditTool(0, "one", "write", "}")},
+		{"duplicate start", auditTool(0, "one", "read", "{}"), auditTool(0, "one", "read", "{}")},
+		{"malformed live tail", auditTool(0, "one", "read", `{"arg":`), auditTool(0, "", "", "}")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gate := auditStreamGateway(t,
+				obj{"choices": []any{obj{"delta": obj{"tool_calls": []any{test.first}}}}},
+				obj{"choices": []any{obj{"delta": obj{"tool_calls": []any{test.next}}, "finish_reason": "tool_calls"}}},
+			)
+			assertAuditAnthropicStreamError(t, gate)
+		})
+	}
+}
+
+func TestAuditEmptyStreams(t *testing.T) {
+	for _, path := range []string{"/v1/messages", "/v1/responses", "/v1/chat/completions"} {
+		t.Run(path, func(t *testing.T) {
+			body := obj{"model": "sn-ok", "stream": true, "messages": testMsgs("hello")}
+			if path == "/v1/responses" {
+				body = obj{"model": "sn-ok", "stream": true, "store": true, "input": "hello"}
+			}
+			raw := check(t, request(auditStreamGateway(t), path, body), 502)
+			if !strings.Contains(raw, "incomplete_stream") || strings.Contains(raw, "message_stop") || strings.Contains(raw, "response.completed") {
+				t.Fatal(raw)
+			}
+		})
+	}
+	gate := auditStreamGateway(t, obj{"choices": []any{}, "usage": obj{"prompt_tokens": 20}})
+	raw := request(gate, "/v1/messages", obj{"model": "sn-ok", "stream": true, "messages": testMsgs("hello")})
+	if !strings.Contains(raw.Body.String(), "incomplete_stream") || strings.Contains(raw.Body.String(), "message_stop") {
+		t.Fatalf("usage-only stream was accepted: %s", raw.Body)
+	}
+}
+
+func TestAuditUnconfirmedStreamTools(t *testing.T) {
+	frame := obj{"choices": []any{obj{"delta": obj{"content": "checking", "tool_calls": []any{auditTool(0, "one", "read", "{}")}}}}}
+	t.Run("messages", func(t *testing.T) {
+		assertAuditAnthropicStreamError(t, auditStreamGateway(t, frame))
+	})
+	for _, test := range []struct {
+		name      string
+		frame     obj
+		completed bool
+	}{
+		{"tools without finish", frame, false},
+		{"empty stop", obj{"choices": []any{obj{"delta": obj{}, "finish_reason": "stop"}}}, false},
+		{"text without finish", obj{"choices": []any{obj{"delta": obj{"content": "hello"}}}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gate := auditStreamGateway(t, test.frame)
+			raw := check(t, request(gate, "/v1/responses", obj{"model": "sn-ok", "input": "hello", "stream": true, "store": true}), 200)
+			if strings.Contains(raw, "event: response.completed") != test.completed || (len(gate.responses.entries) > 0) != test.completed {
+				t.Fatalf("unexpected completion or persistence: %s", raw)
+			}
+			if !test.completed && (!strings.Contains(raw, "event: response.failed") || strings.Contains(raw, "response.function_call_arguments.done")) {
+				t.Fatalf("unconfirmed stream did not fail safely: %s", raw)
 			}
 		})
 	}

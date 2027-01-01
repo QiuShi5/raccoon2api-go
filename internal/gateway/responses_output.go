@@ -248,6 +248,9 @@ func (g *gateway) finishResponse(x *call, usage obj) ([]byte, *problem) {
 		}
 		s.base["incomplete_details"] = obj{"reason": reason}
 	case "", "stop", "tool_calls":
+		if x.stream && (len(s.items) == 0 || len(s.tools) > 0 && s.finish == "") {
+			return nil, fail(502, "incomplete_stream", "upstream stream contained no output or unconfirmed tool calls")
+		}
 		if s.text == nil && s.refusal == nil && len(s.tools) == 0 || s.finish == "tool_calls" && len(s.tools) == 0 || s.refusal != nil && len(s.tools) > 0 {
 			return nil, invalidCompletion()
 		}
