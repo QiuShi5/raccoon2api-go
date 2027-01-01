@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -148,7 +149,7 @@ func TestClaimPageTicketOriginAndDailyStatus(t *testing.T) {
 	}
 	pageTicket := str(tkt["page_ticket"])
 	pageURL := str(tkt["page_url"])
-	if pageTicket == "" || pageURL != g.origin+"/daily-claim?t="+pageTicket || str(tkt["claim_url"]) != g.origin+"/work/home#rc_ticket="+str(tkt["ticket"]) {
+	if pageTicket == "" || pageURL != "/daily-claim?t="+pageTicket || strings.HasPrefix(pageURL, "http") || str(tkt["claim_url"]) != g.origin+"/work/home#rc_ticket="+str(tkt["ticket"]) {
 		t.Fatalf("unexpected ticket links: %v", tkt)
 	}
 
@@ -403,5 +404,61 @@ func TestAutoClaimAndAutoCheckinDefaultOff(t *testing.T) {
 	tasks := object(sch["tasks"])
 	if object(tasks["checkin"])["enabled"] == true {
 		t.Fatal("maintenanceSchedule reported checkin task enabled by default")
+	}
+}
+
+type claimFallbackDriver struct {
+	out obj
+	err error
+}
+
+func (d *claimFallbackDriver) sendWithCaptcha(ctx context.Context, sendFn func(string) error, onPhase func(string)) error {
+	return d.err
+}
+
+func (d *claimFallbackDriver) runClaimPage(ctx context.Context, pageURL string, timeout time.Duration, onPhase func(string)) (obj, error) {
+	return d.out, d.err
+}
+
+func TestManualCheckinTriesDirectClaimAndFallsBack(t *testing.T) {
+	today := time.Now().In(beijing).Format(time.DateOnly)
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/bills"):
+			fmt.Fprint(w, `{"code":0,"data":{"items":[]}}`)
+		case strings.HasSuffix(r.URL.Path, "/setting_info"):
+			fmt.Fprintf(w, `{"code":0,"data":{"daily_point_claim":{"enabled":true,"status":"claimable","business_date":%q}}}`, today)
+		case strings.HasSuffix(r.URL.Path, "/daily-claim/prepare"):
+			fmt.Fprint(w, `{"code":0,"data":{"claim_token":"direct-tok","points":100}}`)
+		case strings.HasSuffix(r.URL.Path, "/balance"):
+			fmt.Fprint(w, `{"code":0,"data":{"available_points":200}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	rs := g.feihuState()
+
+	// Case 1: browser frictionless claim succeeds -> status claimed, Claim field updated.
+	rs.browserRunner = func(ctx context.Context, proxyURL string, run func(browserDriver) error) error {
+		return run(&claimFallbackDriver{out: obj{"status": "claimed", "message": "领取成功"}})
+	}
+	out, prob := g.checkin(context.Background(), g.accounts["one"])
+	if prob != nil || str(out["status"]) != "claimed" {
+		t.Fatalf("expected direct claim success, got out=%v prob=%v", out, prob)
+	}
+	if g.accounts["one"].Claim != "claimed" {
+		t.Fatalf("account Claim not updated: %q", g.accounts["one"].Claim)
+	}
+
+	// Case 2: browser cannot complete (timeout / headless failure) -> manual_required for the slider button.
+	rs.browserRunner = func(ctx context.Context, proxyURL string, run func(browserDriver) error) error {
+		return run(&claimFallbackDriver{err: errors.New("未找到 Chrome / Chromium / Edge 浏览器")})
+	}
+	out2, prob2 := g.checkin(context.Background(), g.accounts["one"])
+	if prob2 != nil || str(out2["status"]) != "manual_required" {
+		t.Fatalf("expected manual_required fallback, got out=%v prob=%v", out2, prob2)
+	}
+	if g.accounts["one"].Claim != "manual_required" {
+		t.Fatalf("account Claim should be manual_required for fallback button, got %q", g.accounts["one"].Claim)
 	}
 }

@@ -280,7 +280,8 @@ func (g *gateway) claimTicketLinks(uid string) (obj, error) {
 		"expires_in":  600,
 		"claim_url":   g.origin + "/work/home#rc_ticket=" + webTicket,
 		"page_ticket": pageTicket,
-		"page_url":    g.origin + "/daily-claim?t=" + pageTicket,
+		"page_url":    "/daily-claim?t=" + pageTicket,
+		"page_path":   "/daily-claim?t=" + pageTicket,
 		"script_url":  "/claim/stay.user.js",
 	}, nil
 }
@@ -422,7 +423,10 @@ func (g *gateway) finishClaimSuccess(ctx context.Context, a *account) {
 // browserClaimPage opens our /daily-claim page in the gateway's Chromium session
 // and clicks the verify button so a human only needs to complete the slider.
 // The page itself runs prepare -> captcha -> /daily-claim and all 100020x states.
-func (g *gateway) browserClaimPage(ctx context.Context, a *account, onPhase func(string)) (obj, error) {
+func (g *gateway) browserClaimPage(ctx context.Context, a *account, timeout time.Duration, onPhase func(string)) (obj, error) {
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
 	if onPhase == nil {
 		onPhase = func(string) {}
 	}
@@ -473,13 +477,13 @@ func (g *gateway) browserClaimPage(ctx context.Context, a *account, onPhase func
 			if pg, ok2 := bd.(interface {
 				runClaimPage(ctx context.Context, pageURL string, timeout time.Duration, onPhase func(string)) (obj, error)
 			}); ok2 {
-				res, rerr := pg.runClaimPage(ctx, pageURL, 200*time.Second, onPhase)
+				res, rerr := pg.runClaimPage(ctx, pageURL, timeout, onPhase)
 				result = res
 				return rerr
 			}
 			return errors.New("当前浏览器驱动不支持领取页会话")
 		}
-		res, rerr := driver.runClaimPage(ctx, pageURL, 200*time.Second, onPhase)
+		res, rerr := driver.runClaimPage(ctx, pageURL, timeout, onPhase)
 		result = res
 		return rerr
 	})
@@ -524,12 +528,14 @@ func (d *replenishBrowserDriver) runClaimPage(ctx context.Context, pageURL strin
 			var st obj
 			if decode([]byte(stateRaw), &st) == nil {
 				status := str(st["status"])
-				if st["done"] == true || status == "claimed" || status == "manual_done" {
-					msg := first(st, "message")
+				if status == "claimed" {
+					return obj{"status": "claimed", "message": first(st, "message")}, nil
+				}
+				if st["done"] == true {
 					if status == "" {
-						status = "claimed"
+						status = "manual_required"
 					}
-					return obj{"status": status, "message": msg}, nil
+					return obj{"status": status, "message": first(st, "message")}, nil
 				}
 				if msg := str(st["phase"]); msg != "" {
 					onPhase(msg)
@@ -559,7 +565,7 @@ func (d *replenishBrowserDriver) runClaimPage(ctx context.Context, pageURL strin
 		case <-time.After(800 * time.Millisecond):
 		}
 	}
-	return nil, errors.New("浏览器领取超时（200 秒内未完成滑块验证）")
+	return nil, errors.New(fmt.Sprintf("浏览器领取超时（%d 秒内未确认领取完成）", int(timeout.Seconds())))
 }
 
 func (g *gateway) claimAutoAdmin(ctx context.Context, uid string) (obj, error) {
@@ -573,9 +579,9 @@ func (g *gateway) claimAutoAdmin(ctx context.Context, uid string) (obj, error) {
 	if g.config().Stop {
 		return nil, localFailure(503, "outbound_stopped", "所有出站请求已停止")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 220*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 95*time.Second)
 	defer cancel()
-	res, err := g.browserClaimPage(ctx, a, func(string) {})
+	res, err := g.browserClaimPage(ctx, a, 75*time.Second, func(string) {})
 	if err != nil {
 		return nil, err
 	}
@@ -585,6 +591,14 @@ func (g *gateway) claimAutoAdmin(ctx context.Context, uid string) (obj, error) {
 		if g.accounts[a.UID] == a {
 			d := a.Account
 			d.Claim = "claimed"
+			_ = g.saveLocked(a, d)
+		}
+		g.mu.Unlock()
+	} else {
+		g.mu.Lock()
+		if g.accounts[a.UID] == a && a.Claim == "claimed" {
+			d := a.Account
+			d.Claim = "manual_required"
 			_ = g.saveLocked(a, d)
 		}
 		g.mu.Unlock()

@@ -46,25 +46,39 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	}
 	browserTried := false
 	if status == "manual_required" {
-		// Background jobs only launch a browser when explicitly opted in; manual
-		// clicks from the panel can trigger it via accounts/claim-auto.
-		if g.config().CheckinAutoBrowser {
-			browserTried = true
-			ctx2 := context.WithValue(ctx, backgroundKey{}, true)
-			res, berr := g.browserClaimPage(ctx2, a, nil)
-			if berr == nil && str(res["status"]) == "claimed" {
-				status = "claimed"
-				pts := res["granted_points"]
-				if pts == nil {
-					pts = res["points"]
-				}
-				m = obj{"points": pts, "business_date": time.Now().In(beijing).Format(time.DateOnly)}
-			} else if berr != nil {
-				m["browser_error"] = berr.Error()
-			}
+		// Try direct claim via the gateway's Chromium session first (Aliyun often
+		// passes with frictionless verification without any manual slider drag).
+		// Only when it cannot complete do we fall back to manual_required so the
+		// panel shows the manual slider claim button.
+		browserTried = true
+		timeout := 45 * time.Second
+		if ctx.Value(backgroundKey{}) == true {
+			timeout = 35 * time.Second
 		}
-		if status == "manual_required" {
-			g.alertManualRequired(a)
+		bctx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
+		res, berr := g.browserClaimPage(bctx, a, timeout, nil)
+		cancel()
+		if berr == nil && str(res["status"]) == "claimed" {
+			status = "claimed"
+			pts := res["granted_points"]
+			if pts == nil {
+				pts = res["points"]
+			}
+			m = obj{"points": pts, "business_date": time.Now().In(beijing).Format(time.DateOnly)}
+			_, _ = g.balanceForce(ctx, a, true)
+		} else {
+			if berr != nil {
+				m["browser_error"] = berr.Error()
+			} else if str(res["status"]) != "" {
+				m["browser_status"] = str(res["status"])
+			}
+			// Re-verify whether the server granted it in the meantime before asking for manual slider.
+			if posted, gp := g.grantPosted(ctx, a, time.Now().In(beijing).Format(time.DateOnly)); gp == nil && posted > 0 {
+				status = "claimed"
+				m = obj{"points": posted, "business_date": time.Now().In(beijing).Format(time.DateOnly)}
+			} else {
+				status = "manual_required"
+			}
 		}
 	}
 	row := checkinAccountSummary{UID: a.UID, Status: status, Points: number(m["points"]), Attempts: 1}
@@ -86,6 +100,9 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 	if browserTried {
 		if be := m["browser_error"]; be != nil {
 			out["browser_error"] = be
+		}
+		if bs := m["browser_status"]; bs != nil {
+			out["browser_status"] = bs
 		}
 	}
 	return out, nil
