@@ -51,6 +51,74 @@ func TestAuditSessionReloadUsesEffectivePassword(t *testing.T) {
 	check(t, sessionRequest(g, "/admin/state", "", cookie), 401)
 }
 
+func TestAuditAdminSessionRestartModes(t *testing.T) {
+	t.Run("environment password", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("RACCOON_API_KEY", "env-api")
+		t.Setenv("RACCOON_ADMIN_PASSWORD", "env-password")
+		first, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		login := sessionRequest(first, "/admin/login", `{"password":"env-password"}`, nil)
+		check(t, login, 200)
+		cookie := login.Result().Cookies()[0]
+
+		second, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyGatewayCredentials(second, "env-api", "env-password")
+		check(t, sessionRequest(second, "/admin/state", "", cookie), 200)
+	})
+
+	t.Run("command line password overrides environment", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("RACCOON_API_KEY", "env-api")
+		t.Setenv("RACCOON_ADMIN_PASSWORD", "env-password")
+		first, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		login := sessionRequest(first, "/admin/login", `{"password":"env-password"}`, nil)
+		check(t, login, 200)
+		cookie := login.Result().Cookies()[0]
+
+		second, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyGatewayCredentials(second, "env-api", "cli-password")
+		check(t, sessionRequest(second, "/admin/state", "", cookie), 401)
+		check(t, sessionRequest(second, "/admin/login", `{"password":"cli-password"}`, nil), 200)
+	})
+
+	t.Run("pure --local keyfile", func(t *testing.T) {
+		dir := t.TempDir()
+		keys, err := openLocal(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RACCOON_API_KEY", "")
+		t.Setenv("RACCOON_ADMIN_PASSWORD", "")
+		first, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyGatewayCredentials(first, keys.API, keys.Admin)
+		login := sessionRequest(first, "/admin/login", fmt.Sprintf(`{"password":%q}`, keys.Admin), nil)
+		check(t, login, 200)
+		cookie := login.Result().Cookies()[0]
+
+		second, err := newGateway(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyGatewayCredentials(second, keys.API, keys.Admin)
+		check(t, sessionRequest(second, "/admin/state", "", cookie), 200)
+	})
+}
+
 func TestAuditLoginRotationAndLogoutWrites(t *testing.T) {
 	g := localAccounts(t)
 	for _, cookie := range []*http.Cookie{nil, {Name: "raccoon_admin", Value: "unknown"}} {

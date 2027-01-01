@@ -507,8 +507,14 @@ function claimOfficialButton(x){
   // never on upstream g.origin (https://xiaohuanxiong.com).
   const url=new URL(path,location.origin).href
   const tab=window.open(url,'_blank','noopener')
-  if(!tab)notice('浏览器阻止了新标签，请允许弹窗后重试','err')
-  else notice('已在本机网关打开滑块领取页，完成后自动领取并同步余额')
+  if(!tab){
+   try{
+    await copyToClipboard(url)
+    notice('已尝试打开滑块领取页；若浏览器拦截了新标签，领取链接已复制')
+   }catch{
+    notice('已尝试打开滑块领取页；若浏览器拦截了新标签，可手动打开：'+url)
+   }
+  }else notice('已尝试打开滑块领取页；若浏览器拦截了新标签，可复制链接手动打开')
  },'sm primary')
 }
 function bindDeviceButton(x){
@@ -1552,6 +1558,16 @@ async function renderJobs(v,seq){
  const checkinCb=node('input');checkinCb.type='checkbox';checkinCb.checked=!!cfg.checkin_auto
  checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到领取（独立开关，默认关闭；到点自动尝试领取，未成功的保留手动领取按钮）'))
  cfgCard.append(checkinWrap)
+ const checkinBrowserWrap=node('label',null,'inline-check mb10')
+ const checkinBrowserCb=node('input');checkinBrowserCb.type='checkbox';checkinBrowserCb.checked=!!cfg.checkin_auto&&!!cfg.checkin_auto_browser
+ checkinBrowserWrap.append(checkinBrowserCb,document.createTextNode('自动签到时尝试服务端浏览器直领（仅对自动定时签到生效，默认关闭；手动点「签到」不受影响）'))
+ const syncCheckinBrowser=()=>{
+  checkinBrowserCb.disabled=!checkinCb.checked
+  checkinBrowserWrap.style.opacity=checkinCb.checked?'':'0.55'
+ }
+ checkinCb.addEventListener('change',syncCheckinBrowser)
+ syncCheckinBrowser()
+ cfgCard.append(checkinBrowserWrap)
 
  const recoveryWrap=node('label',null,'inline-check mb10')
  const recoveryCb=node('input');recoveryCb.type='checkbox';recoveryCb.checked=!!cfg.auto_recovery_enabled
@@ -1597,6 +1613,7 @@ async function renderJobs(v,seq){
    const raccoon={
     credits_auto_claim:autoCb.checked,
     checkin_auto:checkinCb.checked,
+    checkin_auto_browser:checkinCb.checked&&checkinBrowserCb.checked,
     auto_recovery_enabled:recoveryCb.checked,
     recovery_interval_seconds:checkRange(fRecovery,'异常恢复扫描间隔',30,86400,true),
     credit_probe_interval_seconds:checkRange(fCreditProbe,'积分探测初始间隔',60,86400,true),

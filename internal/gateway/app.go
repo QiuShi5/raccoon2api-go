@@ -51,6 +51,11 @@ func openLocal(dir string) (localKeys, error) {
 	return keys, nil
 }
 
+func applyGatewayCredentials(g *gateway, key, password string) {
+	g.key, g.password = key, password
+	g.loadAdminSessions()
+}
+
 // Main parses CLI flags and runs the gateway until SIGINT/SIGTERM.
 func Main() {
 	local := flag.Bool("local", runtime.GOOS == "windows" && len(os.Args) == 1 && os.Getenv("RACCOON_API_KEY") == "" && os.Getenv("RACCOON_ADMIN_PASSWORD") == "", "loopback with private per-user configuration")
@@ -97,8 +102,7 @@ func Main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	g.key, g.password = *key, *pw
-	g.loadAdminSessions()
+	applyGatewayCredentials(g, *key, *pw)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if e := Run(ctx, net.JoinHostPort(*host, fmt.Sprint(*port)), g); e != nil {

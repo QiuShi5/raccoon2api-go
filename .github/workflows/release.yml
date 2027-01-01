@@ -13,8 +13,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+  # Only main owns mutable rolling release and Docker tags.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('release-manual-{0}', github.run_id) || github.ref == 'refs/heads/main' && 'release-main' || startsWith(github.ref, 'refs/tags/v') && format('release-version-{0}', github.ref_name) || format('release-other-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   package:
@@ -73,7 +74,7 @@ jobs:
           overwrite: true
 
   publish:
-    needs: package
+    needs: [package, docker]
     if: github.event_name == 'push' && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -111,12 +112,13 @@ jobs:
             tag="$REF_NAME"
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
             [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+            image_note="Docker images were published by this workflow to GHCR as ghcr.io/${REPO_LOWER,,}:${tag} and ghcr.io/${REPO_LOWER,,}:${tag}-slim. Docker Hub mirrors are published only when its credentials are configured."
             if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               echo "Release $tag already exists; updating verified assets."
               gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
             else
               gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
-                --title "Raccoon2API-Go $tag" --generate-notes "${assets[@]}"
+                --title "Raccoon2API-Go $tag" --generate-notes --notes "$image_note" "${assets[@]}"
             fi
           else
             short_sha="${GITHUB_SHA::7}"
@@ -242,19 +244,19 @@ jobs:
           tag_names=()
           if [[ "$REF_TYPE" == "tag" && "$REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             ver="$REF_NAME"
-            minor="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            tag_names+=("${ver}${SUFFIX}" "${minor}${SUFFIX}")
-            if [[ -z "$SUFFIX" ]]; then
-              tag_names+=("latest")
-            else
-              tag_names+=("slim")
-            fi
-          else
+            # Version pushes own only immutable version tags and their SHA
+            # tag. They must never update main's rolling latest/slim tags.
+            tag_names+=("${ver}${SUFFIX}")
+          elif [[ "$REF_TYPE" == "branch" && "$REF_NAME" == "main" ]]; then
+            # main is the sole owner of mutable rolling tags.
             if [[ -z "$SUFFIX" ]]; then
               tag_names+=("latest" "main")
             else
               tag_names+=("slim" "main-slim")
             fi
+          else
+            echo "Unsupported Docker publishing ref: $REF_TYPE/$REF_NAME" >&2
+            exit 1
           fi
           tag_names+=("sha-${short_sha}${SUFFIX}")
 
