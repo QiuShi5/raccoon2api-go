@@ -25,7 +25,7 @@ var raccoonRef = regexp.MustCompile(`^RACCOON_ACCOUNT_[A-Za-z0-9_]+$`)
 func portable(d Account) obj {
 	var m obj
 	_ = decode(encode(d), &m)
-	for _, k := range []string{"balance", "credit_at", "checkin_status", "cooldown_until", "reason", "failures", "hold", "held_at", "rate_until"} {
+	for _, k := range []string{"balance", "credit_at", "checkin_status", "login_bonus_status", "cooldown_until", "reason", "failures", "hold", "held_at", "rate_until"} {
 		delete(m, k)
 	}
 	m["refresh_token"] = d.Refresh

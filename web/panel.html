@@ -507,6 +507,21 @@ function claimOfficialButton(x){
   else notice('已在本机网关打开滑块领取页，完成后自动领取并同步余额')
  },'sm primary')
 }
+async function claimDesktopBonusAction(uids){
+ const body=uids&&uids.length?{uids}: {all:true}
+ notice('正在向官方接口申请补领桌面端登录奖励（3000积分）…')
+ const r=await api('accounts/desktop-bonus',body)
+ await load()
+ const results=Array.isArray(r.results)?r.results:[]
+ const granted=results.filter(v=>v.granted).length
+ const already=results.filter(v=>v.status==='already').length
+ const failed=results.filter(v=>!v.ok).length
+ notice('桌面登录奖励：本次新领 '+granted+' 个，已领过 '+already+' 个'+(failed?'，失败 '+failed+' 个（可查看详情）':''), failed?'err':undefined)
+ if(failed)inspect('桌面端登录奖励补领详情',r)
+}
+function desktopBonusButton(x){
+ return btn('补领3000积分',()=>claimDesktopBonusAction([x.uid]),'sm')
+}
 function bindDeviceButton(x){
  return btn('绑定可信设备',async()=>{await api('accounts/bind-device',{uid:x.uid});await load();notice('可信设备已绑定')},'sm')
 }
@@ -1986,7 +2001,7 @@ async function render(){
   },'sm danger')
   delDisabled.disabled=!disabledCount
   if(!disabledCount)delDisabled.title='当前没有已停用的账号'
-  batchBar.append(batchCount,btn('建任务',()=>newJob([...chosen]),'sm'),batchAct('批量启用',true),batchAct('批量停用',false),batchDel,delDisabled)
+  batchBar.append(batchCount,btn('补领登录奖励',()=>claimDesktopBonusAction([...chosen]),'sm'),btn('建任务',()=>newJob([...chosen]),'sm'),batchAct('批量启用',true),batchAct('批量停用',false),batchDel,delDisabled)
   head.append(batchBar)
 
   const tb=node('div',null,'toolbar')
@@ -2009,6 +2024,8 @@ async function render(){
     const nameCell=node('div')
     nameCell.append(node('div',x.nickname||x.uid,'strong'),node('div',x.uid,'muted mono'))
     if(x.note)nameCell.append(node('div','备注：'+x.note,'muted fs12'))
+    if(x.login_bonus_status==='granted')nameCell.append(node('div','桌面登录奖励 ✓','muted fs12'))
+    else if(x.login_bonus_status!=='already')nameCell.append(desktopBonusButton(x))
 
     const grp=node('div')
     grp.append(node('span',x.group||'默认组','badge gray'),node('div','权重 '+(x.weight??1)+(x.tasks_enabled===false?' · 任务暂停':''),'muted fs12 mt10'))
@@ -2061,7 +2078,8 @@ async function render(){
   strip.append(node('span','批量维护：','muted'),
    btn('刷新全部积分',()=>change('credits/refresh',{},true),'sm'),
    btn('检查令牌续期',()=>change('keepalive',{},true),'sm'),
-   btn('刷新模型目录',()=>change('models/refresh',{},true),'sm')
+   btn('刷新模型目录',()=>change('models/refresh',{},true),'sm'),
+   btn('补领桌面登录奖励(3000)',()=>claimDesktopBonusAction(null),'sm')
   )
   v.append(strip)
 

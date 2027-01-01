@@ -149,6 +149,10 @@ func TestBrowserAdminSession(t *testing.T) {
 }
 func TestOAuthState(t *testing.T) {
 	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/web/desktop/v1/login/points/grant" {
+			fmt.Fprint(w, `{"code":0,"data":{"granted":false}}`)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "login_with_authorization_code") {
 			t.Errorf("bad route %s", r.URL.Path)
 		}

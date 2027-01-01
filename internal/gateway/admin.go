@@ -626,7 +626,7 @@ func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error)
 	if action == "recover" && (str(m["uid"]) == "" || m["uids"] != nil) {
 		return nil, errors.New("请逐个确认账号恢复")
 	}
-	all := slices.Contains([]string{"keepalive", "test", "credits/refresh", "checkin", "set-all"}, action)
+	all := slices.Contains([]string{"keepalive", "test", "credits/refresh", "checkin", "set-all", "desktop-bonus"}, action)
 	if !strings.HasPrefix(path, "accounts/") && !slices.Contains([]string{"keepalive", "test", "credits/refresh"}, path) {
 		return nil, errors.New("unknown action")
 	}
@@ -683,6 +683,7 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 	rows := []obj{}
 	success := true
 	deleted, failed := 0, 0
+	grantedCount := 0
 	batchDelete := action == "delete" && len(selected) > 1
 	for _, a := range selected {
 		row := obj{"uid": a.UID, "ok": true}
@@ -703,6 +704,15 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 			}
 		case "checkin":
 			row["data"], p = g.checkin(ctx, a)
+		case "desktop-bonus":
+			var granted bool
+			var st string
+			granted, st, p = g.claimDesktopLoginBonus(ctx, a)
+			row["granted"] = granted
+			row["data"] = obj{"granted": granted, "status": st}
+			if granted {
+				grantedCount++
+			}
 		default:
 			if err := g.change(action, a, m); err != nil {
 				if batchDelete {
@@ -741,6 +751,9 @@ func (g *gateway) runSelected(ctx context.Context, action string, m obj, selecte
 	if action == "delete" {
 		out["deleted"] = deleted
 		out["failed"] = failed
+	}
+	if action == "desktop-bonus" {
+		out["granted_count"] = grantedCount
 	}
 	if len(rows) == 1 {
 		maps.Copy(out, rows[0])
@@ -784,7 +797,7 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if (path == "accounts/claim-ticket" || path == "accounts/claim-auto") && r.Header.Get("X-Raccoon-Admin") != "1" {
+	if (path == "accounts/claim-ticket" || path == "accounts/claim-auto" || path == "accounts/desktop-bonus") && r.Header.Get("X-Raccoon-Admin") != "1" {
 		writeProblem(w, fail(403, "admin_header_required", "X-Raccoon-Admin: 1 required"), false)
 		return
 	}

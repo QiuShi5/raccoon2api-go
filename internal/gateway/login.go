@@ -114,8 +114,8 @@ func (g *gateway) saveLogin(ctx context.Context, rt route, m obj) (string, error
 		return "", e
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if rt.owner != nil && (rt.owner.UID != id || g.accounts[id] != rt.owner || rt.owner.version != rt.version) {
+		g.mu.Unlock()
 		return "", errors.New("登录账号与返回的身份不一致")
 	}
 	if old := g.accounts[id]; old == nil {
@@ -126,14 +126,21 @@ func (g *gateway) saveLogin(ctx context.Context, rt route, m obj) (string, error
 	}
 	d, e := g.prepareAccountLocked(data, id, access)
 	if e != nil {
+		g.mu.Unlock()
 		return "", e
 	}
 	if e := g.commitAccountLocked(d); e != nil {
+		g.mu.Unlock()
 		return "", e
 	}
 	if iam {
 		g.accounts[id].confirmed = digest(token)
 	}
+	g.mu.Unlock()
+
+	// Desktop login reward (3000 points): grant automatically right after login.
+	// Idempotent server-side, so also safe when refreshing an existing account.
+	g.grantDesktopLoginBonusAfterLogin(ctx, id)
 	return id, nil
 }
 func (g *gateway) exchange(ctx context.Context, code, slot string) (string, error) {
