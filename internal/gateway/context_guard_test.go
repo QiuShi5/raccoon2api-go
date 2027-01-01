@@ -86,18 +86,19 @@ func TestProactiveContextCompactionGuard(t *testing.T) {
 		t.Fatalf("expected tool-less compaction request to pass through, posts=%d", chatPosts.Load())
 	}
 
-	// Turn 3b (compaction request that still includes tools, identified by compaction prompt): also allowed through!
-	w3b := recordRequest(g, reqWithSession("/v1/responses", obj{
+	withTools := obj{
 		"model": "sn-kimi-k3-2-flash",
 		"input": []any{
 			obj{"role": "user", "content": longText},
 			obj{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far."},
 		},
 		"tools": []any{tool},
-	}))
-	check(t, w3b, 200)
+	}
+	check(t, recordRequest(g, reqWithSession("/v1/responses", withTools)), 400)
+	withTools["compact_context"] = true
+	check(t, recordRequest(g, reqWithSession("/v1/responses", withTools)), 200)
 	if chatPosts.Load() != 3 {
-		t.Fatalf("expected prompt-detected compaction request to pass through, posts=%d", chatPosts.Load())
+		t.Fatalf("expected only explicitly flagged compaction with tools to pass, posts=%d", chatPosts.Load())
 	}
 
 	// Turn 4 (after compaction, history is much shorter): bypasses stale 410K total and succeeds!
@@ -138,10 +139,10 @@ func TestContextUsageEvictsOldestActiveEntry(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < contextUsageMaxEntries; i++ {
 		g.sessionUsage[fmt.Sprintf("session-%d", i)] = sessionContextUsage{
-			totalTokens: i + 1,
-			estTokens:   i + 1,
-			textBytes:   100,
-			at:          now.Add(-time.Duration(i%100+1) * time.Second),
+			promptTokens: i + 1,
+			estTokens:    i + 1,
+			textBytes:    100,
+			at:           now.Add(-time.Duration(i%100+1) * time.Second),
 		}
 	}
 	g.recordSessionTokens("new-session", "model", obj{"prompt_tokens": 100, "completion_tokens": 1}, 100, 100)
@@ -156,10 +157,10 @@ func TestContextUsageEvictsOldestActiveEntry(t *testing.T) {
 func TestContextUsageSeparatesConversationLineage(t *testing.T) {
 	g := &gateway{sessionUsage: map[string]sessionContextUsage{
 		contextUsageKey("session", "model", "first-conversation"): {
-			totalTokens: 10000,
-			estTokens:   9000,
-			textBytes:   1000,
-			at:          time.Now(),
+			promptTokens: 10000,
+			estTokens:    9000,
+			textBytes:    1000,
+			at:           time.Now(),
 		},
 	}}
 	got := g.observedSessionTokens("session", "model", 1000, 1000, "second-conversation")

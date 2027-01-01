@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-const sessionJournalLimit = 16 << 20
+const (
+	sessionJournalLimit = 16 << 20
+	maxSessionSeen      = 16384
+)
 
 // persistSession appends only digest chains and an opaque random token. The
 // journal is intentionally best-effort so a slow or read-only disk never
@@ -81,11 +84,7 @@ func (g *gateway) loadSessions() {
 				continue
 			}
 			if g.convs.restore(keys, token, seen) {
-				g.mu.Lock()
-				if old := g.sessionSeen[token]; old.Before(seen) {
-					g.sessionSeen[token] = seen
-				}
-				g.mu.Unlock()
+				g.observeSessionAt(token, seen)
 			}
 		}
 		if err := s.Err(); err != nil {
@@ -98,16 +97,39 @@ func (g *gateway) loadSessions() {
 // observeSession returns whether this token has already been seen by the
 // gateway. It is used only for aggregate diagnostics and never for routing.
 func (g *gateway) observeSession(token string) bool {
+	return g.observeSessionAt(token, time.Now())
+}
+
+func (g *gateway) observeSessionAt(token string, seen time.Time) bool {
 	if g == nil || token == "" {
 		return false
 	}
-	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.sessionSeen == nil {
 		g.sessionSeen = map[string]time.Time{}
 	}
-	_, reused := g.sessionSeen[token]
-	g.sessionSeen[token] = now
-	return reused
+	if previous, ok := g.sessionSeen[token]; ok {
+		if seen.After(previous) {
+			g.sessionSeen[token] = seen
+		}
+		return seen.Sub(previous) < convTTL
+	}
+	if len(g.sessionSeen) >= maxSessionSeen {
+		now := time.Now()
+		var oldest string
+		var oldestAt time.Time
+		for key, at := range g.sessionSeen {
+			if now.Sub(at) >= convTTL {
+				delete(g.sessionSeen, key)
+			} else if oldest == "" || at.Before(oldestAt) {
+				oldest, oldestAt = key, at
+			}
+		}
+		if len(g.sessionSeen) >= maxSessionSeen {
+			delete(g.sessionSeen, oldest)
+		}
+	}
+	g.sessionSeen[token] = seen
+	return false
 }

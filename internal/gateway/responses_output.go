@@ -97,7 +97,7 @@ func invalidCompletion() *problem {
 }
 
 func (s *responseState) tool(out *streamOutput, index int, raw obj) *problem {
-	if raw == nil || raw["type"] != nil && raw["type"] != "function" {
+	if raw == nil || raw["type"] != nil && raw["type"] != "" && raw["type"] != "function" {
 		return invalidCompletion()
 	}
 	if raw["index"] != nil && (decode(encode(raw["index"]), &index) != nil || index < 0 || index >= 128) {
@@ -152,23 +152,29 @@ func (s *responseState) consume(out *streamOutput, choice obj) *problem {
 	if d == nil {
 		d = object(choice["message"])
 	}
-	if d == nil && choice["finish_reason"] == nil || s.finish != "" && len(d) > 0 {
+	if d == nil && choice["finish_reason"] == nil {
 		return invalidCompletion()
 	}
-	if d["function_call"] != nil || d["tool_calls"] != nil && list(d["tool_calls"]) == nil {
+	tools := list(d["tool_calls"])
+	if d["function_call"] != nil || d["tool_calls"] != nil && tools == nil {
 		return invalidCompletion()
 	}
-	if _, ok := d["content"].(string); !ok && d["content"] != nil {
+	content, ok := d["content"].(string)
+	if !ok && d["content"] != nil {
 		return invalidCompletion()
 	}
+	refusal := anthStr(d["refusal"])
 	reasoning := anthStr(d["reasoning_content"])
 	if reasoning == "" {
 		reasoning = anthStr(d["reasoning"])
 	}
+	if s.finish != "" && (content != "" || reasoning != "" || refusal != "" || len(tools) > 0) {
+		return invalidCompletion()
+	}
 	s.appendText(out, &s.reasoning, "reasoning", reasoning)
-	s.appendText(out, &s.text, "output_text", anthStr(d["content"]))
-	s.appendText(out, &s.refusal, "refusal", anthStr(d["refusal"]))
-	for index, raw := range list(d["tool_calls"]) {
+	s.appendText(out, &s.text, "output_text", content)
+	s.appendText(out, &s.refusal, "refusal", refusal)
+	for index, raw := range tools {
 		if p := s.tool(out, index, object(raw)); p != nil {
 			return p
 		}
@@ -242,6 +248,9 @@ func (g *gateway) finishResponse(x *call, usage obj) ([]byte, *problem) {
 		}
 		s.base["incomplete_details"] = obj{"reason": reason}
 	case "", "stop", "tool_calls":
+		if x.stream && (len(s.items) == 0 || len(s.tools) > 0 && s.finish == "") {
+			return nil, fail(502, "incomplete_stream", "upstream stream contained no output or unconfirmed tool calls")
+		}
 		if s.text == nil && s.refusal == nil && len(s.tools) == 0 || s.finish == "tool_calls" && len(s.tools) == 0 || s.refusal != nil && len(s.tools) > 0 {
 			return nil, invalidCompletion()
 		}
