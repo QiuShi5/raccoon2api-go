@@ -685,7 +685,7 @@ const DEFAULT_RACCOON={
  auto_recovery_enabled:true,recovery_interval_seconds:300,credit_probe_interval_seconds:1800,recovery_max_auth_attempts:3,
  stream_timeout_seconds:600,body_timeout_seconds:300,stream_heartbeat_seconds:15,
  image_timeout_seconds:300,image_cost_points:0,image_timeout_retries:0,image_limiter_retries:0,image_limiter_wait_seconds:2,
- json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,callback_base:'',
+ json_stream_fallback:false,loop_guard:true,context_soft_limit_pct:80,context_soft_limit_tokens:0,credits_auto_claim:false,checkin_auto:false,checkin_auto_browser:false,callback_base:'',
  soft_cooldown_seconds:60,soft_cooldown_max_seconds:600,auth_cooldown_seconds:60,auth_cooldown_max_seconds:1800,
  err_cooldown_seconds:600,err_threshold:3,chat_failover:false,chat_failover_5xx:false,chat_failover_retries:1,chat_failover_429_retries:2,credit_cooldown_seconds:43200,restrict_ttl_seconds:14400,
  chat_extra_fields:[],alert_webhook_url:'',alert_webhook_kind:'json',alert_dedup_seconds:1800
@@ -695,7 +695,8 @@ const SET_GROUPS=[
   {k:'enabled',t:'bool',label:'启用推理网关',desc:'关闭后网关暂停接收推理请求'},
   {k:'images_enabled',t:'bool',label:'启用图像生成',desc:'允许图像生成模型请求'},
   {k:'include_upstream_hidden',t:'bool',label:'包含上游隐藏模型',desc:'拉取目录时包含上游标记为隐藏的模型'},
-  {k:'credits_auto_claim',t:'bool',label:'自动检查积分',desc:'定期查询余额，北京时间 08:00 后检查每日领取状态'},
+  {k:'credits_auto_claim',t:'bool',label:'自动刷新余额积分',desc:'仅定期查询积分余额；不包含每日签到领取（默认关闭）'},
+  {k:'checkin_auto',t:'bool',label:'自动每日签到核对',desc:'默认关闭；开启后北京时间 08:00 起核对每日领取状态，只检测不代过滑块'},
   {k:'json_stream_fallback',t:'bool',label:'完整 JSON 转 SSE',desc:'仅在 OpenAI 上游返回完整候选时转换，不会重新请求模型'},
   {k:'loop_guard',t:'bool',label:'循环输出保护',desc:'检测上游重复循环输出并中断返回 502'},
   {k:'log_max_entries',t:'int',min:100,max:100000,label:'日志最大存储条数',desc:'用量日志、审计/风险日志及自动补号日志的最大保留条数（默认 5000，范围 100–100000）'},
@@ -1496,9 +1497,9 @@ async function renderJobs(v){
  const schedRows=[
   [
    node('span','刷新余额','strong'),
-   tasks.credits?.enabled?badge('自动运行','green'):badge(cfg.credits_auto_claim?'已暂停':'未开启','gray'),
+   tasks.credits?.enabled?badge('自动运行','green'):badge('未开启','gray'),
    `每 ${fmtCadence(sch.credits_interval_seconds||3600)}`,
-   '需开启「自动检查积分与每日签到」',
+   '需开启「自动刷新积分余额」，默认关闭',
    tasks.credits?.last_run_at?fmtTime(tasks.credits.last_run_at):'本次启动尚未触发',
    tasks.credits?.next_run_at?fmtTime(tasks.credits.next_run_at):(tasks.credits?.enabled?'即将触发':'—'),
    runNow('credits/refresh','刷新余额')
@@ -1523,9 +1524,9 @@ async function renderJobs(v){
   ],
   [
    node('span','核对每日积分','strong'),
-   tasks.checkin?.enabled?badge('自动运行','green'):badge(cfg.credits_auto_claim?'已暂停':'未开启','gray'),
+   tasks.checkin?.enabled?badge('自动运行','green'):badge('未开启','gray'),
    `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
-   '需开启「自动检查积分」，单账号当日确认后停止',
+   '需开启「自动每日签到核对」（默认关闭），只核对不自动过滑块',
    tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
    tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'即将触发':'—'),
    runNow('checkin','核对每日积分')
@@ -1547,11 +1548,15 @@ async function renderJobs(v){
  const {card:cfgCard}=cardShell('定时任务频率配置','sliders','数值设为 0 表示使用环境变量或系统默认值；保存后持久化到 settings.json 并立即生效。')
  const autoWrap=node('label',null,'inline-check mb10')
  const autoCb=node('input');autoCb.type='checkbox';autoCb.checked=!!cfg.credits_auto_claim
- autoWrap.append(autoCb,document.createTextNode('开启自动检查积分与每日签到（控制「刷新余额」和「核对每日积分」后台定时任务）'))
+ autoWrap.append(autoCb,document.createTextNode('开启自动刷新积分余额（仅控制「刷新余额」后台定时任务，默认关闭，不触发每日签到领取）'))
  cfgCard.append(autoWrap)
+ const checkinWrap=node('label',null,'inline-check mb10')
+ const checkinCb=node('input');checkinCb.type='checkbox';checkinCb.checked=!!cfg.checkin_auto
+ checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到核对（独立开关，默认关闭；仅核对领取状态，不自动领取）'))
+ cfgCard.append(checkinWrap)
  const browserAutoWrap=node('label',null,'inline-check mb10')
  const browserAutoCb=node('input');browserAutoCb.type='checkbox';browserAutoCb.checked=!!cfg.checkin_auto_browser
- browserAutoWrap.append(browserAutoCb,document.createTextNode('后台核对到可领取积分时自动弹出浏览器窗口做滑块领取（需人在窗口完成滑块，默认关闭）'))
+ browserAutoWrap.append(browserAutoCb,document.createTextNode('自动弹出浏览器窗口做滑块领取（需同时开启上方「自动每日签到核对」，仍需人工拖滑块；默认关闭）'))
  cfgCard.append(browserAutoWrap)
  const recoveryWrap=node('label',null,'inline-check mb10')
  const recoveryCb=node('input');recoveryCb.type='checkbox';recoveryCb.checked=!!cfg.auto_recovery_enabled
@@ -1596,6 +1601,7 @@ async function renderJobs(v){
    if(!fDailyTime.reportValidity())return
    const raccoon={
     credits_auto_claim:autoCb.checked,
+    checkin_auto:checkinCb.checked,
     checkin_auto_browser:browserAutoCb.checked,
     auto_recovery_enabled:recoveryCb.checked,
     recovery_interval_seconds:checkRange(fRecovery,'异常恢复扫描间隔',30,86400,true),
@@ -1914,7 +1920,7 @@ function renderHome(v){
   kvStatRow('主动上下文压缩保护',cfg.context_soft_limit_pct>0||cfg.context_soft_limit_tokens>0?`${cfg.context_soft_limit_pct||0}% / ${cfg.context_soft_limit_tokens?Number(cfg.context_soft_limit_tokens).toLocaleString()+' tok':'仅按比例'}`:'已关闭'),
   kvStatRow('模型目录缓存 TTL',`${cfg.models_ttl_seconds||600} 秒`),
   kvStatRow('令牌提前刷新窗口',`${cfg.refresh_skew_seconds??300} 秒`),
-  kvStatRow('自动检查积分与每日签到',cfg.credits_auto_claim?badge('已开启','green'):badge('未开启','gray')),
+  kvStatRow('自动刷新余额 / 自动每日签到',(cfg.credits_auto_claim?'刷新已开':'刷新关闭')+' / '+(cfg.checkin_auto?badge('签到核对已开启','amber'):'签到关闭')),
   kvStatRow('已配置模型别名',`${Object.keys(cfg.model_aliases||{}).length} 条`)
  )
  grid.append(sysCard)

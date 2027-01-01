@@ -209,12 +209,14 @@ func (g *gateway) maintenanceSchedule() obj {
 		return 0
 	}
 	var checkinNext int64
-	if active && c.AutoClaim {
+	if active && c.CheckinAuto {
 		next := c.nextCheckinScan(now, time.Unix(last["checkin"], 0), checkinInt)
 		checkinNext = max(now.Unix(), next.Unix())
 	}
 	return obj{
 		"credits_auto_claim":              c.AutoClaim,
+		"checkin_auto":                    c.CheckinAuto,
+		"checkin_auto_browser":            c.CheckinAutoBrowser,
 		"credits_interval_seconds":        creditsInt,
 		"credits_interval_custom":         c.CreditsInterval,
 		"models_ttl_seconds":              c.TTL,
@@ -260,7 +262,7 @@ func (g *gateway) maintenanceSchedule() obj {
 				"next_run_at":      nextAt("keepalive", keepaliveInt, active),
 			},
 			"checkin": obj{
-				"enabled":          active && c.AutoClaim,
+				"enabled":          active && c.CheckinAuto,
 				"interval_seconds": checkinInt,
 				"retry_minutes":    int(gap / time.Minute),
 				"max_attempts":     maxTries,
@@ -285,7 +287,10 @@ func (g *gateway) maintenanceDueLocked(job maintenance, now time.Time) bool {
 	if !cfg.Enabled || cfg.Stop || acct.TasksOff || acct.busy > 0 || acct.active > 0 || acct.blocked(now.Unix(), creditCheck) != nil {
 		return false
 	}
-	if creditCheck && (!cfg.AutoClaim || acct.pending != "") {
+	if job.name == "credits" && (!cfg.AutoClaim || acct.pending != "") {
+		return false
+	}
+	if job.name == "checkin" && (!cfg.CheckinAuto || acct.pending != "") {
 		return false
 	}
 	if job.name == "checkin" {
@@ -387,7 +392,7 @@ func (g *gateway) scheduler(ctx context.Context) {
 					}
 					interval, _, _ = c.recoveryPolicy()
 				case "checkin":
-					if !c.AutoClaim || now.Before(c.nextCheckinScan(now, lastRun[name], g.effectiveCheckinInterval(c))) {
+					if !c.CheckinAuto || now.Before(c.nextCheckinScan(now, lastRun[name], g.effectiveCheckinInterval(c))) {
 						continue
 					}
 				}

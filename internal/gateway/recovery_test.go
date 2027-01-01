@@ -495,6 +495,7 @@ func TestRecoveryCreditMaintenance(t *testing.T) {
 				}
 			})
 			gateway.cfg.Config.AutoClaim = job != "recovery"
+			gateway.cfg.Config.CheckinAuto = job == "checkin"
 			acct := gateway.accounts["one"]
 			acct.Hold, acct.Reserve, acct.Failures, acct.Reason = "credits", 10, 1, "14018"
 			gateway.maintain(context.Background(), maintenance{acct, job})

@@ -162,6 +162,7 @@ type Config struct {
 	ContextSoftLimitTokens int               `json:"context_soft_limit_tokens"`
 	Extra                  []string          `json:"chat_extra_fields"`
 	AutoClaim              bool              `json:"credits_auto_claim"`
+	CheckinAuto            bool              `json:"checkin_auto"`
 	CheckinAutoBrowser     bool              `json:"checkin_auto_browser"`
 	Callback               string            `json:"callback_base"`
 	Webhook                string            `json:"alert_webhook_url,omitempty"`

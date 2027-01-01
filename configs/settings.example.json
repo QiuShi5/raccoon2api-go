@@ -38,6 +38,8 @@
     "body_timeout_seconds": 300,
     "stream_heartbeat_seconds": 15,
     "credits_auto_claim": false,
+    "checkin_auto": false,
+    "checkin_auto_browser": false,
     "json_stream_fallback": false,
     "chat_failover": false,
     "chat_failover_5xx": false,

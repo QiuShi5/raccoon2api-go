@@ -374,6 +374,7 @@ func TestCheckinDailyIdempotenceRetryAndJitterCancel(t *testing.T) {
 		}
 	})
 	srv.cfg.Config.AutoClaim = true
+	srv.cfg.Config.CheckinAuto = true
 	a := srv.accounts["one"]
 	srv.maintain(context.Background(), maintenance{a, "checkin"}) // jitter runs once (3-8s)
 	if prepareCalls.Load() != 0 {

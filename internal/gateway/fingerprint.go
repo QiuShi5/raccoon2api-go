@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 const (
@@ -22,12 +23,42 @@ const (
 //
 // Uniqueness across accounts (required by store.go) is achieved by randomizing
 // realistic Chromium build numbers, never by appending non-standard gateway tags.
+var uaRecent struct {
+	sync.Mutex
+	seen map[string]struct{}
+	list []string
+	next int
+}
+
 func randomElectronUA() string {
-	osPart := "Windows NT 10.0; Win64; x64"
-	major := 7680 + rand.IntN(180)
-	build := rand.IntN(10000)
-	return fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/%s Chrome/146.0.%d.%d Electron/%s Safari/537.36",
-		osPart, desktopAppVersion, major, build, desktopElectronVer)
+	uaRecent.Lock()
+	defer uaRecent.Unlock()
+	if uaRecent.seen == nil {
+		uaRecent.seen = map[string]struct{}{}
+	}
+	for attempt := 0; attempt < 100; attempt++ {
+		major := 7680 + rand.IntN(200)
+		build := rand.IntN(10000)
+		ua := fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/%s Chrome/146.0.%d.%d Electron/%s Safari/537.36",
+			desktopAppVersion, major, build, desktopElectronVer)
+		if _, dup := uaRecent.seen[ua]; dup {
+			continue
+		}
+		const maxRecent = 8192
+		if len(uaRecent.list) < maxRecent {
+			uaRecent.list = append(uaRecent.list, ua)
+		} else {
+			old := uaRecent.list[uaRecent.next]
+			delete(uaRecent.seen, old)
+			uaRecent.list[uaRecent.next] = ua
+			uaRecent.next = (uaRecent.next + 1) % maxRecent
+		}
+		uaRecent.seen[ua] = struct{}{}
+		return ua
+	}
+	// Practically unreachable; fallback appends nothing non-standard, uses entropy in build.
+	return fmt.Sprintf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) RaccoonWork/%s Chrome/146.0.%d.%d Electron/%s Safari/537.36",
+		desktopAppVersion, 7680+rand.IntN(200), rand.IntN(10000), desktopElectronVer)
 }
 
 func isLegacyGatewayUA(ua string) bool {

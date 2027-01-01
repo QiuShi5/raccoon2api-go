@@ -359,3 +359,49 @@ func TestRandomElectronUAFormatUniquenessAndUpgrade(t *testing.T) {
 		t.Fatalf("custom UA must not be replaced: %s", a.UA)
 	}
 }
+
+func TestAutoClaimAndAutoCheckinDefaultOff(t *testing.T) {
+	def := defaults().Config
+	if def.AutoClaim || def.CheckinAuto || def.CheckinAutoBrowser || def.AutoDraw || def.ActivityAutoDrawAll {
+		t.Fatalf("all automatic claim/checkin/draw switches must default to false: %+v", def)
+	}
+
+	// Legacy settings.json with only credits_auto_claim=true must NOT enable background daily check-in.
+	legacyDir := t.TempDir()
+	legacySettings := obj{"raccoon": obj{"credits_auto_claim": true}}
+	if err := atomicSave(legacyDir+"/settings.json", legacySettings); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WB_RACCOON_ORIGIN", "https://xiaohuanxiong.com")
+	loaded, err := newGateway(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.config().AutoClaim {
+		t.Fatal("explicit credits_auto_claim=true should still load for balance refresh")
+	}
+	if loaded.config().CheckinAuto || loaded.config().CheckinAutoBrowser {
+		t.Fatal("legacy credits_auto_claim=true must not implicitly enable auto check-in")
+	}
+	// Even if a checkin job is queued, CheckinAuto=false blocks background execution.
+	now := time.Now()
+	if loaded.checkinDueLocked("any", now) && loaded.maintenanceDueLocked(maintenance{&account{Account: Account{UID: "any"}}, "checkin"}, now) {
+		t.Fatal("checkin should not be due when CheckinAuto is false")
+	}
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected upstream call while auto checkin disabled: %s", r.URL.Path)
+	})
+	g.cfg.Config.AutoClaim = true
+	g.cfg.Config.CheckinAuto = false
+	if g.maintenanceDueLocked(maintenance{g.accounts["one"], "checkin"}, time.Now()) {
+		t.Fatal("maintenanceDueLocked allowed checkin while CheckinAuto=false")
+	}
+	if !g.maintenanceDueLocked(maintenance{g.accounts["one"], "credits"}, time.Now()) {
+		t.Fatal("credits balance refresh should still follow credits_auto_claim")
+	}
+	sch := g.maintenanceSchedule()
+	tasks := object(sch["tasks"])
+	if object(tasks["checkin"])["enabled"] == true {
+		t.Fatal("maintenanceSchedule reported checkin task enabled by default")
+	}
+}
