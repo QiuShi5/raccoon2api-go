@@ -28,21 +28,47 @@ func (g *gateway) callback(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "授权成功，可以关闭此页面。")
 }
 func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
-	a.claimMu.Lock()
-	defer a.claimMu.Unlock()
 	started := time.Now()
-	status, m, p := g.dailyStatus(ctx, a)
-	row := checkinAccountSummary{UID: a.UID, Status: status, Points: number(m["points"]), Attempts: 1}
+	automatic := ctx.Value(backgroundKey{}) == true
+	var (
+		status string
+		m      obj
+		p      *problem
+	)
+	func() {
+		a.claimMu.Lock()
+		defer a.claimMu.Unlock()
+		status, m, p = g.dailyStatus(ctx, a)
+	}()
 	if p != nil {
-		row.Error = p.Code
-	}
-	g.recordCheckin(started, row, ctx.Value(backgroundKey{}) == true)
-	if p != nil {
+		g.recordCheckin(started, checkinAccountSummary{UID: a.UID, Status: "failed", Attempts: 1, Error: p.Code}, automatic)
 		return nil, p
 	}
+	browserTried := false
 	if status == "manual_required" {
-		g.alertManualRequired(a)
+		// Background jobs only launch a browser when explicitly opted in; manual
+		// clicks from the panel can trigger it via accounts/claim-auto.
+		if g.config().CheckinAutoBrowser {
+			browserTried = true
+			ctx2 := context.WithValue(ctx, backgroundKey{}, true)
+			res, berr := g.browserClaimPage(ctx2, a, nil)
+			if berr == nil && str(res["status"]) == "claimed" {
+				status = "claimed"
+				pts := res["granted_points"]
+				if pts == nil {
+					pts = res["points"]
+				}
+				m = obj{"points": pts, "business_date": time.Now().In(beijing).Format(time.DateOnly)}
+			} else if berr != nil {
+				m["browser_error"] = berr.Error()
+			}
+		}
+		if status == "manual_required" {
+			g.alertManualRequired(a)
+		}
 	}
+	row := checkinAccountSummary{UID: a.UID, Status: status, Points: number(m["points"]), Attempts: 1}
+	g.recordCheckin(started, row, automatic)
 	balance, p := g.balanceForce(ctx, a, true)
 	if p != nil {
 		return obj{"status": status}, p
@@ -56,7 +82,13 @@ func (g *gateway) checkin(ctx context.Context, a *account) (obj, *problem) {
 		}
 	}
 	g.mu.Unlock()
-	return obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}, nil
+	out := obj{"status": status, "points": m["points"], "business_date": m["business_date"], "balance": balance, "claim_url": g.origin + "/work/home"}
+	if browserTried {
+		if be := m["browser_error"]; be != nil {
+			out["browser_error"] = be
+		}
+	}
+	return out, nil
 }
 
 // One bounded worker prevents sweeps from overlapping each other or accumulating

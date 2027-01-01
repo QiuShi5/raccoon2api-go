@@ -718,7 +718,7 @@ func (g *gateway) runReplenishAttempt(ctx context.Context, remaining *int, onPha
 		}
 	}
 	// Pin route to the exact proxy slot (same IP as the browser proxy bridge).
-	rt := route{client: client, slot: slotID, ua: agentName("instance/" + nonce(10))}
+	rt := route{client: client, slot: slotID, ua: randomElectronUA()}
 
 	runBrowser := rs.browserRunner
 	if runBrowser == nil {

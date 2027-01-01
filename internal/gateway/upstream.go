@@ -144,8 +144,8 @@ func (g *gateway) send(ctx context.Context, rt route, path, ct string, body []by
 	if h != nil {
 		req.Header = h.Clone()
 	}
-	req.Header.Set("User-Agent", rt.ua)
-	if rt.office != "" {
+	applyOfficialHeaders(req, rt)
+	if rt.office != "" && rt.office != "personal" && req.Header.Get("X-Org-Code") == "" {
 		req.Header.Set("X-Org-Code", rt.office)
 	}
 	if rt.access != "" {

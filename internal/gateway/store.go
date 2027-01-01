@@ -162,6 +162,7 @@ type Config struct {
 	ContextSoftLimitTokens int               `json:"context_soft_limit_tokens"`
 	Extra                  []string          `json:"chat_extra_fields"`
 	AutoClaim              bool              `json:"credits_auto_claim"`
+	CheckinAutoBrowser     bool              `json:"checkin_auto_browser"`
 	Callback               string            `json:"callback_base"`
 	Webhook                string            `json:"alert_webhook_url,omitempty"`
 	HookKind               string            `json:"alert_webhook_kind"`
@@ -583,6 +584,9 @@ func expiry(exp int64, at string) int64 {
 	return exp
 }
 func (g *gateway) saveLocked(a *account, d Account) error {
+	if isLegacyGatewayUA(d.UA) {
+		d.UA = randomElectronUA()
+	}
 	if d.pending != "" && (d.Refresh == "" || d.pending != digest(d.Refresh)) {
 		d.pending = ""
 		d.pendingAt = 0
@@ -626,8 +630,8 @@ func (g *gateway) validateAccountLocked(d *Account) error {
 	if !validID.MatchString(d.UID) || runtime.GOOS == "windows" && reservedAccountName(d.UID) || !filepath.IsLocal(d.UID+".json") || strings.EqualFold(d.UID, "state") || strings.EqualFold(d.UID, "provider-catalog") || d.Access == "" || len(d.Access) > 16384 || strings.ContainsAny(d.Access, "\r\n") {
 		return errors.New("invalid uid or access_token")
 	}
-	if d.UA == "" {
-		d.UA = agentName("instance/" + nonce(10))
+	if d.UA == "" || isLegacyGatewayUA(d.UA) {
+		d.UA = randomElectronUA()
 	}
 	if len(d.UA) > 256 || strings.IndexFunc(d.UA, func(r rune) bool { return r < 32 || r > 126 }) >= 0 || strings.TrimSpace(d.UA) == "" {
 		return errors.New("invalid user_agent")

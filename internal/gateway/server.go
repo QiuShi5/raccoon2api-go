@@ -19,6 +19,10 @@ import (
 
 var validCSPHost = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
 
+func dailyClaimCSP() string {
+	return "default-src 'none'; script-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; style-src 'unsafe-inline' https://*.alicdn.com https://*.aliyuncs.com; font-src data: https://*.alicdn.com https://*.aliyuncs.com; img-src data: blob: https://*.alicdn.com https://*.aliyuncs.com; connect-src 'self' https://*.alicdn.com https://*.aliyuncs.com; form-action 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+}
+
 func smsLoginCSP(host string) (string, bool) {
 	host = strings.TrimSpace(host)
 	if host == "" || !validCSPHost.MatchString(host) {
@@ -263,6 +267,37 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/claim/bm/"):
 		g.claimBM(w, r, strings.TrimPrefix(path, "/claim/bm/"))
 		return
+	case path == "/daily-claim" && r.Method == http.MethodGet:
+		if g.config().Stop {
+			http.Error(w, "Outbound stopped", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", dailyClaimCSP())
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(web.DailyClaimPage)
+		return
+	case (path == "/daily-claim/start" || path == "/daily-claim/submit") && r.Method == http.MethodPost:
+		m, p := readObj(w, r, 1<<20)
+		if p != nil {
+			writeProblem(w, p, false)
+			return
+		}
+		if str(m["ticket"]) == "" {
+			writeProblem(w, fail(400, "ticket_required", "缺少领取票据"), false)
+			return
+		}
+		var out obj
+		if path == "/daily-claim/start" {
+			out, p = g.claimPageStart(r, str(m["ticket"]))
+		} else {
+			out, p = g.claimPageSubmit(r, str(m["ticket"]), m)
+		}
+		if p != nil {
+			writeProblem(w, p, false)
+			return
+		}
+		writeJSON(w, 200, out)
+		return
 	case path == "/claim/stay.user.js" && r.Method == http.MethodGet:
 		g.serveStayScript(w)
 		return
@@ -437,4 +472,12 @@ func Run(ctx context.Context, addr string, g *gateway) error {
 	}
 	<-done
 	return nil
+}
+
+func requestOriginOf(r *http.Request) string {
+	scheme := "http"
+	if requestIsHTTPS(r) {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
 }

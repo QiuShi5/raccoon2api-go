@@ -496,20 +496,37 @@ function copyText(text,label){
  return copyToClipboard(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
 }
 function claimOfficialButton(x){
- return btn('去官方页领积分',async()=>{
+ return btn('滑块领积分',async()=>{
   const r=await api('accounts/claim-ticket',{uid:x.uid})
-  const tab=window.open(r.claim_url,'_blank','noopener,noreferrer')
+  const url=r.page_url||r.claim_url
+  const tab=window.open(url,'_blank','noopener')
   if(!tab)notice('浏览器阻止了新标签，请允许弹窗后重试','err')
+  else notice('已打开滑块领取页，完成滑块后自动领取并同步余额')
  },'sm primary')
+}
+function claimAutoBrowserButton(x){
+ return btn('弹出窗口代领',async()=>{
+  notice('正在启动服务端浏览器窗口，请在弹出的浏览器窗口中完成滑块验证（最长等待 200 秒）…')
+  const r=await api('accounts/claim-auto',{uid:x.uid})
+  if(r.status==='claimed')notice('每日积分领取成功')
+  else notice('领取结果：'+(r.message||r.status||'未领取'),'err')
+  await load()
+ },'sm')
 }
 function bindDeviceButton(x){
  return btn('绑定可信设备',async()=>{await api('accounts/bind-device',{uid:x.uid});await load();notice('可信设备已绑定')},'sm')
 }
 function claimAssistBar(x,includeScript=true){
  const bar=node('div',null,'bar mt10')
- if(x?.checkin_status==='manual_required')bar.append(claimOfficialButton(x))
+ if(x?.checkin_status==='manual_required')bar.append(claimOfficialButton(x),claimAutoBrowserButton(x))
  if(x?.device_state==='unbound')bar.append(bindDeviceButton(x))
- if(includeScript){const link=node('a','下载 Stay 辅助脚本','btn sm');link.href='/claim/stay.user.js';link.target='_blank';link.rel='noopener noreferrer';bar.append(link)}
+ if(includeScript){
+  const off=node('a','官方网页领（配合脚本）','btn sm');
+  off.href='javascript:void(0)';
+  off.onclick=async()=>{try{const r=await api('accounts/claim-ticket',{uid:x.uid});window.open(r.claim_url,'_blank','noopener')}catch(e){handle(e)}};
+  const link=node('a','下载 Stay 辅助脚本','btn sm');link.href='/claim/stay.user.js';link.target='_blank';link.rel='noopener noreferrer';
+  bar.append(off,link,node('span','提示：未绑定可信设备时需先绑定','muted fs12'));
+ }
  return bar.childNodes.length?bar:null
 }
 
@@ -571,7 +588,6 @@ function edit(a){
  const f=modal('管理账号 · '+(a.nickname||a.uid))
  limits(f,a)
  f.append(modelHealth(a,true))
- const assist=claimAssistBar(a)
  if(assist)f.append(assist)
 
  const sec=node('div',null,'card card-flat')
@@ -621,6 +637,7 @@ function edit(a){
   if(path==='test'||path==='checkin'){inspect(name+' · '+(a.nickname||a.uid),x);await load()}
   else{$('modal').close();await load();if(!x.ok)inspect(name+'结果',x);else notice('已完成：'+name)}
  })
+ const assist=claimAssistBar(a,false);if(assist)f.append(assist)
  bar.append(act('测试连通性','test'),act('签到状态','checkin'),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
  if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
  if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
@@ -1379,7 +1396,7 @@ async function renderRisks(v){
    if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
     await change('accounts/recover',{uid:a.uid,confirm:true})
   },'sm danger'):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
-  const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
+  const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a),claimAutoBrowserButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
   return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
@@ -1532,6 +1549,10 @@ async function renderJobs(v){
  const autoCb=node('input');autoCb.type='checkbox';autoCb.checked=!!cfg.credits_auto_claim
  autoWrap.append(autoCb,document.createTextNode('开启自动检查积分与每日签到（控制「刷新余额」和「核对每日积分」后台定时任务）'))
  cfgCard.append(autoWrap)
+ const browserAutoWrap=node('label',null,'inline-check mb10')
+ const browserAutoCb=node('input');browserAutoCb.type='checkbox';browserAutoCb.checked=!!cfg.checkin_auto_browser
+ browserAutoWrap.append(browserAutoCb,document.createTextNode('后台核对到可领取积分时自动弹出浏览器窗口做滑块领取（需人在窗口完成滑块，默认关闭）'))
+ cfgCard.append(browserAutoWrap)
  const recoveryWrap=node('label',null,'inline-check mb10')
  const recoveryCb=node('input');recoveryCb.type='checkbox';recoveryCb.checked=!!cfg.auto_recovery_enabled
  recoveryWrap.append(recoveryCb,document.createTextNode('开启异常自动恢复（独立于自动检查积分，探测计入出站配额）'))
@@ -1575,6 +1596,7 @@ async function renderJobs(v){
    if(!fDailyTime.reportValidity())return
    const raccoon={
     credits_auto_claim:autoCb.checked,
+    checkin_auto_browser:browserAutoCb.checked,
     auto_recovery_enabled:recoveryCb.checked,
     recovery_interval_seconds:checkRange(fRecovery,'异常恢复扫描间隔',30,86400,true),
     credit_probe_interval_seconds:checkRange(fCreditProbe,'积分探测初始间隔',60,86400,true),
@@ -2012,7 +2034,7 @@ async function render(){
       notice('已删除账号 '+(x.nickname||x.uid))
      },'sm danger')
     )
-    if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
+    if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x),claimAutoBrowserButton(x))
     if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
     return [cb,nameCell,modelHealth(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })

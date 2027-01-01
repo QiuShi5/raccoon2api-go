@@ -18,4 +18,7 @@ var (
 
 	//go:embed sms_login.html
 	SMSLoginPage []byte
+
+	//go:embed daily_claim.html
+	DailyClaimPage []byte
 )

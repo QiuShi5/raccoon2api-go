@@ -33,7 +33,7 @@ func (g *gateway) loginRoute(s *login) (route, error) {
 			return route{}, e
 		}
 		s.slot = d.Slot
-		s.ua = agentName("instance/" + nonce(10))
+		s.ua = randomElectronUA()
 	}
 	client, e := g.clientLocked(s.slot)
 	return route{client: client, slot: s.slot, ua: s.ua}, e

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>每日积分领取</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:32px 16px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#15262e;background:#f4f7f8;text-align:center}
+.card{max-width:440px;margin:0 auto;background:#fff;border:1px solid #e4ebee;border-radius:16px;padding:28px 24px;box-shadow:0 8px 28px rgba(21,38,46,.06)}
+h2{margin:0 0 8px;font-size:20px}
+.sub{margin:0 0 20px;color:#5d727c;font-size:13px}
+.points{font-size:32px;font-weight:700;color:#0b8a6e;margin:8px 0 16px}
+button{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:0 22px;border-radius:10px;border:1px solid #0b8a6e;background:#0b8a6e;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.ghost{background:#fff;color:#0b8a6e}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+#status{margin:18px 0 8px;color:#4f636e;min-height:22px}
+#status.ok{color:#0b8a6e;font-weight:600}
+#status.err{color:#c53b35;font-weight:600}
+#status.warn{color:#b96e0b;font-weight:600}
+.meta{margin-top:14px;font-size:12px;color:#8a9aa3}
+</style>
+<div class="card">
+ <h2>小浣熊每日积分领取</h2>
+ <p class="sub">与官方桌面端一致：滑块验证通过后自动调用领取接口，领取后积分有效期延长至 7 天。</p>
+ <div class="points" id="grantPoints">--</div>
+ <div class="row">
+  <button id="verify" type="button" disabled>开始滑块验证并领取</button>
+  <button id="reload" type="button" class="ghost" style="display:none">重新准备</button>
+ </div>
+ <div id="widget"></div>
+ <div id="status">正在准备领取信息…</div>
+ <div class="meta" id="meta">业务状态机与客户端 v1.4.0 对齐</div>
+</div>
+<script>
+(function(){
+ const statusEl=document.getElementById('status'),verify=document.getElementById('verify'),reloadBtn=document.getElementById('reload'),pointsEl=document.getElementById('grantPoints'),meta=document.getElementById('meta');
+ const params=new URLSearchParams(location.search);
+ const ticket=params.get('t')||'';
+ const cdp=params.get('mode')==='cdp';
+ let claimToken='',sdkReady=false,preparing=false,submitting=false,done=false,retryTimer=null;
+ window.__raccoonClaimState={status:'loading',phase:'正在准备领取信息…',done:false};
+
+ function setState(status,phase,msg,cls){
+  window.__raccoonClaimState={status:status||'',phase:phase||'',message:msg||'',done:done};
+  statusEl.textContent=msg||phase||'';
+  statusEl.className=cls||'';
+ }
+ function scheduleRetry(ms){
+  if(done||cdp)return;
+  clearTimeout(retryTimer);
+  retryTimer=setTimeout(()=>{
+   if(!done&&!submitting&&sdkReady){try{verify.click();}catch(e){}}
+  },ms||1400);
+ }
+ async function post(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify(body)});
+  const data=await r.json().catch(()=>({message:'响应解析失败'}));
+  if(!r.ok){
+   const msg=data&&(data.message||data.error&&data.error.message)||('HTTP '+r.status);
+   const err=new Error(typeof msg==='string'?msg:'请求失败');err.status=r.status;err.data=data;throw err;
+  }
+  return data;
+ }
+ function applyPrepare(d){
+  if(d.points!=null&&Number.isFinite(Number(d.points)))pointsEl.textContent=Number(d.points)+' 积分';
+  if(d.grant_points!=null&&Number.isFinite(Number(d.grant_points)))pointsEl.textContent=Number(d.grant_points)+' 积分';
+  if(d.claim_token)claimToken=d.claim_token;
+  const st=d.status||'';
+  if(st==='claimed'){
+   done=true;
+   pointsEl.textContent=d.points?Number(d.points)+' 积分':'已领取';
+   verify.style.display='none';reloadBtn.style.display='none';
+   setState('claimed','领取成功','今日积分已领取，有效期已延长。','ok');
+   return true;
+  }
+  if(st==='pending'){
+   done=true;verify.style.display='none';
+   setState('pending','今日尚未开放','今日领取暂未开放或存在待处理发放，请稍后再试。','warn');
+   return true;
+  }
+  if(!claimToken){
+   done=true;verify.style.display='none';
+   const msg=d.message||'当前没有可领取的积分（若未绑定可信设备请先在面板绑定）。';
+   setState(st||'unavailable',msg,msg,'warn');
+   return true;
+  }
+  setState('ready','准备完成，请点击下方按钮完成滑块验证','请点击下方按钮完成滑块验证，通过后立即领取。','');
+  verify.disabled=!sdkReady;
+  return false;
+ }
+ async function prepare(){
+  if(preparing||done)return;
+  preparing=true;verify.disabled=true;reloadBtn.style.display='none';
+  setState('preparing','正在向官方接口准备领取…','正在向官方接口准备领取…');
+  try{
+   const d=await post('/daily-claim/start',{ticket});
+   applyPrepare(d);
+  }catch(e){
+   setState('error','准备失败','准备失败：'+(e.message||e),'err');
+   reloadBtn.style.display='';
+   if(cdp){done=true;window.__raccoonClaimState.done=true;}
+  }finally{
+   preparing=false;
+   verify.disabled=!sdkReady||done||!claimToken;
+  }
+ }
+ function initWidget(){
+  if(typeof window.initAliyunCaptcha!=='function'){
+   setState('error','验证码加载失败','阿里云验证组件加载失败，请检查网络。','err');
+   return;
+  }
+  window.initAliyunCaptcha({
+   SceneId:'1pkmy0x3',prefix:'hk1r5l',mode:'popup',element:'#widget',button:'#verify',language:'cn',
+   slideStyle:{width:300,height:40},
+   captchaVerifyCallback(param){
+    return new Promise(resolve=>{
+     if(done||!claimToken){resolve({captchaResult:false,bizResult:false});return;}
+     submitting=true;verify.disabled=true;
+     setState('claiming','滑块已通过，正在提交领取…','滑块已通过，正在提交每日积分领取…','warn');
+     post('/daily-claim/submit',{ticket,claim_token:claimToken,captcha_param:param}).then(d=>{
+      submitting=false;
+      if(d.claim_token)claimToken=d.claim_token;
+      if(d.ok&&d.status==='claimed'){
+       done=true;verify.style.display='none';reloadBtn.style.display='none';
+       pointsEl.textContent=Number(d.granted_points||0)+' 积分';
+       setState('claimed','领取成功','领取成功！本次到账 '+(d.granted_points||'--')+' 积分，当前可用 '+(d.available_points??'--')+'。','ok');
+       resolve({captchaResult:true,bizResult:true});
+       return;
+      }
+      const msg=d.message||'领取未成功，请重试';
+      meta.textContent='业务码：'+(d.code||'--')+' · 处理动作：'+(d.action||d.kind||'--');
+      setState(d.action||'error',msg,msg+(d.clear_token?'（正在刷新令牌）':''),d.action==='confirming'?'warn':'err');
+      verify.disabled=!sdkReady||!claimToken;
+      resolve({captchaResult:!!d.captchaResult,bizResult:false});
+      if(!done&&!claimToken){prepare();}
+      else{scheduleRetry(d.action==='confirming'?2000:1300);}
+     }).catch(e=>{
+      submitting=false;verify.disabled=!sdkReady||!claimToken;
+      const msg='领取请求异常：'+(e.message||e);
+      setState('transport',msg,msg,'err');
+      resolve({captchaResult:false,bizResult:false});
+      scheduleRetry(2000);
+     });
+    });
+   },
+   onBizResultCallback(){},
+   getInstance(){
+    sdkReady=true;verify.disabled=!claimToken||done||preparing;
+   }
+  });
+ }
+ reloadBtn.addEventListener('click',()=>{location.reload();});
+ if(!ticket){
+  done=true;setState('error','票据缺失','缺少领取票据，请从管理面板点击「滑块领积分」打开此页。','err');
+ }else{
+  const s=document.createElement('script');
+  s.src='https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+  s.onload=()=>{initWidget();prepare();};
+  s.onerror=()=>{setState('error','验证组件加载失败','阿里云验证脚本加载失败，请检查网络。','err');if(cdp){done=true;window.__raccoonClaimState.done=true;}};
+  document.head.appendChild(s);
+ }
+})();
+</script>
+</html>

@@ -508,7 +508,9 @@ func (g *gateway) selected(m obj, allowAll bool) ([]*account, error) {
 func (g *gateway) runAdmin(ctx context.Context, path string, m obj) (obj, error) {
 	switch path {
 	case "accounts/claim-ticket":
-		return g.issueClaimTicket(str(m["uid"]))
+		return g.claimTicketLinks(str(m["uid"]))
+	case "accounts/claim-auto":
+		return g.claimAutoAdmin(ctx, str(m["uid"]))
 	case "accounts/bind-device":
 		return g.bindDevice(ctx, str(m["uid"]))
 	case "activity/check":
@@ -762,7 +764,7 @@ func (g *gateway) admin(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if path == "accounts/claim-ticket" && r.Header.Get("X-Raccoon-Admin") != "1" {
+	if (path == "accounts/claim-ticket" || path == "accounts/claim-auto") && r.Header.Get("X-Raccoon-Admin") != "1" {
 		writeProblem(w, fail(403, "admin_header_required", "X-Raccoon-Admin: 1 required"), false)
 		return
 	}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,14 +15,8 @@ import (
 	"time"
 )
 
-func agentName(label string) string {
-	osName := runtime.GOOS
-	if osName == "windows" {
-		osName = "Windows"
-	} else if osName == "linux" {
-		osName = "Linux"
-	}
-	return "raccoon2api-go/1.0 (" + osName + "; " + label + ")"
+func agentName(_ string) string {
+	return randomElectronUA()
 }
 
 type counter struct {
