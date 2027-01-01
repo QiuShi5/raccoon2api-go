@@ -184,6 +184,9 @@ func localFailure(status int, code, msg string) *problem {
 type backgroundKey struct{}
 type creditCheckKey struct{}
 type permit struct {
+	model       string
+	clientModel string
+
 	requestID  string
 	g          *gateway
 	a          *account
@@ -261,6 +264,9 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		if p := a.blocked(now.Unix(), ctx.Value(creditCheckKey{}) == true); p != nil && !(rt.reauth && p.Code == "login_required") {
 			return ctx, nil, p
 		}
+		if a.modelCoolingLocked(rt.model, now) {
+			return ctx, nil, rateError("model_cooldown", a.modelCooldowns[modelKey(rt.model)]-now.Unix())
+		}
 		if a.atCapacity(cfg, control) {
 			return ctx, nil, rateError("account_busy", 1)
 		}
@@ -289,7 +295,10 @@ func (g *gateway) reserveLocked(ctx context.Context, rt route, kind string, prev
 		c.charge(now, kind)
 	}
 	child, cancel := context.WithCancel(ctx)
-	ticket := &permit{g: g, a: a, kind: kind, cancel: cancel, start: now, background: bg, control: control, version: rt.version}
+	ticket := &permit{g: g, a: a, kind: kind, model: rt.model, cancel: cancel, start: now, background: bg, control: control, version: rt.version}
+	if rt.inference != nil {
+		ticket.clientModel = rt.inference.clientModel
+	}
 	if tr, ok := ctx.Value(traceKey{}).(*requestTrace); ok {
 		ticket.requestID = tr.id
 	}
@@ -349,7 +358,8 @@ func (t *permit) observe(p *problem) {
 		p.authVersion = t.version
 	}
 	if t.a != nil && (restricted(p.Code) || p.Status == 429 || p.Status == 402) {
-		t.g.penalize(t.a, p)
+		p.clientModel = t.clientModel
+		t.g.penalizeModel(t.a, t.model, p)
 	} else if t.a == nil || p.Status == 401 {
 		id := ""
 		if t.a != nil {

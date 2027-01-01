@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
@@ -28,7 +29,12 @@ type call struct {
 	imageCharge                                                float64
 	imageSubmitted                                             bool
 	excluded                                                   []string
+	modelSlots                                                 []string
+	modelStart                                                 time.Time
+	modelSubmitted                                             bool
 	serviceFailover                                            bool
+	generalFailover                                            bool
+	rateFailover                                               bool
 }
 
 type retryKind uint8
@@ -38,6 +44,7 @@ const (
 	retryUnsent
 	retryCredits
 	retryService
+	retryRate
 )
 
 type result struct {
@@ -370,23 +377,28 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		// A cached catalog can leave a blocking token refresh until this point.
 		// Keep the previous failure and release the unused slot without charging it.
 		if attempts > 0 && prepErr == nil && !x.canFailover(g.config()) {
-			g.release(a, localFailure(409, "changed", "failover stopped before submission"))
+			g.release(a, x, localFailure(409, "changed", "failover stopped before submission"))
+			break
+		}
+		g.mu.Lock()
+		prior := a.Balance
+		g.mu.Unlock()
+		before := tr.posts
+		next := result{p: prepErr}
+		if prepErr == nil {
+			next = g.attempt(ctx, w, a, x, model, c)
+		}
+		x.modelSubmitted = tr.posts > before
+		if !x.modelSubmitted && next.p != nil && next.p.Code == "failover_stopped" {
+			g.release(a, x, next.p)
 			break
 		}
 		if attempts > 0 {
 			tr.previous, tr.reason = uid, res.p.Code
 		}
-		uid, served = a.UID, model
+		uid, served, res = a.UID, model, next
 		attempts++
-		g.mu.Lock()
-		prior := a.Balance
-		g.mu.Unlock()
-		before := tr.posts
-		res = result{p: prepErr}
-		if prepErr == nil {
-			res = g.attempt(ctx, w, a, x, model, c)
-		}
-		if tr.posts > before {
+		if x.modelSubmitted {
 			postedModel = model
 		}
 		if res.p == nil && !x.image && !isCompactionRequest(x.data) {
@@ -400,9 +412,17 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		} else if res.p == nil && x.image && prior != nil {
 			g.learnCost(ctx, a, prior, x.count)
 		}
-		g.release(a, res.p)
+		g.release(a, x, res.p)
+		if res.retry == retryNone || res.sent || x.image || ctx.Err() != nil || !c.Failover {
+			break
+		}
 		// The initial settings cap this request even if the limit is raised mid-flight.
-		if res.retry == retryNone || res.sent || x.image || ctx.Err() != nil || !c.Failover || attempts > c.FailoverRetries {
+		if res.retry == retryRate {
+			x.rateFailover = true
+		} else {
+			x.generalFailover = true
+		}
+		if attempts > x.retryLimit(c) {
 			break
 		}
 		if res.retry == retryService {
@@ -411,6 +431,14 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		x.excluded = append(x.excluded, a.UID)
 		if !x.canFailover(g.config()) {
 			break
+		}
+		if res.retry == retryRate {
+			timer := time.NewTimer(time.Duration(150+rand.IntN(251)) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
 	}
 	if x.output != nil {
@@ -421,9 +449,19 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 	}
 }
 
+func (x *call) retryLimit(c Config) int {
+	if x.rateFailover && c.FailoverRetries > 0 {
+		if x.generalFailover {
+			return min(c.FailoverRetries, c.FailoverMaxRetries)
+		}
+		return c.FailoverMaxRetries
+	}
+	return c.FailoverRetries
+}
+
 // Check the live limit and any committed heartbeat before selecting a replacement.
 func (x *call) canFailover(c Config) bool {
-	if !c.Enabled || !c.Failover || len(x.excluded) > c.FailoverRetries || (x.serviceFailover && !c.Failover5xx) {
+	if !c.Enabled || !c.Failover || len(x.excluded) > x.retryLimit(c) || (x.serviceFailover && !c.Failover5xx) {
 		return false
 	}
 	if x.output == nil {
@@ -454,6 +492,7 @@ func (g *gateway) attempt(ctx context.Context, w http.ResponseWriter, a *account
 		if p != nil {
 			return result{p: p}
 		}
+		rt.model, rt.inference = model, x
 		res := g.forward(ctx, w, rt, x, raw, c)
 		if res.sent || res.p == nil || ctx.Err() != nil {
 			return res
@@ -482,6 +521,9 @@ func chatRetryKind(resp *http.Response, m obj, p *problem, allow5xx bool) retryK
 			part["tool_calls"] != nil || part["delta"] != nil || object(part["message"])["content"] != nil {
 			return retryNone
 		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests && p.Status == http.StatusTooManyRequests && (p.Code == "rate_limit" || p.Code == "200103" || p.Code == "200113") {
+		return retryRate
 	}
 	if resp.StatusCode == 402 {
 		if p.Status == 402 && (p.Code == "1000007" || p.Code == "14018") {

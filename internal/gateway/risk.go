@@ -149,12 +149,15 @@ func classify(status int, m obj) *problem {
 		}
 		return false
 	}
-	for _, v := range []string{"200108", "200109", "200114"} {
+	for _, v := range []string{"200108", "200109", "policy_block", "200114"} {
 		if hasCode(v) || strings.TrimSpace(msg) == v {
+			if v == "200114" && !negatedRestriction(msg) && accountSuspended(msg) {
+				return fail(403, "policy_block", "上游明确限制账号使用，需人工确认")
+			}
 			return fail(403, v, "上游限制了账号或模型服务，已暂停并等待人工确认")
 		}
 	}
-	if hasCode("policy_block") || restrictedMessage(msg) {
+	if restrictedMessage(msg) {
 		return fail(403, "policy_block", "上游明确限制账号使用，需人工确认")
 	}
 	// Explicit refusals must not be replayed as generic service faults. Only
@@ -223,15 +226,22 @@ func sessionDeadText(msg string) bool {
 	return false
 }
 func restrictedMessage(msg string) bool {
-	if strings.Contains(msg, "未检测到") || strings.Contains(msg, "未被限制") || strings.Contains(msg, "没有检测到") || strings.Contains(msg, "不存在异常") {
+	if negatedRestriction(msg) {
 		return false
 	}
-	lower := strings.ToLower(msg)
 	return restricted(strings.TrimSpace(msg)) || strings.Contains(msg, "无权访问模型服务") ||
-		strings.Contains(msg, "异常调用行为") && strings.Contains(msg, "限制使用") ||
+		strings.Contains(msg, "[200109]") || strings.Contains(msg, "[200108]") || strings.Contains(msg, "[200114]") || accountSuspended(msg)
+}
+
+func negatedRestriction(msg string) bool {
+	return strings.Contains(msg, "未检测到") || strings.Contains(msg, "未被限制") || strings.Contains(msg, "没有检测到") || strings.Contains(msg, "不存在异常")
+}
+
+func accountSuspended(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(msg, "异常调用行为") && strings.Contains(msg, "限制使用") ||
 		strings.Contains(msg, "账号已被临时限制") || strings.Contains(msg, "账号已被封禁") ||
-		strings.Contains(lower, "account has been suspended") || strings.Contains(lower, "account is temporarily restricted") ||
-		strings.Contains(msg, "[200109]") || strings.Contains(msg, "[200108]") || strings.Contains(msg, "[200114]")
+		strings.Contains(lower, "account has been suspended") || strings.Contains(lower, "account is temporarily restricted")
 }
 func applyRetryAfter(resp *http.Response, p *problem) {
 	if p == nil || p.Status != 429 {
@@ -245,6 +255,10 @@ func applyRetryAfter(resp *http.Response, p *problem) {
 	}
 }
 func (g *gateway) penalize(a *account, p *problem) {
+	g.penalizeModel(a, "", p)
+}
+
+func (g *gateway) penalizeModel(a *account, model string, p *problem) {
 	if p == nil || p.Handled || p.Local || p.Status == 499 || p.Code == "changed" ||
 		p.Code == "context_length_exceeded" || p.Code == "content_blocked" || p.Code == "edge_denied" {
 		return
@@ -269,6 +283,21 @@ func (g *gateway) penalize(a *account, p *problem) {
 	if d.Hold == "review" {
 		return
 	}
+	key := modelKey(model)
+	if key != "" && p.Code == "200114" && c.ModelDeniedCooldown > 0 {
+		p.Wait = int64(c.ModelDeniedCooldown)
+		p.Message = "上游拒绝了该模型服务，模型暂时冷却"
+		a.coolModelLocked(key, now, p.Wait)
+		event = "limited"
+		return
+	}
+	if key != "" && p.Status == 429 && !restricted(p.Code) {
+		a.rateLimitModelLocked(c, key, now, p)
+		event = "limited"
+		if a.rateErrCount == 1 {
+			return
+		}
+	}
 	d.Failures++
 	factor := 1 << min(d.Failures-1, 8)
 	switch {
@@ -291,7 +320,11 @@ func (g *gateway) penalize(a *account, p *problem) {
 		if p.Wait <= 0 {
 			p.Wait = int64(max(1, min(c.SoftMax, c.Soft*factor)))
 		}
-		d.RateUntil = max(d.RateUntil, now.Unix()+p.Wait+1)
+		if key != "" {
+			d.RateUntil = max(d.RateUntil, a.modelCooldowns[key])
+		} else {
+			d.RateUntil = max(d.RateUntil, now.Unix()+p.Wait+1)
+		}
 		d.Until = max(d.Until, d.RateUntil)
 		event = "limited"
 	case p.Status == 401:

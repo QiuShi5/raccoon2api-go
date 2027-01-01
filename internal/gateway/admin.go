@@ -38,6 +38,15 @@ func public(a *account, cfg Config) obj {
 	m["refresh_uncertain"] = a.pending != ""
 	m["refresh_uncertain_at"] = a.pendingAt
 	m["models"] = len(a.models)
+	now := time.Now()
+	cooldowns := make(map[string]int64)
+	for model, until := range a.modelCooldowns {
+		if until > now.Unix() {
+			cooldowns[model] = until
+		}
+	}
+	m["model_cooldowns"] = cooldowns
+	m["recent_429"] = a.recent429Count(now)
 	m["calls_hour"] = 0
 	n := 0
 	for _, t := range a.calls {
@@ -172,8 +181,15 @@ func (g *gateway) settings(m obj) error {
 	if object(m["raccoon"])["model_aliases"] != nil {
 		s.Config.Aliases = nil
 	}
+	if _, ok := object(m["raccoon"])["model_limits"]; ok {
+		s.Config.ModelLimits = nil
+	}
 	if e := decode(encode(m), &s); e != nil {
 		return errors.New("invalid settings")
+	}
+	patch := object(m["raccoon"])
+	if patch["chat_failover_retries"] != nil && patch["chat_failover_429_retries"] == nil {
+		s.Config.FailoverMaxRetries = s.Config.FailoverRetries
 	}
 	s.Config.DisabledModels = normalizeModelList(s.Config.DisabledModels)
 	if _, ok := m["proxy_slots"]; !ok {
@@ -264,6 +280,11 @@ func (g *gateway) settings(m obj) error {
 		g.audit(obj{"event": "outbound", "stopped": s.Config.Stop})
 	}
 	g.cfg = s
+	for key, usage := range g.modelUsage {
+		if _, ok := s.Config.ModelLimits[key]; !ok && usage.inflight == 0 {
+			delete(g.modelUsage, key)
+		}
+	}
 	g.logMax.Store(int64(s.Config.LogMaxEntries))
 	g.signalCapacityLocked()
 	for id, slot := range changes {
@@ -355,9 +376,27 @@ func (g *gateway) change(action string, a *account, m obj) error {
 			}
 		}
 		d.Block = blocked
+	case "clear-model-cooldown":
+		model, ok := m["model"].(string)
+		if !ok {
+			return errors.New("model must be a string")
+		}
+		if model == "" {
+			clear(a.modelCooldowns)
+		} else {
+			delete(a.modelCooldowns, modelKey(model))
+		}
+		g.signalCapacityLocked()
+		return nil
 	case "clear-cooldown":
-		if d.Hold != "" || d.RateUntil > time.Now().Unix() {
+		now := time.Now().Unix()
+		if d.Hold != "" || d.RateUntil > now {
 			return errors.New("当前状态不能通过解除冷却恢复，请查看风险事件")
+		}
+		for _, until := range a.modelCooldowns {
+			if until > now && d.Until <= now {
+				return errors.New("请使用清除模型冷却操作")
+			}
 		}
 		d.Until = 0
 		d.Failures = 0
