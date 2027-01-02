@@ -755,3 +755,9 @@ git push origin refs/tags/v1.2.1
 - 许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录，`Dockerfile.slim` 也将其复制到镜像根目录）。
 - 与上游生态的差异：没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件；没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 `max_tokens` 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。
 - 真实服务的 Chat Completions 目录、Anthropic Messages 转换效果、浏览器授权和代理连通性需在获授权的部署环境中验收。
+
+## 特别感谢
+
+<img src="https://cdn3.ldstatic.com/original/3X/9/7/97ed5d6d97f4c7f3dc0670d097bf457527c375f5.png" alt="linuxDoLogo" width="150" />
+
+感谢 [Linux DO 社区](https://linux.do/)提供交流和支持。
