@@ -749,12 +749,8 @@ git push origin refs/tags/v1.2.1
 工作流会运行 `go vet`、竞态测试和 `go run ./scripts/pack`，核对压缩包中的程序与编译结果，再将 Windows x64、Linux x64、Linux ARM64 三个压缩包及其 `SHA256SUMS` 发布至 [Releases](https://github.com/cjw414522569/raccoon2api-go/releases)。正式版发布说明由 GitHub 自动生成并补充对应的 Docker 镜像信息。只有发布任务使用内置令牌的仓库写权限，无需配置个人访问令牌。
 
 ### 参考来源与行为边界
+- 登录流程和备份结构参考[ `codearts2api` ](https://github.com/zhuweiyou/codearts2api)
 
-- 协议依据本地 `raccoon2api` 的 `c163a97`，服务端行为参考 `raccoon2api-hub` 的 `cca8651`。
-- 登录流程和备份结构参考 `codearts2api` 锁定的 `dsh-providers-hub` `75c33e8`（二维码组件亦来自该项目）；飞狐补号协议参考 `codearts2api` 的 `feihu-sms.service.ts` 与 `raccoon-replenish.service.ts`。
-- 许可证见 `licenses/` 下的 `LICENSE.reference`、`LICENSE.hub` 和 `LICENSE.jet`（发布压缩包内位于根目录，`Dockerfile.slim` 也将其复制到镜像根目录）。
-- 与上游生态的差异：没有桌面扫描、设备绑定、桌面身份模拟或浏览器插件；没有移植 Hub 的验证码侧车、修改模型输出的伪压缩过滤或改写 `max_tokens` 的重试。与 Python 版的管理响应、错误分类和面板并非逐字段兼容。
-- 真实服务的 Chat Completions 目录、Anthropic Messages 转换效果、浏览器授权和代理连通性需在获授权的部署环境中验收。
 
 ## 特别感谢
 
