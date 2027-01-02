@@ -499,6 +499,22 @@ async function copyToClipboard(text){
 function copyText(text,label){
  return copyToClipboard(text).then(()=>notice((label||'内容')+'已复制')).catch(()=>notice('复制失败，请手动复制','err'))
 }
+async function checkinAccount(a,assist){
+ notice('正在核对每日积分…')
+ const r=await api('accounts/checkin',{uid:a.uid})
+ await load()
+ if(assist){
+  const current=state.accounts.find(x=>x.uid===a.uid)
+  const bar=current&&claimAssistBar(current,false)
+  assist.replaceChildren(...(bar?[bar]:[]))
+ }
+ const status=r.data?.status
+ if(status==='claimed')return notice(r.ok?'每日积分已领取':'每日积分已领取，但余额刷新失败',r.ok?'ok':'err')
+ if(status==='manual_required')return notice('请点「滑块领积分」手动完成领取','err')
+ if(status==='unbound')return notice('请先绑定可信设备','err')
+ if(!r.ok)return inspect('签到结果',r)
+ notice(status==='pending'?'今日积分尚未开放，请稍后核对':'暂无可领取的每日积分')
+}
 function claimOfficialButton(x){
  return btn('滑块领积分',async()=>{
   const r=await api('accounts/claim-ticket',{uid:x.uid})
@@ -652,11 +668,13 @@ function edit(a){
  const bar=node('div',null,'bar')
  const act=(name,path,m={})=>btn(name,async()=>{
   const x=await api('accounts/'+path,{uid:a.uid,...m})
-  if(path==='test'||path==='checkin'){if(path==='checkin'){notice(x.status==='claimed'?'每日积分已领取':'尚未领取成功，可使用「滑块领积分」手动完成',x.status==='claimed'?'ok':'err');await load()}else{inspect(name+' · '+(a.nickname||a.uid),x);await load()}}
+  if(path==='test'){inspect(name+' · '+(a.nickname||a.uid),x);await load()}
   else{$('modal').close();await load();if(!x.ok)inspect(name+'结果',x);else notice('已完成：'+name)}
  })
- const assist=claimAssistBar(a,false);if(assist)f.append(assist)
- bar.append(act('测试连通性','test'),act('签到 / 领取积分','checkin'),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
+ const assist=node('div'),claimBar=claimAssistBar(a,false)
+ if(claimBar)assist.append(claimBar)
+ f.append(assist)
+ bar.append(act('测试连通性','test'),btn('签到 / 领取积分',()=>checkinAccount(a,assist)),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
  if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
  if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
   const info=[`连续探测失败 ${a.recovery_attempts||0} 次`]
@@ -714,7 +732,7 @@ const SET_GROUPS=[
   {k:'images_enabled',t:'bool',label:'启用图像生成',desc:'允许图像生成模型请求'},
   {k:'include_upstream_hidden',t:'bool',label:'包含上游隐藏模型',desc:'拉取目录时包含上游标记为隐藏的模型'},
   {k:'credits_auto_claim',t:'bool',label:'自动刷新余额积分',desc:'仅定期查询积分余额；不包含每日签到领取（默认关闭）'},
-  {k:'checkin_auto',t:'bool',label:'自动每日签到领取',desc:'默认关闭；开启后定时自动尝试领取积分（无感验证直接成功），未成功的保留「滑块领积分」按钮'},
+  {k:'checkin_auto',t:'bool',label:'自动每日签到领取',desc:'默认关闭；开启后定时核对每日积分。自动直领需在任务中心另开服务端浏览器，需人工验证时可点「滑块领积分」'},
   {k:'json_stream_fallback',t:'bool',label:'完整 JSON 转 SSE',desc:'仅在 OpenAI 上游返回完整候选时转换，不会重新请求模型'},
   {k:'loop_guard',t:'bool',label:'循环输出保护',desc:'检测上游重复循环输出并中断返回 502'},
   {k:'log_max_entries',t:'int',min:100,max:100000,label:'日志最大存储条数',desc:'用量日志、审计/风险日志及自动补号日志的最大保留条数（默认 5000，范围 100–100000）'},
@@ -1479,9 +1497,9 @@ function accountLabel(account){
 }
 function checkinHistoryCard(history){
  const {card}=cardShell('每日签到历史','clock',`${history.today} · 北京时间 ${history.daily_time||'08:00'} 起自动核对。尝试次数包含手动核对，只有自动核对计入重试上限。`)
- const labels={claimed:['已领取','green'],manual_required:['待手动领取','amber'],failed:['失败','red']}
+ const labels={claimed:['已领取','green'],manual_required:['待手动领取','amber'],unbound:['待绑定设备','amber'],no_pending_claim:['暂无可领取积分','gray'],failed:['失败','red']}
  const rows=history.accounts.map(row=>[
-  accountLabel(row),badge(...(labels[row.status]||['待核对','gray'])),row.attempts,row.attempts?row.points:'—',fmtTime(row.updated_at),row.error||'—'
+  accountLabel(row),badge(...(labels[row.status]||['待核对','gray'])),row.attempts,row.status==='claimed'?row.points:'—',fmtTime(row.updated_at),row.error||'—'
  ])
  card.append(buildTable(['今日账号','状态','尝试次数','积分','更新时间','错误'],rows,'暂无账号。'))
  const days=history.days.map(day=>{
@@ -1544,8 +1562,8 @@ async function renderJobs(v,seq){
   [
    node('span','核对每日积分','strong'),
    tasks.checkin?.enabled?badge('自动运行','green'):badge('未开启','gray'),
-   `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 最多 ${sch.checkin_max_attempts||5} 次/天`,
-   '需开启「自动每日签到领取」（默认关闭）；自动领未成功时才需手动滑块',
+   `北京时间 ${sch.checkin_daily_time||'08:00'} 起每 ${fmtCadence(sch.checkin_interval_seconds||60)} 扫描 · 重试 ${sch.checkin_retry_minutes||30} 分钟 · 每天最多 ${sch.checkin_max_attempts||5} 次（含首次） · 自动直领${cfg.checkin_auto&&cfg.checkin_auto_browser?'已开':'关闭'}`,
+   '自动核对未到账时按间隔重试，需人工验证可点「滑块领积分」。手动执行优先尝试浏览器直领',
    tasks.checkin?.last_run_at?fmtTime(tasks.checkin.last_run_at):'本次启动尚未触发',
    tasks.checkin?.next_run_at?fmtTime(tasks.checkin.next_run_at):(tasks.checkin?.enabled?'即将触发':'—'),
    runNow('checkin','核对每日积分')
@@ -1571,7 +1589,7 @@ async function renderJobs(v,seq){
  cfgCard.append(autoWrap)
  const checkinWrap=node('label',null,'inline-check mb10')
  const checkinCb=node('input');checkinCb.type='checkbox';checkinCb.checked=!!cfg.checkin_auto
- checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到领取（独立开关，默认关闭；到点自动尝试领取，未成功的保留手动领取按钮）'))
+ checkinWrap.append(checkinCb,document.createTextNode('开启自动每日签到领取（默认关闭；定时核对到账情况，自动直领需同时开启下方浏览器选项）'))
  cfgCard.append(checkinWrap)
  const checkinBrowserWrap=node('label',null,'inline-check mb10')
  const checkinBrowserCb=node('input');checkinBrowserCb.type='checkbox';checkinBrowserCb.checked=!!cfg.checkin_auto&&!!cfg.checkin_auto_browser
@@ -2075,14 +2093,7 @@ async function render(){
      },'sm danger')
     )
     if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
-    else ops.append(btn('签到',async()=>{
-     notice('正在尝试自动领取每日积分…')
-     const r=await api('accounts/checkin',{uid:x.uid})
-     await load()
-     const res=Array.isArray(r.results)?r.results.find(v=>v.uid===x.uid):r
-     if(res&&res.data&&res.data.status==='claimed')notice('每日积分已自动领取')
-     else notice('自动领取未完成，请点「滑块领积分」手动完成','err')
-    },'sm'))
+    else ops.append(btn('签到',()=>checkinAccount(x),'sm'))
     if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
     return [cb,nameCell,modelHealth(x),balanceText(x),proxyLabel,conc,x.calls_hour||0,ops]
    })
