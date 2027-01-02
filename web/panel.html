@@ -457,7 +457,12 @@ async function change(path,data,show=false){
 }
 
 function badge(text,cls){const b=node('span',null,'badge '+cls);b.append(node('span',null,'dot'),document.createTextNode(text));return b}
-function accountStatus(x){
+function accountGroup(x){
+ if(x.disabled)return 'off'
+ const now=Date.now()/1000
+ return x.hold||x.storage_error||x.refresh_uncertain||x.quota_block||x.rate_until>now||x.cooldown_until>now||activeModelCooldowns(x).length?'cool':'ok'
+}
+function accountStatus(x,active=activeModelCooldowns(x)){
  const now=Date.now()/1000
  if(x.storage_error)return badge('保存失败','red')
  if(x.hold==='review')return badge('待人工确认','red')
@@ -469,6 +474,7 @@ function accountStatus(x){
  if(x.rate_until>now)return badge('限流 '+fmtDur(Math.ceil(x.rate_until-now)),'amber')
  if(x.active_requests>=x.effective_max_concurrent||x.inflight>=x.effective_max_concurrent)return badge('并发已满','amber')
  if(x.cooldown_until>now){const left=Math.ceil(x.cooldown_until-now);const b=badge('冷却 '+fmtDur(left),'amber');if(x.reason)b.title=x.reason;return b}
+ if(active.length)return badge(`模型冷却中 · ${active.length} 个`,'amber')
  return badge('运行中','green')
 }
 function fmtDur(s){
@@ -602,7 +608,7 @@ function activeModelCooldowns(a){
 }
 function modelHealth(a,detail=false){
  const box=node('div',null,'model-health'),active=activeModelCooldowns(a)
- if(!detail)box.append(accountStatus(a))
+ if(!detail)box.append(accountStatus(a,active))
  box.append(node('span',`近 10 分钟 429：${a.recent_429||0} 次`,'muted fs12'))
  for(const [model,until] of active.slice(0,detail?active.length:2)){
   const tag=badge(`${model} · 冷却 ${fmtDur(Math.max(1,Math.ceil(until-Date.now()/1000)))}`,'amber')
@@ -1435,12 +1441,13 @@ function recoverAccountButton(a){
 }
 let showAudit=false
 async function renderRisks(v,seq){
- v.append(pageHeader('风险事件','账号受限后必须人工核实。重新导入和普通解除冷却均不会恢复受限账号。',[outboundButton()]))
+ v.append(pageHeader('风险事件','模型冷却仅影响列出的模型。待人工确认的账号须核实后单独恢复，重新导入和解除冷却不会解除人工暂停。',[outboundButton()]))
  const list=cardShell('账号保护状态','shield','续期次数按北京时间当天发出的续期请求统计。').card
  list.append(buildTable(['账号','状态','原因','发生时间','近 60 秒','今日','续期','操作'],state.accounts.map(a=>{
   const action=a.hold==='review'?recoverAccountButton(a):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
   const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
-  return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
+  const status=activeModelCooldowns(a).length?modelHealth(a):accountStatus(a)
+  return [a.nickname||a.uid,status,a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
  const maxLog=state.raccoon.log_max_entries||5000
@@ -1896,7 +1903,7 @@ function renderHome(v){
  const enabledCount=a.filter(x=>!x.disabled).length
  const disabledCount=a.filter(x=>x.disabled).length
  const now=Date.now()/1000
- const coolingCount=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now)).length
+ const coolingCount=a.filter(x=>accountGroup(x)==='cool').length
  const healthyCount=Math.max(0,enabledCount-coolingCount)
  const known=a.filter(x=>x.balance?.available_points!=null)
  const stale=known.filter(x=>!x.credit_at||now-x.credit_at>3600)
@@ -2075,8 +2082,7 @@ async function render(){
   const si=node('input');si.type='search';si.placeholder='搜索昵称、UID、分组或备注…';si.value=accountFilter.q
   sb.append(si)
   const seg=node('div',null,'seg')
-  const now=()=>Date.now()/1000
-  const matchStatus=x=>accountFilter.status==='all'||(accountFilter.status==='ok'?!x.disabled&&!(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now()):accountFilter.status==='cool'?(!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>now())):x.disabled)
+  const matchStatus=x=>accountFilter.status==='all'||accountFilter.status===accountGroup(x)
   const matchQ=x=>{const q=accountFilter.q.trim().toLowerCase();if(!q)return true;return [x.nickname,x.uid,x.group,x.note].some(val=>String(val||'').toLowerCase().includes(q))}
   const tableHost=node('div')
   const renderRows=()=>{
@@ -2124,7 +2130,7 @@ async function render(){
   }
   selAll.onchange=()=>{if(selAll.checked)for(const x of visibleRows)chosen.add(x.uid);else for(const x of visibleRows)chosen.delete(x.uid);renderRows()}
   si.oninput=()=>{accountFilter.q=si.value;renderRows()}
-  for(const [k,t] of [['all','全部'],['ok','启用中'],['cool','受限 / 冷却'],['off','已停用']]){
+  for(const [k,t] of [['all','全部'],['ok','健康运行'],['cool','受限 / 冷却'],['off','已停用']]){
    const b=node('button',t,k===accountFilter.status?'on':'');b.type='button'
    b.onclick=()=>{accountFilter.status=k;seg.querySelectorAll('button').forEach(x=>x.className=x===b?'on':'');renderRows()}
    seg.append(b)
@@ -2364,7 +2370,7 @@ async function load(){
 
  const a=state.accounts||[]
  const enabledCount=a.filter(x=>!x.disabled).length
- const cooling=a.filter(x=>!x.disabled&&(x.hold||x.storage_error||x.quota_block||x.cooldown_until>Date.now()/1000)).length
+ const cooling=a.filter(x=>accountGroup(x)==='cool').length
  const known=a.filter(x=>x.balance?.available_points!=null),stale=known.filter(x=>!x.credit_at||Date.now()/1000-x.credit_at>3600)
  const points=Number(known.reduce((n,x)=>n+Number(x.balance.available_points),0).toFixed(2))
  const proxies=(state.proxy_slots||[]).filter(x=>x.enabled).length
