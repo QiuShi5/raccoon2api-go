@@ -460,7 +460,7 @@ function badge(text,cls){const b=node('span',null,'badge '+cls);b.append(node('s
 function accountGroup(x){
  if(x.disabled)return 'off'
  const now=Date.now()/1000
- return x.hold||x.storage_error||x.refresh_uncertain||x.quota_block||x.rate_until>now||x.cooldown_until>now||activeModelCooldowns(x).length?'cool':'ok'
+ return x.hold||x.storage_error||x.refresh_uncertain||x.quota_block||x.rate_until>now||x.cooldown_until>now||x.catalog_denied_until>now||activeModelCooldowns(x).length?'cool':'ok'
 }
 function accountStatus(x,active=activeModelCooldowns(x)){
  const now=Date.now()/1000
@@ -474,6 +474,7 @@ function accountStatus(x,active=activeModelCooldowns(x)){
  if(x.rate_until>now)return badge('限流 '+fmtDur(Math.ceil(x.rate_until-now)),'amber')
  if(x.active_requests>=x.effective_max_concurrent||x.inflight>=x.effective_max_concurrent)return badge('并发已满','amber')
  if(x.cooldown_until>now){const left=Math.ceil(x.cooldown_until-now);const b=badge('冷却 '+fmtDur(left),'amber');if(x.reason)b.title=x.reason;return b}
+ if(x.catalog_denied_until>now)return badge('目录受限 · '+fmtDur(Math.ceil(x.catalog_denied_until-now)),'amber')
  if(active.length)return badge(`模型冷却中 · ${active.length} 个`,'amber')
  return badge('运行中','green')
 }
@@ -1349,7 +1350,7 @@ function modelLimitsEditor(cfg,dirty=()=>{}){
  }
  const denied=numeric(top,'模型服务拒绝冷却 (秒)',cfg.model_denied_cooldown_seconds??1800,86400)
  denied.dataset.k='model_denied_cooldown_seconds'
- top.append(node('span','200114 仅冷却当前模型，范围 0–86400 秒。设为 0 时改为暂停账号并等待人工审核。','muted fs12'))
+ top.append(node('span','200114 冷却当前模型或受限的模型目录，范围 0–86400 秒。设为 0 时改为暂停账号并等待人工审核。','muted fs12'))
  const add=(model='',limit={})=>{
   const row=node('div',null,'model-limit-row'),id=field(row,'模型 ID 或别名',model)
   id.placeholder='例如 raccoon-8c4485';id.spellcheck=false;id.required=true
@@ -1447,7 +1448,7 @@ async function renderRisks(v,seq){
   const action=a.hold==='review'?recoverAccountButton(a):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
   const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
   const status=activeModelCooldowns(a).length?modelHealth(a):accountStatus(a)
-  return [a.nickname||a.uid,status,a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
+  return [a.nickname||a.uid,status,a.reason||a.quota_block||(a.catalog_denied_until>Date.now()/1000?'模型目录 200114':'—'),fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
  v.append(list)
  const maxLog=state.raccoon.log_max_entries||5000
@@ -1467,7 +1468,7 @@ async function renderRisks(v,seq){
  if(seq!==renderSeq||tab!=='risks')return
  const labels={review:'待人工确认',limited:'限流',login:'登录异常',credits:'积分不足',error:'调用异常',recovered:'已恢复',storage_error:'保存失败',outbound:'出站开关',request:'请求',image:'图片',auth:'认证',inference:'推理',points:'积分',refresh:'续期',catalog:'模型目录',alert:'告警',proxy:'代理测试',image_download:'图片下载',manual:'人工确认',balance:'余额恢复',reauthorized:'重新授权',storage:'账号保存恢复',auto_refresh:'续期探测成功',auto_probe:'冷却后探测成功'}
  card.append(buildTable(['时间','账号','事件','类型 / 原因','HTTP','耗时'],data.rows.map(r=>[
-  fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
+  fmtTime(r.ts),r.account||'全局',labels[r.event]||r.event,(r.background?'后台 · ':'')+(r.event==='outbound'?(r.stopped?'停止':'恢复'):r.kind==='catalog'&&r.code==='200114'?'模型目录 · 200114':labels[r.kind]||labels[r.code]||r.code||'—'),r.status||'—',r.elapsed_ms==null?'—':r.elapsed_ms+' ms'
  ]),'暂无记录'))
  v.append(card)
 }
@@ -2180,6 +2181,8 @@ async function render(){
   let x=null,loadErr=''
   try{x=await api('models');loadErr=x.error?.message||''}catch(e){loadErr=e.message}
   if(seq!==renderSeq||tab!=='models')return
+  const denied=Object.entries(x?.catalogs||{}).filter(([,m])=>m.error==='catalog_denied')
+  if(denied.length)v.append(node('p','以下账号的模型目录受限（200114），暂不参与目录路由：'+denied.map(([uid,m])=>`${uid}（${fmtDur(m.retry_after)} 后可重试）`).join('、'),'caution'))
   if(x?.catalogs&&state.raccoon.outbound_stopped){
    const box=cardShell('离线目录 · 仅供查看','clock').card
    box.append(buildTable(['账号','来源','抓取时间','状态'],Object.entries(x.catalogs).map(([id,m])=>[id,({disk:'磁盘',memory:'内存',missing:'无缓存'})[m.source],m.fetched_at?new Date(m.fetched_at*1000).toLocaleString():'—',m.stale?'过期或缺失':'有效'])))

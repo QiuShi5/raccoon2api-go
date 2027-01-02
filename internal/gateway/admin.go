@@ -102,6 +102,9 @@ func public(a *account, cfg Config) obj {
 		m["probe_block_reason"] = issue.Code
 	}
 	m["models"] = len(a.models)
+	if until := a.catalogDeniedUntil(cfg); until > now.Unix() {
+		m["catalog_denied_until"] = until
+	}
 	cooldowns := make(map[string]int64)
 	for model, until := range a.modelCooldowns {
 		if until > now.Unix() {
@@ -363,6 +366,7 @@ func (g *gateway) settings(m obj) error {
 		for _, a := range g.accounts {
 			a.version++
 			a.models = nil
+			a.catalogErr = nil
 		}
 	}
 	if s.Config.Stop && !g.cfg.Config.Stop {
