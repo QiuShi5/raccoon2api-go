@@ -675,7 +675,8 @@ function edit(a){
  if(claimBar)assist.append(claimBar)
  f.append(assist)
  bar.append(act('测试连通性','test'),btn('签到 / 领取积分',()=>checkinAccount(a,assist)),act('刷新积分','credits'),...(!a.hold&&!(a.rate_until>Date.now()/1000)&&a.cooldown_until>Date.now()/1000?[act('解除冷却','clear-cooldown')]:[]),act(a.tasks_enabled?'暂停后台任务':'恢复后台任务','tasks',{enabled:!a.tasks_enabled}))
- if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
+ if(a.hold==='review')bar.append(recoverAccountButton(a))
+ else if(a.can_probe_recover)bar.append(act('探测恢复','probe-recover'))
  if(a.recovery_attempts||a.last_recovered_at||a.next_recovery_at){
   const info=[`连续探测失败 ${a.recovery_attempts||0} 次`]
   if(a.next_recovery_at)info.push('下次可探测 '+fmtTime(a.next_recovery_at))
@@ -1426,15 +1427,18 @@ function renderBudgets(v){
  ]),'添加账号后可在此单独设置限制。'))
  v.append(list)
 }
+function recoverAccountButton(a){
+ return btn('确认恢复',async()=>{
+  if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
+   await change('accounts/recover',{uid:a.uid,confirm:true})
+ },'sm danger')
+}
 let showAudit=false
 async function renderRisks(v,seq){
  v.append(pageHeader('风险事件','账号受限后必须人工核实。重新导入和普通解除冷却均不会恢复受限账号。',[outboundButton()]))
  const list=cardShell('账号保护状态','shield','续期次数按北京时间当天发出的续期请求统计。').card
  list.append(buildTable(['账号','状态','原因','发生时间','近 60 秒','今日','续期','操作'],state.accounts.map(a=>{
-  const action=a.hold==='review'?btn('确认恢复',async()=>{
-   if(confirm('已在官方服务确认账号 '+a.uid+' 的限制解除？此操作将解除本地人工暂停，并记录恢复事件。'))
-    await change('accounts/recover',{uid:a.uid,confirm:true})
-  },'sm danger'):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
+  const action=a.hold==='review'?recoverAccountButton(a):a.can_probe_recover?btn('探测恢复',()=>change('accounts/probe-recover',{uid:a.uid}),'sm'):btn('管理',()=>edit(a),'sm')
   const actions=node('div',null,'bar');actions.append(action);if(a.checkin_status==='manual_required')actions.append(claimOfficialButton(a));if(a.device_state==='unbound')actions.append(bindDeviceButton(a))
   return [a.nickname||a.uid,accountStatus(a),a.reason||a.quota_block||'—',fmtTime(a.held_at),a.usage.minute,a.usage.today,a.usage.refreshes,actions]
  }),'暂无账号'))
@@ -1511,6 +1515,19 @@ function checkinHistoryCard(history){
  card.append(node('div','近日报表','strong mt16 mb10'),buildTable(['北京日期','核对账号','已领取','待手动领取','待核对','失败','已领取积分'],days,'尚无签到记录。'))
  return card
 }
+function probeSummary(accounts,submitted){
+ const reasons={review_required:'需人工审核',refresh_uncertain:'续期结果未知，请重新授权',login_required:'需重新授权',recovery_exhausted:'续期次数已用尽，请重新授权',paused:'账号或任务已暂停',outbound_stopped:'已停止出站',account_busy:'账号使用中',cooldown:'账号冷却中'}
+ const skipped=accounts.filter(a=>!a.can_probe_recover&&a.probe_block_reason!=='not_recoverable')
+ if(submitted&&!skipped.length)return
+ const f=modal(submitted?`已提交探测恢复 · ${submitted} 个账号`:'当前没有可探测恢复的账号')
+ const healthy=accounts.length-submitted-skipped.length
+ f.append(node('p',accounts.length?`无需探测 ${healthy} 个，跳过 ${skipped.length} 个。`:'尚未添加账号。'))
+ if(skipped.some(a=>a.hold==='review')){
+  f.append(node('p','人工审核账号不会自动恢复。请先在官方服务核实限制已解除，再逐个确认。','caution'))
+  f.append(btn('前往「风险事件」确认恢复',async()=>{$('modal').close();await switchTab('risks')},'sm'))
+ }
+ if(skipped.length)f.append(buildTable(['账号','跳过原因','异常记录'],skipped.map(a=>[accountLabel(a),reasons[a.probe_block_reason]||a.probe_block_reason||'不可探测',a.reason||'—'])))
+}
 async function renderJobs(v,seq){
  const all=(state.accounts||[]).filter(a=>a.enabled).map(a=>a.uid)
  v.append(pageHeader('任务中心','查看和修改后台定时维护频率，或在账号池勾选账号提交批量任务。手动任务按顺序执行，保留本次启动以来最近 32 条记录。',[
@@ -1524,9 +1541,13 @@ async function renderJobs(v,seq){
  // 1. Scheduled maintenance status table
  const {card:schedCard}=cardShell('定时维护任务总览','clock','修改下方频率保存后立即生效（调度器每 15 秒评估一次，无需重启服务）。')
  const runNow=(action,label)=>btn('立即执行',async()=>{
-  const uids=action==='probe-recover'?state.accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
+  const accounts=action==='probe-recover'?(await api('state')).accounts:null
+  if(seq!==renderSeq||tab!=='jobs')return
+  const uids=accounts?accounts.filter(a=>a.can_probe_recover).map(a=>a.uid):all
+  if(accounts&&!uids.length)return probeSummary(accounts,0)
   if(!uids.length)throw Error('当前没有可执行该任务的账号')
   await api('jobs/start',{action,uids})
+  if(accounts&&seq===renderSeq&&tab==='jobs')probeSummary(accounts,uids.length)
   notice('已提交「'+label+'」批量任务（'+uids.length+' 个账号）')
   await render()
  },'sm')
@@ -2092,6 +2113,7 @@ async function render(){
       notice('已删除账号 '+(x.nickname||x.uid))
      },'sm danger')
     )
+    if(x.hold==='review')ops.append(recoverAccountButton(x))
     if(x.checkin_status==='manual_required')ops.append(claimOfficialButton(x))
     else ops.append(btn('签到',()=>checkinAccount(x),'sm'))
     if(x.device_state==='unbound')ops.append(bindDeviceButton(x))
