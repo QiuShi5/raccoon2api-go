@@ -103,6 +103,41 @@ func quotaSignal(codes []string, msg string) bool {
 	return strings.Contains(lower, "quota exceeded") || strings.Contains(lower, "quota exhausted")
 }
 
+// safeUpstreamParamMessage extracts a concise, non-sensitive validation reason
+// from an upstream HTTP 400 invalid_request_error response. Upstream validation
+// strings (e.g. "Request format error...", "unsupported image url: ...") tell the
+// caller exactly what to fix; tracking suffixes like "(request_id: chatcmpl-...)"
+// are stripped to keep messages compact.
+func safeUpstreamParamMessage(m obj) string {
+	e := object(m["error"])
+	if e == nil {
+		return ""
+	}
+	typ := str(e["type"])
+	code := str(e["code"])
+	msg := strings.TrimSpace(str(e["message"]))
+	if msg == "" || typ != "invalid_request_error" {
+		return ""
+	}
+	// Never forward account/auth codes disguised in validation envelopes.
+	if restrictedMessage(msg) || restricted(code) || restrictedMessage(code) {
+		return ""
+	}
+	// Strip trailing "(request_id: ...)" or "Request id: ..." noise while
+	// keeping the human-readable cause (e.g. before "Request id:" too).
+	for _, marker := range []string{"(request_id:", "Request id:", "request_id:"} {
+		if idx := strings.Index(msg, marker); idx > 0 {
+			msg = strings.TrimSpace(msg[:idx])
+		}
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	const maxLen = 240
+	if len(msg) > maxLen {
+		msg = strings.ToValidUTF8(msg[:maxLen], "") + "..."
+	}
+	return msg
+}
+
 func classify(status int, m obj) *problem {
 	e := object(m["error"])
 	d := object(m["data"])
@@ -209,6 +244,11 @@ func classify(status int, m obj) *problem {
 	}
 	if status < 400 || status > 599 {
 		status = 502
+	}
+	if status == 400 {
+		if detail := safeUpstreamParamMessage(m); detail != "" {
+			return fail(400, "upstream_error", "upstream request failed: "+detail)
+		}
 	}
 	// Unknown upstream values can contain reflected prompts or credentials.
 	return fail(status, "upstream_error", "upstream request failed")

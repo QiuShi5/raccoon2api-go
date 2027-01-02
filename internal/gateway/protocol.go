@@ -6,8 +6,86 @@ import (
 	"strings"
 )
 
+const emptyPlaceholder = "(empty)"
+
+// cleanBlankContent strips whitespace-only text parts and reports whether any
+// meaningful content (text or media) remains.
+func cleanBlankContent(content any) (any, bool) {
+	switch v := content.(type) {
+	case string:
+		// Upstream accepts whitespace-only strings (" ") but rejects "".
+		if v != "" {
+			return v, true
+		}
+		return nil, false
+	case []any:
+		out := make([]any, 0, len(v))
+		for _, raw := range v {
+			if s, ok := raw.(string); ok {
+				if s != "" {
+					out = append(out, s)
+				}
+				continue
+			}
+			b := object(raw)
+			if b == nil {
+				continue
+			}
+			if typ := str(b["type"]); typ == "" || typ == "text" {
+				txt := str(b["text"])
+				if txt == "" {
+					continue
+				}
+				b["text"] = txt
+				out = append(out, b)
+				continue
+			}
+			if iu := object(b["image_url"]); iu != nil && str(iu["url"]) == "" {
+				continue
+			}
+			out = append(out, b)
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+	case nil:
+		return nil, false
+	default:
+		return v, true
+	}
+}
+
+// sanitizeBlankMessages replaces empty user/assistant/tool/system text payloads
+// with a tiny placeholder. Upstream kimi-k3.2-flash rejects empty strings and
+// empty text parts with HTTP 400 (invalid_request_error). It never removes a
+// message turn or touches tool_call_id pairing.
+func sanitizeBlankMessages(data obj) {
+	for _, raw := range list(data["messages"]) {
+		m := object(raw)
+		if m == nil {
+			continue
+		}
+		switch str(m["role"]) {
+		case "user", "assistant", "tool", "system":
+		default:
+			continue
+		}
+		if str(m["role"]) == "assistant" && list(m["tool_calls"]) != nil && len(list(m["tool_calls"])) > 0 {
+			continue // assistant tool_call declarations may carry null content
+		}
+		cleaned, ok := cleanBlankContent(m["content"])
+		if !ok {
+			m["content"] = emptyPlaceholder
+		} else {
+			m["content"] = cleaned
+		}
+	}
+}
+
 // Join adjacent declarations only when no text, result or metadata would be lost.
 func normalizeToolHistory(data obj) *problem {
+	sanitizeBlankMessages(data)
 	messages := list(data["messages"])
 	out := make([]any, 0, len(messages))
 	pending := map[string]bool{}

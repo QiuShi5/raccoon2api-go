@@ -282,6 +282,9 @@ func (g *gateway) infer(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		if res.p != nil {
 			row["status"], row["error"] = res.p.Status, res.p.Code
+			if strings.HasPrefix(res.p.Message, "upstream request failed: ") {
+				row["upstream_message"] = strings.TrimPrefix(res.p.Message, "upstream request failed: ")
+			}
 			row["local"] = res.p.Local || attempts == 0 && tr.posts == 0 && !res.p.Handled
 			if !res.sent {
 				row["http_status"] = clientStatus(res.p)
